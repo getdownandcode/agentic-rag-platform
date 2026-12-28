@@ -35,7 +35,8 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
 }
 
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\s+[A-Z][^\n]{2,80}$")
+_EQUALS_HEADING_RE = re.compile(r"^={2,}\s*(.+?)\s*={2,}$")
+_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,80}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _NUMERIC_CLEAN_RE = re.compile(r"^[+-]?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
 _CHUNK_NAMESPACE = uuid.UUID("72b4e5a1-3c9f-51d0-9b48-11f90c2e6a42")
@@ -269,6 +270,13 @@ def _parse_plain_text(
         if not stripped:
             buf.append("")
             continue
+        eq_match = _EQUALS_HEADING_RE.match(stripped)
+        if eq_match:
+            flush(line_no - 1)
+            buf = [line]
+            start_ln = line_no
+            current_heading = eq_match.group(1).strip()
+            continue
         prev_blank = (line_no == 1) or (not lines[line_no - 2].strip())
         next_blank = (line_no == len(lines)) or (not lines[line_no].strip())
         if prev_blank and next_blank and _looks_like_heading(stripped):
@@ -464,8 +472,22 @@ def _parse_pdf_pdftotext(
         page_text = "\n".join(cleaned_lines).strip()
         if not page_text:
             continue
-        first_nonempty = next((ln.strip() for ln in cleaned_lines if ln.strip()), "")
-        section = first_nonempty[:90] if _looks_like_heading(first_nonempty) else None
+        nonempty_lines = [ln.strip() for ln in cleaned_lines if ln.strip()]
+        section: str | None = None
+        for candidate in nonempty_lines[:10]:
+            if _NUMBERED_HEADING_RE.match(candidate):
+                section = candidate[:90]
+                break
+            atx_match = _ATX_HEADING_RE.match(candidate)
+            if atx_match:
+                section = atx_match.group(2).strip()[:90]
+                break
+            eq_match = _EQUALS_HEADING_RE.match(candidate)
+            if eq_match:
+                section = eq_match.group(1).strip()[:90]
+                break
+        if section is None and nonempty_lines and _looks_like_heading(nonempty_lines[0]):
+            section = nonempty_lines[0][:90]
         for piece in _split_long_block(page_text, max_chars=max_chars):
             loc = f"Page {page_no}" + (f" · {section}" if section else "")
             chunks.append(

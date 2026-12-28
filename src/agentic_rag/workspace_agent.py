@@ -35,6 +35,53 @@ from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
 StatusCallback = Callable[[str], Awaitable[None]]
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
+_BULLET_LINE_RE = re.compile(r"^[ \t]*[-*•][ \t]+")
+_HEADING_LINE_RE = re.compile(
+    r"^(?:#{1,6}\s+.+|={2,}\s*.+\s*={2,}|\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,80}|"
+    r"Version\s+\d+(?:\.\d+)*\s*[-–—]\s*Page\s+\d+.*)$"
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*;\s+|\s*,\s+(?:and|while|whereas)\s+|\s+and\s+(?=(?:what|which|how|find|compute|calculate|show|list)\b)",
+    re.IGNORECASE,
+)
+_UNIT_SUFFIX_TOKENS = frozenset(
+    {
+        "usd",
+        "eur",
+        "gbp",
+        "cad",
+        "jpy",
+        "pct",
+        "percent",
+        "percentage",
+        "ms",
+        "sec",
+        "secs",
+        "second",
+        "seconds",
+        "min",
+        "mins",
+        "minute",
+        "minutes",
+        "hr",
+        "hrs",
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "month",
+        "months",
+        "year",
+        "years",
+        "thousand",
+        "thousands",
+        "million",
+        "millions",
+        "billion",
+        "billions",
+    }
+)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _INLINE_ID_RE = re.compile(r"\[((?:doc|tbl|calc)-\d+)\]")
 _ALLOWED_TOOLS = frozenset(
@@ -231,29 +278,219 @@ def _is_injection_sentence(sentence: str) -> bool:
     return bool(_INJECTION_PATTERNS.search(sentence))
 
 
-def _select_best_excerpt(question: str, text: str, max_len: int = 360) -> str:
+def _is_heading_only_unit(unit: str) -> bool:
+    stripped = unit.strip()
+    if not stripped:
+        return True
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    if all(_HEADING_LINE_RE.match(ln) for ln in lines):
+        return True
+    if len(lines) == 1:
+        line = lines[0]
+        if (
+            len(line) <= 72
+            and not line.endswith((".", "!", "?", ";", ":"))
+            and not re.search(r"\d", line.replace("2026", "").replace("2025", ""))
+            and not _BULLET_LINE_RE.match(line)
+            and "|" not in line
+        ):
+            words = line.split()
+            if 1 <= len(words) <= 8 and (
+                line.isupper()
+                or all(
+                    w[0].isupper() or (w.isupper() and len(w) <= 6)
+                    for w in words
+                    if w and w[0].isalpha()
+                )
+            ):
+                return True
+    return False
+
+
+def _split_text_units_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split text into verbatim (start, end, unit_text) spans preserving soft wraps."""
+    units: list[tuple[int, int, str]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        # Advance past leading blank lines.
+        para_break = _PARAGRAPH_SPLIT_RE.search(text, pos)
+        para_end = para_break.start() if para_break else n
+        block = text[pos:para_end]
+        block_offset = pos
+        pos = para_break.end() if para_break else n
+
+        if not block.strip():
+            continue
+
+        # Partition block into heading lines, bullet items, and prose sub-blocks.
+        sub_spans: list[tuple[int, int]] = []
+        cursor = 0
+        line_matches = list(re.finditer(r"[^\n]+", block))
+        cur_start: int | None = None
+        cur_end: int | None = None
+        cur_kind: str | None = None
+
+        for lm in line_matches:
+            ls, le = lm.span()
+            raw_line = lm.group(0)
+            stripped_line = raw_line.strip()
+            if not stripped_line:
+                continue
+            is_bullet = bool(_BULLET_LINE_RE.match(raw_line))
+            is_heading = bool(_HEADING_LINE_RE.match(stripped_line))
+            is_table = stripped_line.startswith("|") and stripped_line.endswith("|")
+
+            if is_heading:
+                if cur_start is not None and cur_end is not None:
+                    sub_spans.append((cur_start, cur_end))
+                sub_spans.append((ls, le))
+                cur_start = cur_end = cur_kind = None
+            elif is_bullet:
+                if cur_start is not None and cur_end is not None:
+                    sub_spans.append((cur_start, cur_end))
+                cur_start, cur_end, cur_kind = ls, le, "bullet"
+            elif is_table:
+                if cur_start is not None and cur_end is not None:
+                    sub_spans.append((cur_start, cur_end))
+                sub_spans.append((ls, le))
+                cur_start = cur_end = cur_kind = None
+            elif cur_kind == "bullet":
+                # Continuation line of a wrapped bullet item (indented or mid-sentence).
+                if raw_line.startswith((" ", "\t")) or (
+                    cur_end is not None
+                    and not block[cur_start:cur_end].rstrip().endswith((".", "!", "?"))
+                ):
+                    cur_end = le
+                else:
+                    sub_spans.append((cur_start, cur_end))
+                    cur_start, cur_end, cur_kind = ls, le, "prose"
+            else:
+                if cur_start is None:
+                    cur_start, cur_end, cur_kind = ls, le, "prose"
+                else:
+                    cur_end = le
+            cursor = le
+        _ = cursor
+        if cur_start is not None and cur_end is not None:
+            sub_spans.append((cur_start, cur_end))
+
+        for ss, se in sub_spans:
+            sub = block[ss:se]
+            # Split multi-sentence prose blocks while keeping wrapped single sentences intact.
+            if (
+                not _BULLET_LINE_RE.match(sub)
+                and not sub.lstrip().startswith("|")
+                and not _HEADING_LINE_RE.match(sub.strip())
+            ):
+                sent_start = 0
+                for sm in re.finditer(r"(?<=[.!?])[ \t\n]+(?=[A-Z0-9])", sub):
+                    part_end = sm.start()
+                    abs_s = block_offset + ss + sent_start
+                    abs_e = block_offset + ss + part_end
+                    piece = text[abs_s:abs_e].strip()
+                    if piece:
+                        lead = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].lstrip())
+                        trail = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].rstrip())
+                        units.append((abs_s + lead, abs_e - trail, piece))
+                    sent_start = sm.end()
+                tail_s = block_offset + ss + sent_start
+                tail_e = block_offset + se
+                piece = text[tail_s:tail_e].strip()
+                if piece:
+                    lead = len(text[tail_s:tail_e]) - len(text[tail_s:tail_e].lstrip())
+                    trail = len(text[tail_s:tail_e]) - len(text[tail_s:tail_e].rstrip())
+                    units.append((tail_s + lead, tail_e - trail, piece))
+            else:
+                abs_s = block_offset + ss
+                abs_e = block_offset + se
+                piece = text[abs_s:abs_e].strip()
+                if piece:
+                    lead = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].lstrip())
+                    trail = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].rstrip())
+                    units.append((abs_s + lead, abs_e - trail, piece))
+    return units
+
+
+def _split_claim_sentences(text: str) -> list[str]:
+    """Split text into sentences with soft line wraps collapsed for claim extraction."""
+    sentences: list[str] = []
+    for _, _, unit in _split_text_units_with_spans(text):
+        collapsed = re.sub(r"\s+", " ", unit).strip()
+        if collapsed:
+            sentences.append(collapsed)
+    return sentences
+
+
+def _select_best_excerpt(question: str, text: str, max_len: int = 480) -> str:
     stripped = text.strip()
     if not stripped:
         return ""
-    raw_sentences = [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(stripped) if seg.strip()]
-    sentences = [s for s in raw_sentences if not _is_injection_sentence(s)] or raw_sentences
+    raw_units = _split_text_units_with_spans(text)
+    if not raw_units:
+        return stripped[:max_len].rstrip()
+
+    safe_units = [u for u in raw_units if not _is_injection_sentence(u[2])]
+    if not safe_units:
+        safe_units = raw_units
+
+    body_units = [u for u in safe_units if not _is_heading_only_unit(u[2])]
+    candidates = body_units or safe_units
+
     q_norms = {normalize_token(t) for t in extract_query_terms(question)}
-    best = sentences[0]
-    best_score = -1
-    for sentence in sentences:
-        s_norms = {normalize_token(w) for w in _WORD_RE.findall(sentence.lower())}
-        overlap = len(q_norms & s_norms)
-        if overlap > best_score:
-            best_score = overlap
-            best = sentence
-    if len(best) > max_len:
-        best = best[:max_len].rstrip()
-    return best
+    scored: list[tuple[int, set[str], int, int, str]] = []
+    for s, e, unit in candidates:
+        u_norms = {normalize_token(w) for w in _WORD_RE.findall(unit.lower())}
+        matched = q_norms & u_norms
+        scored.append((len(matched), matched, s, e, unit))
+
+    matching = [item for item in scored if item[0] > 0]
+    if not matching:
+        best_s, best_e, best_text = candidates[0]
+        return best_text[:max_len].rstrip() if len(best_text) > max_len else best_text
+
+    # Sort by overlap desc, preserving document order on ties.
+    matching.sort(key=lambda item: (-item[0], item[2]))
+    best_overlap, best_matched, best_s, best_e, best_text = matching[0]
+
+    # When multiple units cover distinct query terms (multi-fact bullets/sentences),
+    # try to return the tightest contiguous safe span covering them within max_len.
+    unsafe_spans = [(s, e) for s, e, u in raw_units if _is_injection_sentence(u)]
+    selected_matches: list[tuple[int, int]] = [(best_s, best_e)]
+    covered = set(best_matched)
+    for ov, matched, s, e, _ in matching[1:]:
+        new_terms = matched - covered
+        if not new_terms:
+            continue
+        if len(new_terms) < 1 or (ov == 1 and len(best_matched) >= 4):
+            # Only expand for single-term hits if they match a genuinely uncovered term.
+            pass
+        cand_s = min(min(a for a, _ in selected_matches), s)
+        cand_e = max(max(b for _, b in selected_matches), e)
+        if cand_e - cand_s > max_len:
+            continue
+        if any(not (ue <= cand_s or us >= cand_e) for us, ue in unsafe_spans):
+            continue
+        selected_matches.append((s, e))
+        covered |= matched
+
+    span_s = min(a for a, _ in selected_matches)
+    span_e = max(b for _, b in selected_matches)
+    if span_e - span_s <= max_len:
+        excerpt = text[span_s:span_e].strip()
+        if excerpt:
+            return excerpt
+
+    if len(best_text) > max_len:
+        return best_text[:max_len].rstrip()
+    return best_text
 
 
 def _extract_claims_from_hit(hit: WorkspaceChunkHit, evidence_index: int) -> list[_Claim]:
     claims: list[_Claim] = []
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(hit.text) if s.strip()]
+    sentences = _split_claim_sentences(hit.text)
     location = _format_hit_location(hit)
     for sentence in sentences:
         if _is_injection_sentence(sentence):
@@ -362,11 +599,15 @@ def _normalize_col_text(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
 
 
-def _detect_calc_op(question: str) -> str | None:
+def _detect_calc_ops(question: str) -> list[str]:
+    found: list[tuple[int, str]] = []
     for op, pattern in _CALC_OP_PATTERNS:
-        if pattern.search(question):
-            return op
-    return None
+        m = pattern.search(question)
+        if m:
+            found.append((m.start(), op))
+    found.sort(key=lambda item: item[0])
+    # Deduplicate while preserving question mention order.
+    return list(dict.fromkeys(op for _, op in found))
 
 
 def _match_columns_in_question(
@@ -375,6 +616,7 @@ def _match_columns_in_question(
 ) -> list[tuple[int, str]]:
     q_lower = _normalize_col_text(question)
     q_tokens = set(q_lower.split())
+    q_norms = {normalize_token(q) for q in q_tokens}
     scored: list[tuple[int, int, str]] = []
     for col in columns:
         c_norm = _normalize_col_text(col)
@@ -385,12 +627,63 @@ def _match_columns_in_question(
             scored.append((100 + len(c_norm), pos, col))
             continue
         c_tokens = [t for t in c_norm.split() if len(t) >= 2]
-        if c_tokens and all(
-            normalize_token(t) in {normalize_token(q) for q in q_tokens} for t in c_tokens
-        ):
-            scored.append((50 + len(c_norm), 0, col))
+        if not c_tokens:
+            continue
+        c_norms = [normalize_token(t) for t in c_tokens]
+        if all(nt in q_norms for nt in c_norms):
+            scored.append((75 + len(c_norm), 0, col))
+            continue
+        core_tokens = [t for t in c_tokens if t not in _UNIT_SUFFIX_TOKENS]
+        core_norms = [normalize_token(t) for t in core_tokens]
+        if core_norms and all(nt in q_norms for nt in core_norms):
+            pos_core = q_lower.find(core_tokens[0])
+            scored.append((60 + len(" ".join(core_tokens)), max(0, pos_core), col))
+            continue
+        matched_core = [t for t, nt in zip(core_tokens, core_norms, strict=True) if nt in q_norms]
+        if matched_core and len(core_tokens) >= 2 and len(matched_core) >= 1:
+            # Partial match on meaningful core tokens (e.g., "cost" matching "monthly_cost_usd").
+            # Skip generic single words like "monthly" unless paired with a stronger noun.
+            ratio = len(matched_core) / len(core_tokens)
+            pos_part = q_lower.find(matched_core[0])
+            scored.append((int(35 * ratio) + len(matched_core[0]), max(0, pos_part), col))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [(s, col) for s, _, col in scored]
+
+
+def _extract_row_filter_candidates(
+    question: str,
+    store: WorkspaceStore,
+    workspace_id: str,
+    table: dict[str, Any],
+) -> dict[str, list[tuple[int, str]]]:
+    """Return all distinct cell values mentioned in question, keyed by column with positions."""
+    numeric_set = {c.lower() for c in table.get("numeric_columns", [])}
+    q_lower = question.lower()
+    rows = store.get_table_rows(workspace_id, table["document_id"], limit=150)
+    by_col: dict[str, list[tuple[int, str]]] = {}
+    for col in table.get("columns", []):
+        if col.lower() in numeric_set:
+            continue
+        unique_vals: dict[str, str] = {}
+        for row in rows:
+            val = str(row["data"].get(col, "")).strip()
+            if len(val) >= 2 and val.lower() not in STOPWORDS:
+                unique_vals.setdefault(val.lower(), val)
+        matches: list[tuple[int, str]] = []
+        occupied: list[tuple[int, int]] = []
+        for val_lower, original in sorted(unique_vals.items(), key=lambda kv: -len(kv[0])):
+            m = re.search(rf"(?<![a-z0-9]){re.escape(val_lower)}(?![a-z0-9])", q_lower)
+            if not m:
+                continue
+            ms, me = m.span()
+            if any(not (me <= os or ms >= oe) for os, oe in occupied):
+                continue
+            occupied.append((ms, me))
+            matches.append((ms, original))
+        if matches:
+            matches.sort(key=lambda item: item[0])
+            by_col[col] = matches
+    return by_col
 
 
 def _extract_row_filters(
@@ -399,26 +692,214 @@ def _extract_row_filters(
     workspace_id: str,
     table: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    numeric_set = {c.lower() for c in table.get("numeric_columns", [])}
-    q_lower = question.lower()
-    rows = store.get_table_rows(workspace_id, table["document_id"], limit=150)
-    filters: list[dict[str, Any]] = []
-    used_cols: set[str] = set()
-    for col in table.get("columns", []):
-        if col.lower() in numeric_set or col in used_cols:
-            continue
-        unique_vals: dict[str, str] = {}
-        for row in rows:
-            val = str(row["data"].get(col, "")).strip()
-            if len(val) >= 2 and val.lower() not in STOPWORDS:
-                unique_vals.setdefault(val.lower(), val)
-        # Prefer longer exact cell matches first.
-        for val_lower, original in sorted(unique_vals.items(), key=lambda kv: -len(kv[0])):
-            if re.search(rf"(?<![a-z0-9]){re.escape(val_lower)}(?![a-z0-9])", q_lower):
-                filters.append({"column": col, "op": "eq", "value": original})
-                used_cols.add(col)
-                break
-    return filters
+    by_col = _extract_row_filter_candidates(question, store, workspace_id, table)
+    return [
+        {"column": col, "op": "eq", "value": matches[0][1]}
+        for col, matches in by_col.items()
+        if matches
+    ]
+
+
+def _pick_best_table_for_question(
+    question: str,
+    tables: Sequence[dict[str, Any]],
+    store: WorkspaceStore,
+    workspace_id: str,
+) -> dict[str, Any] | None:
+    q_norm = _normalize_col_text(question)
+    best: tuple[int, dict[str, Any]] | None = None
+    for table in tables:
+        col_matches = _match_columns_in_question(question, table["columns"])
+        filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
+        file_hit = bool(filename_stem and filename_stem in q_norm)
+        filter_cands = _extract_row_filter_candidates(question, store, workspace_id, table)
+        score = (
+            sum(s for s, _ in col_matches)
+            + (40 if file_hit else 0)
+            + sum(len(v) for v in filter_cands.values()) * 35
+        )
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, table)
+    return best[1] if best is not None else None
+
+
+def _detect_clause_table_intents(
+    clause: str,
+    table: dict[str, Any],
+    store: WorkspaceStore,
+    workspace_id: str,
+    *,
+    inherited_numeric_col: str | None = None,
+    file_hit: bool = False,
+) -> list[dict[str, Any]]:
+    ops = _detect_calc_ops(clause)
+    wants_rows = bool(_LIST_ROWS_RE.search(clause))
+    if not ops and not wants_rows:
+        return []
+
+    columns: list[str] = table["columns"]
+    numeric_cols: list[str] = table["numeric_columns"]
+    col_matches = _match_columns_in_question(clause, columns)
+    num_matches = [(s, c) for s, c in col_matches if c in numeric_cols]
+    filter_cands = _extract_row_filter_candidates(clause, store, workspace_id, table)
+    # Single-value filters for non-group-comparison ops.
+    single_filters = [
+        {"column": col, "op": "eq", "value": vals[0][1]}
+        for col, vals in filter_cands.items()
+        if len(vals) == 1
+    ]
+    c_lower = _normalize_col_text(clause)
+    intents: list[dict[str, Any]] = []
+
+    if ops:
+        for op in ops:
+            if op in {"diff", "ratio", "pct_change"}:
+                # 1) Same-column two-group comparison (e.g., us-east vs eu-central).
+                group_pair = next(
+                    ((col, vals) for col, vals in filter_cands.items() if len(vals) >= 2),
+                    None,
+                )
+                target_num = (
+                    num_matches[0][1]
+                    if num_matches
+                    else inherited_numeric_col
+                    or (numeric_cols[0] if len(numeric_cols) == 1 else None)
+                )
+                if group_pair is not None and target_num is not None:
+                    g_col, g_vals = group_pair
+                    intents.append(
+                        {
+                            "tool": "calculate_from_table",
+                            "document_id": table["document_id"],
+                            "operation": op,
+                            "column": target_num,
+                            "group_column": g_col,
+                            "group_a": g_vals[0][1],
+                            "group_b": g_vals[1][1],
+                            "filters": single_filters,
+                        }
+                    )
+                    continue
+                # 2) Two-column comparison (existing behavior).
+                if len(num_matches) >= 2:
+                    left_col, right_col = num_matches[0][1], num_matches[1][1]
+                    pos0 = c_lower.find(_normalize_col_text(left_col))
+                    pos1 = c_lower.find(_normalize_col_text(right_col))
+                    if pos0 != -1 and pos1 != -1 and pos1 < pos0:
+                        left_col, right_col = right_col, left_col
+                    intents.append(
+                        {
+                            "tool": "calculate_from_table",
+                            "document_id": table["document_id"],
+                            "operation": op,
+                            "column": left_col,
+                            "compare_column": right_col,
+                            "filters": single_filters,
+                        }
+                    )
+                    continue
+                continue
+
+            if op == "count":
+                target_col = col_matches[0][1] if col_matches else "*"
+                intents.append(
+                    {
+                        "tool": "calculate_from_table",
+                        "document_id": table["document_id"],
+                        "operation": "count",
+                        "column": target_col,
+                        "filters": single_filters,
+                    }
+                )
+                continue
+
+            target_num = (
+                num_matches[0][1]
+                if num_matches
+                else (
+                    inherited_numeric_col
+                    if inherited_numeric_col
+                    else (
+                        numeric_cols[0]
+                        if (len(numeric_cols) == 1 and (file_hit or single_filters))
+                        else None
+                    )
+                )
+            )
+            if target_num is not None:
+                intents.append(
+                    {
+                        "tool": "calculate_from_table",
+                        "document_id": table["document_id"],
+                        "operation": op,
+                        "column": target_num,
+                        "filters": single_filters,
+                    }
+                )
+
+    if not intents and wants_rows and (col_matches or single_filters or file_hit):
+        intents.append(
+            {
+                "tool": "query_table_rows",
+                "document_id": table["document_id"],
+                "filters": single_filters,
+                "limit": 25,
+            }
+        )
+    return intents
+
+
+def _detect_table_intents(
+    question: str,
+    tables: Sequence[dict[str, Any]],
+    store: WorkspaceStore,
+    workspace_id: str,
+) -> list[dict[str, Any]]:
+    if not tables:
+        return []
+    table = _pick_best_table_for_question(question, tables, store, workspace_id)
+    if table is None:
+        return []
+
+    q_norm = _normalize_col_text(question)
+    filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
+    file_hit = bool(filename_stem and filename_stem in q_norm)
+
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(question) if c.strip()]
+    if len(clauses) > 1:
+        combined: list[dict[str, Any]] = []
+        seen_sigs: set[str] = set()
+        # Inherit the best-matching numeric column from the overall question if a
+        # sub-clause only writes a short label like "cost" or omits the unit suffix.
+        overall_num_matches = [
+            c
+            for _, c in _match_columns_in_question(question, table["columns"])
+            if c in table["numeric_columns"]
+        ]
+        inherited_num = overall_num_matches[0] if overall_num_matches else None
+        for clause in clauses:
+            for intent in _detect_clause_table_intents(
+                clause,
+                table,
+                store,
+                workspace_id,
+                inherited_numeric_col=inherited_num,
+                file_hit=file_hit,
+            ):
+                sig = json.dumps(intent, sort_keys=True, default=str)
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    combined.append(intent)
+        if combined:
+            return combined
+
+    return _detect_clause_table_intents(
+        question,
+        table,
+        store,
+        workspace_id,
+        file_hit=file_hit,
+    )
 
 
 def _detect_table_intent(
@@ -427,99 +908,8 @@ def _detect_table_intent(
     store: WorkspaceStore,
     workspace_id: str,
 ) -> dict[str, Any] | None:
-    if not tables:
-        return None
-    op = _detect_calc_op(question)
-    wants_rows = bool(_LIST_ROWS_RE.search(question))
-    if op is None and not wants_rows:
-        return None
-
-    q_lower = question.lower()
-    best_intent: tuple[int, dict[str, Any]] | None = None
-
-    for table in tables:
-        columns: list[str] = table["columns"]
-        numeric_cols: list[str] = table["numeric_columns"]
-        col_matches = _match_columns_in_question(question, columns)
-        num_matches = [(s, c) for s, c in col_matches if c in numeric_cols]
-        filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
-        file_hit = bool(filename_stem and filename_stem in _normalize_col_text(q_lower))
-        filters = _extract_row_filters(question, store, workspace_id, table)
-        score = sum(s for s, _ in col_matches) + (40 if file_hit else 0) + len(filters) * 35
-
-        if score == 0:
-            continue
-
-        if op is not None:
-            if op in {"diff", "ratio", "pct_change"}:
-                if len(num_matches) >= 2:
-                    intent = {
-                        "tool": "calculate_from_table",
-                        "document_id": table["document_id"],
-                        "operation": op,
-                        "column": num_matches[0][1],
-                        "compare_column": num_matches[1][1],
-                        "filters": filters,
-                    }
-                    # Preserve left-to-right column mention order if found in question.
-                    pos0 = q_lower.find(_normalize_col_text(num_matches[0][1]))
-                    pos1 = q_lower.find(_normalize_col_text(num_matches[1][1]))
-                    if pos0 != -1 and pos1 != -1 and pos1 < pos0:
-                        intent["column"], intent["compare_column"] = (
-                            intent["compare_column"],
-                            intent["column"],
-                        )
-                    if best_intent is None or score > best_intent[0]:
-                        best_intent = (score, intent)
-                    continue
-                if not file_hit and not num_matches:
-                    continue
-                # Fallback if user asks diff/ratio without naming two numeric columns.
-                continue
-
-            if op == "count":
-                target_col = col_matches[0][1] if col_matches else "*"
-                intent = {
-                    "tool": "calculate_from_table",
-                    "document_id": table["document_id"],
-                    "operation": "count",
-                    "column": target_col,
-                    "filters": filters,
-                }
-                if best_intent is None or score > best_intent[0]:
-                    best_intent = (score, intent)
-                continue
-
-            target_num = (
-                num_matches[0][1]
-                if num_matches
-                else (
-                    numeric_cols[0] if (len(numeric_cols) == 1 and (file_hit or filters)) else None
-                )
-            )
-            if target_num is not None:
-                intent = {
-                    "tool": "calculate_from_table",
-                    "document_id": table["document_id"],
-                    "operation": op,
-                    "column": target_num,
-                    "filters": filters,
-                }
-                if best_intent is None or score > best_intent[0]:
-                    best_intent = (score, intent)
-                continue
-
-        if wants_rows and (col_matches or filters or file_hit):
-            intent = {
-                "tool": "query_table_rows",
-                "document_id": table["document_id"],
-                "filters": filters,
-                "limit": 25,
-            }
-            if best_intent is None or score > best_intent[0]:
-                best_intent = (score, intent)
-
-    return best_intent[1] if best_intent is not None else None
+    intents = _detect_table_intents(question, tables, store, workspace_id)
+    return intents[0] if intents else None
 
 
 def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
@@ -789,27 +1179,47 @@ class WorkspaceAgent:
                 col = str(args.get("column") or "").strip()
                 cmp_col = args.get("compare_column")
                 group_by = args.get("group_by")
+                group_column = args.get("group_column")
+                group_a = args.get("group_a")
+                group_b = args.get("group_b")
                 filters = args.get("filters") or None
-                res = self.table_engine.calculate(
-                    workspace_id,
-                    doc_id,
-                    op,
-                    col,
-                    compare_column=str(cmp_col).strip() if cmp_col else None,
-                    group_by=str(group_by).strip() if group_by else None,
-                    filters=filters,
-                )
+                if group_column and group_a is not None and group_b is not None:
+                    res = self.table_engine.compare_groups(
+                        workspace_id,
+                        doc_id,
+                        op,
+                        col,
+                        group_column=str(group_column).strip(),
+                        group_a=str(group_a).strip(),
+                        group_b=str(group_b).strip(),
+                        filters=filters,
+                    )
+                else:
+                    res = self.table_engine.calculate(
+                        workspace_id,
+                        doc_id,
+                        op,
+                        col,
+                        compare_column=str(cmp_col).strip() if cmp_col else None,
+                        group_by=str(group_by).strip() if group_by else None,
+                        filters=filters,
+                    )
                 duration = round((time.perf_counter() - start) * 1000, 2)
+                trace_input: dict[str, Any] = {
+                    "document_id": doc_id,
+                    "operation": op,
+                    "column": col,
+                    "compare_column": cmp_col,
+                    "group_by": group_by,
+                    "filters": filters or [],
+                }
+                if group_column:
+                    trace_input["group_column"] = group_column
+                    trace_input["group_a"] = group_a
+                    trace_input["group_b"] = group_b
                 trace = ToolTrace(
                     name="calculate_from_table",
-                    input={
-                        "document_id": doc_id,
-                        "operation": op,
-                        "column": col,
-                        "compare_column": cmp_col,
-                        "group_by": group_by,
-                        "filters": filters or [],
-                    },
+                    input=trace_input,
                     status="ok" if res["result"] is not None else "empty",
                     summary=f"Computed {res['formula']}.",
                     duration_ms=duration,
@@ -933,54 +1343,123 @@ class WorkspaceAgent:
         traces: list[ToolTrace],
     ) -> AnswerEvent:
         if calcs:
-            calc = calcs[0]
-            if calc["result"] is None:
-                warn_text = (
-                    " ".join(calc.get("warnings", [])) or "No matching numeric rows were found."
+            all_lines: list[str] = []
+            citations: list[Citation] = []
+            for calc_idx, calc in enumerate(calcs, start=1):
+                if calc_idx > 1:
+                    all_lines.extend(["", "---", ""])
+                if calc["result"] is None:
+                    warn_text = (
+                        " ".join(calc.get("warnings", [])) or "No matching numeric rows were found."
+                    )
+                    all_lines.append(
+                        f"I could not compute **{calc['operation']}({calc['column']})** "
+                        f"from **{calc['filename']}**: {warn_text}"
+                    )
+                    continue
+
+                ev = self._make_table_evidence(workspace_id, calc, calc_idx, is_calc=True)
+                inputs = calc.get("inputs", [])
+                table_schema = self.store.get_table_schema(workspace_id, calc["document_id"])
+                columns = (
+                    table_schema["columns"]
+                    if table_schema
+                    else (list(inputs[0]["values"].keys()) if inputs else [])
                 )
-                return AnswerEvent(
-                    answer=f"I could not compute that from **{calc['filename']}**: {warn_text}",
-                    citations=[],
-                    tools=traces,
+
+                # For min/max, highlight the exact winning row(s) and scope citation to them.
+                display_inputs = inputs
+                row_start = ev.row_start
+                row_end = ev.row_end
+                location = ev.location
+                url = ev.url
+                winning_summary = ""
+                if calc["operation"] in {"min", "max"} and inputs:
+                    try:
+                        target_val = Decimal(str(calc["result"]).replace(",", ""))
+                        matching_rows = []
+                        for entry in inputs:
+                            raw_cell = str(entry["values"].get(calc["column"], "")).strip()
+                            cleaned = raw_cell.replace("$", "").replace(",", "").replace("%", "")
+                            try:
+                                if Decimal(cleaned) == target_val:
+                                    matching_rows.append(entry)
+                            except InvalidOperation:
+                                continue
+                        if matching_rows:
+                            display_inputs = matching_rows
+                            w_nums = [int(r["row_number"]) for r in matching_rows]
+                            row_start = min(w_nums)
+                            row_end = max(w_nums)
+                            location = (
+                                f"Row {row_start}"
+                                if row_start == row_end
+                                else f"Rows {row_start}-{row_end}"
+                            )
+                            url = _build_citation_url(
+                                workspace_id=workspace_id,
+                                document_id=calc["document_id"],
+                                file_format="csv",
+                                row_start=row_start,
+                            )
+                            first_vals = matching_rows[0]["values"]
+                            kv = ", ".join(f"{k}={v}" for k, v in first_vals.items())
+                            winning_summary = f" (matching row {row_start}: {kv})"
+                    except InvalidOperation:
+                        pass
+
+                cite_num = len(citations) + 1
+                title = f"{calc['filename']} · {calc['operation']}({calc['column']})" + (
+                    f" ({location})" if location and calc["operation"] in {"min", "max"} else ""
                 )
-            ev = self._make_table_evidence(workspace_id, calc, 1, is_calc=True)
-            inputs = calc.get("inputs", [])
-            table_schema = self.store.get_table_schema(workspace_id, calc["document_id"])
-            columns = (
-                table_schema["columns"]
-                if table_schema
-                else (list(inputs[0]["values"].keys()) if inputs else [])
-            )
-            lines = [
-                f"**{calc['operation']}({calc['column']})** in **{calc['filename']}** is "
-                f"**{calc['result']}** [1].",
-                "",
-                f"**Formula:** `{calc['formula']}`",
-            ]
-            if calc.get("groups"):
-                lines.extend(["", "**Grouped results:**"])
-                for g in calc["groups"]:
-                    lines.append(f"- **{g['group']}**: `{g['result']}` (`{g['formula']}`)")
-            if inputs and columns:
-                lines.extend(
-                    ["", "**Calculation inputs:**", _format_markdown_table(columns, inputs[:25])]
+                filter_suffix = ""
+                if calc.get("filters"):
+                    f_parts = [f"{f['column']}={f['value']}" for f in calc["filters"]]
+                    filter_suffix = f" where {', '.join(f_parts)}"
+                elif calc.get("compare_groups"):
+                    ga, gb = calc["compare_groups"]
+                    filter_suffix = f" ({ga} vs {gb})"
+
+                all_lines.extend(
+                    [
+                        f"**{calc['operation']}({calc['column']})**{filter_suffix} in "
+                        f"**{calc['filename']}** is **{calc['result']}**{winning_summary} [{cite_num}].",
+                        "",
+                        f"**Formula:** `{calc['formula']}`",
+                    ]
                 )
-            if calc.get("warnings"):
-                lines.extend(["", "Notes: " + " ".join(calc["warnings"])])
-            citation = Citation(
-                id=ev.id,
-                kind="calculation",
-                title=ev.title,
-                excerpt=f"Formula: {calc['formula']}",
-                url=ev.url,
-                document_id=ev.document_id,
-                filename=ev.filename,
-                location=ev.location,
-                row_start=ev.row_start,
-                row_end=ev.row_end,
-                format="csv",
-            )
-            return AnswerEvent(answer="\n".join(lines), citations=[citation], tools=traces)
+                if calc.get("groups"):
+                    all_lines.extend(["", "**Grouped results:**"])
+                    for g in calc["groups"]:
+                        all_lines.append(f"- **{g['group']}**: `{g['result']}` (`{g['formula']}`)")
+                if display_inputs and columns:
+                    all_lines.extend(
+                        [
+                            "",
+                            "**Calculation inputs:**",
+                            _format_markdown_table(columns, display_inputs[:25]),
+                        ]
+                    )
+                if calc.get("warnings"):
+                    all_lines.extend(["", "Notes: " + " ".join(calc["warnings"])])
+
+                citations.append(
+                    Citation(
+                        id=ev.id,
+                        kind="calculation",
+                        title=title,
+                        excerpt=f"Formula: {calc['formula']}",
+                        url=url,
+                        document_id=ev.document_id,
+                        filename=ev.filename,
+                        location=location,
+                        row_start=row_start,
+                        row_end=row_end,
+                        format="csv",
+                    )
+                )
+
+            return AnswerEvent(answer="\n".join(all_lines), citations=citations, tools=traces)
 
         if row_queries:
             rq = row_queries[0]
@@ -1023,22 +1502,56 @@ class WorkspaceAgent:
             )
 
         contradictions = _detect_contradictions(question, hits)
+        q_norms = {normalize_token(t) for t in extract_query_terms(question)}
+
+        def _hit_matched_norms(h: WorkspaceChunkHit) -> set[str]:
+            hay = f"{h.text} {h.heading_path or ''} {h.filename}".lower()
+            h_norms = {normalize_token(w) for w in _WORD_RE.findall(hay)}
+            return q_norms & h_norms
+
+        hit_matches = [_hit_matched_norms(h) for h in hits]
+        best_match_count = max((len(m) for m in hit_matches), default=0)
+
         # Ensure hits involved in contradictions are always selected and cited.
         selected_indices: list[int] = []
-        seen_docs: set[str] = set()
+        covered_norms: set[str] = set()
         for c in contradictions:
             for idx in (c.claim_a.evidence_index, c.claim_b.evidence_index):
                 if idx not in selected_indices:
                     selected_indices.append(idx)
-                    seen_docs.add(hits[idx].document_id)
-        for idx, hit in enumerate(hits):
-            if idx in selected_indices:
-                continue
-            if hit.document_id not in seen_docs or len(selected_indices) < 2:
-                selected_indices.append(idx)
-                seen_docs.add(hit.document_id)
-            if len(selected_indices) >= 4:
+                    covered_norms |= hit_matches[idx]
+
+        # Rank remaining hits by uncovered query-term gain, falling back to hit order.
+        if not selected_indices:
+            selected_indices.append(0)
+            covered_norms |= hit_matches[0]
+
+        while len(selected_indices) < 4:
+            best_next: tuple[int, int, int] | None = None
+            for idx in range(len(hits)):
+                if idx in selected_indices:
+                    continue
+                matched = hit_matches[idx]
+                novel = matched - covered_norms
+                is_strong_relative = (
+                    best_match_count > 0
+                    and len(matched) >= 2
+                    and (
+                        bool(novel)
+                        and (len(matched) / best_match_count) >= 0.5
+                        or (len(matched) / best_match_count) >= 0.85
+                    )
+                    and hits[idx].document_id not in {hits[i].document_id for i in selected_indices}
+                )
+                if len(novel) >= 2 or is_strong_relative:
+                    cand = (len(novel), len(matched), -idx)
+                    if best_next is None or cand > best_next:
+                        best_next = cand
+            if best_next is None:
                 break
+            next_idx = -best_next[2]
+            selected_indices.append(next_idx)
+            covered_norms |= hit_matches[next_idx]
 
         evidence_items: list[EvidenceItem] = []
         idx_to_cite_num: dict[int, int] = {}
@@ -1317,15 +1830,16 @@ class WorkspaceAgent:
             )
 
         # Deterministic mode (no LLM provider)
-        intent = _detect_table_intent(cleaned_question, tables, self.store, workspace_id)
-        if intent is not None:
-            action = intent.pop("tool")
+        intents = _detect_table_intents(cleaned_question, tables, self.store, workspace_id)
+        for intent in intents:
+            intent_copy = dict(intent)
+            action = intent_copy.pop("tool")
             await self._emit(on_status, f"Running {action}...")
             res, tr = self._execute_tool(
                 workspace_id=workspace_id,
                 document_ids=document_ids,
                 action=action,
-                args=intent,
+                args=intent_copy,
             )
             traces.append(tr)
             if res is not None:

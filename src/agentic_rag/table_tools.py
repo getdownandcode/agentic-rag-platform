@@ -402,3 +402,132 @@ class WorkspaceTableEngine:
         if applied_filters:
             payload["filters"] = applied_filters
         return payload
+
+    def compare_groups(
+        self,
+        workspace_id: str,
+        document_id: str,
+        op: str,
+        column: str,
+        *,
+        group_column: str,
+        group_a: str,
+        group_b: str,
+        filters: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Compare the sum of a numeric column across two values of a categorical column."""
+        normalized_op = op.strip().lower()
+        if normalized_op not in _COMPARE_OPS:
+            allowed = ", ".join(sorted(_COMPARE_OPS))
+            raise ValueError(f"Unsupported group comparison op {op!r}. Allowed: {allowed}.")
+
+        schema = self._require_table(workspace_id, document_id)
+        columns: list[str] = schema["columns"]
+        resolved_col = _resolve_column(columns, column)
+        resolved_group_col = _resolve_column(columns, group_column)
+
+        all_rows = self.store.get_table_rows(workspace_id, document_id)
+        base_rows, applied_filters = _filter_rows(all_rows, columns, filters)
+
+        rows_a = [
+            r
+            for r in base_rows
+            if str(r["data"].get(resolved_group_col, "")).strip().lower() == group_a.strip().lower()
+        ]
+        rows_b = [
+            r
+            for r in base_rows
+            if str(r["data"].get(resolved_group_col, "")).strip().lower() == group_b.strip().lower()
+        ]
+        sum_a_str, _, used_a, warn_a = _compute_single_group(
+            rows=rows_a, op="sum", column=resolved_col, compare_column=None
+        )
+        sum_b_str, _, used_b, warn_b = _compute_single_group(
+            rows=rows_b, op="sum", column=resolved_col, compare_column=None
+        )
+        warnings = list(dict.fromkeys([*warn_a, *warn_b]))
+        combined_inputs = sorted(
+            [*used_a, *used_b],
+            key=lambda r: int(r["row_number"]),
+        )
+        if sum_a_str is None or sum_b_str is None:
+            return {
+                "document_id": schema["document_id"],
+                "filename": schema["filename"],
+                "operation": normalized_op,
+                "column": resolved_col,
+                "group_by": resolved_group_col,
+                "result": None,
+                "formula": (
+                    f"{normalized_op}({resolved_col}: {group_a} vs {group_b}) [missing group rows]"
+                ),
+                "inputs": [
+                    {"row_number": row["row_number"], "values": row["data"]}
+                    for row in combined_inputs
+                ],
+                "groups": [],
+                "warnings": warnings,
+            }
+
+        with localcontext() as ctx:
+            ctx.prec = _DECIMAL_PRECISION
+            val_a = Decimal(sum_a_str)
+            val_b = Decimal(sum_b_str)
+            a_fmt = format_decimal(val_a) or "0"
+            b_fmt = format_decimal(val_b) or "0"
+            label_a = f"sum({resolved_col} | {resolved_group_col}={group_a})"
+            label_b = f"sum({resolved_col} | {resolved_group_col}={group_b})"
+
+            if normalized_op == "diff":
+                res = val_a - val_b
+                res_str = format_decimal(res)
+                formula = f"{label_a} - {label_b} = {a_fmt} - {b_fmt} = {res_str}"
+            elif val_b == 0:
+                warnings.append(f"Cannot compute {normalized_op}: denominator ({group_b}) is zero.")
+                res_str = None
+                formula = f"{normalized_op}({label_a}, {label_b}) [division by zero]"
+            elif normalized_op == "ratio":
+                res = val_a / val_b
+                res_str = format_decimal(res, quantize=_RATIO_QUANT)
+                formula = f"{label_a} / {label_b} = {a_fmt} / {b_fmt} = {res_str}"
+            else:
+                res = ((val_a - val_b) / val_b) * Decimal("100")
+                res_str = format_decimal(res, quantize=_PCT_QUANT)
+                formula = (
+                    f"({label_a} - {label_b}) / {label_b} * 100 = "
+                    f"({a_fmt} - {b_fmt}) / {b_fmt} * 100 = {res_str}%"
+                )
+
+        payload: dict[str, Any] = {
+            "document_id": schema["document_id"],
+            "filename": schema["filename"],
+            "operation": normalized_op,
+            "column": resolved_col,
+            "group_by": resolved_group_col,
+            "compare_groups": [group_a, group_b],
+            "result": res_str,
+            "formula": formula,
+            "inputs": [
+                {"row_number": row["row_number"], "values": row["data"]} for row in combined_inputs
+            ],
+            "groups": [
+                {
+                    "group": group_a,
+                    "result": a_fmt,
+                    "formula": f"{label_a} = {a_fmt}",
+                    "count": len(used_a),
+                    "warnings": warn_a,
+                },
+                {
+                    "group": group_b,
+                    "result": b_fmt,
+                    "formula": f"{label_b} = {b_fmt}",
+                    "count": len(used_b),
+                    "warnings": warn_b,
+                },
+            ],
+            "warnings": warnings,
+        }
+        if applied_filters:
+            payload["filters"] = applied_filters
+        return payload

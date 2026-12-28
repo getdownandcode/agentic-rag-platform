@@ -184,8 +184,15 @@ def _is_relevant_hit(
         return False
     if total <= 2:
         return overlap >= 1
-    # Multi-term query: require >=2 matching distinctive terms OR >=50% coverage.
-    return overlap >= 2 or (overlap / total) >= 0.5
+    if total == 3:
+        return overlap >= 2
+    # Longer queries (4+ terms): guard against accidental matches on a lone
+    # generic word plus a year/number or filename token.
+    non_digit_terms = [t for t in query_terms if not t.isdigit()]
+    body_non_digit = _term_overlap_count(non_digit_terms, f"{hit.text} {hit.heading_path or ''}")
+    if non_digit_terms and body_non_digit < 2:
+        return False
+    return overlap >= 3 or (overlap / total) >= 0.5
 
 
 def _diversify_hits(hits: Sequence[WorkspaceChunkHit], limit: int) -> list[WorkspaceChunkHit]:

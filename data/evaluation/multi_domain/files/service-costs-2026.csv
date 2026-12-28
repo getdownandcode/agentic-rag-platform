@@ -1,0 +1,9 @@
+service,region,team,monthly_cost_usd,requests_millions,availability_pct
+nimbus-gateway,us-east,platform,1200,45.0,99.99
+nimbus-gateway,eu-central,platform,1000,30.0,99.98
+auth-service,us-east,identity,800,60.0,99.99
+auth-service,eu-central,identity,600,25.0,99.97
+billing-api,us-east,finance,1500,10.0,99.95
+search-index,us-east,platform,2400,80.0,99.96
+search-index,eu-central,platform,1800,50.0,99.94
+notification-worker,eu-central,identity,700,20.0,99.9

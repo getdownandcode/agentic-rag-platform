@@ -1,0 +1,206 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 891 >>
+stream
+BT
+/F2 18 Tf
+1 0 0 1 60 740 Tm
+(Nimbus API Gateway Technical Manual) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 714 Tm
+(Version 3.2 - Page 1 of 3) Tj
+ET
+BT
+/F2 14 Tf
+1 0 0 1 60 689 Tm
+(1. Architecture and Ports) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 669 Tm
+(Nimbus API Gateway routes external client requests to internal) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 654 Tm
+(microservices across stateless edge proxy nodes.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 629 Tm
+(- Default listener port: port 8443 \(HTTPS only\).) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 614 Tm
+(- Transport security: TLS 1.3 is required for all external traffic.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 599 Tm
+(- Health endpoint: health endpoint /healthz returns HTTP 200 OK) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 584 Tm
+(  when the proxy listener and config store are ready.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 569 Tm
+(- Backend communication uses mutual TLS over private VPC links.) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 862 >>
+stream
+BT
+/F2 18 Tf
+1 0 0 1 60 740 Tm
+(Nimbus API Gateway Technical Manual) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 714 Tm
+(Version 3.2 - Page 2 of 3) Tj
+ET
+BT
+/F2 14 Tf
+1 0 0 1 60 689 Tm
+(2. Rate Limits and Quotas) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 669 Tm
+(Each tenant workspace is protected by a distributed token-bucket) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 654 Tm
+(rate limiter enforced at the edge proxy layer.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 629 Tm
+(- Standard quota: 1200 requests per minute per workspace.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 614 Tm
+(- Short-term allowance: burst limit 150 requests.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 599 Tm
+(- Throttled response: HTTP 429 Retry-After header indicating) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 584 Tm
+(  the number of seconds to wait before retrying.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 569 Tm
+(- Quota counters reset on a sliding 60-second window.) Tj
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 849 >>
+stream
+BT
+/F2 18 Tf
+1 0 0 1 60 740 Tm
+(Nimbus API Gateway Technical Manual) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 714 Tm
+(Version 3.2 - Page 3 of 3) Tj
+ET
+BT
+/F2 14 Tf
+1 0 0 1 60 689 Tm
+(3. Retries and Timeouts) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 669 Tm
+(Upstream resilience policies protect backend services from) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 654 Tm
+(transient network hiccups and slow downstream responses.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 629 Tm
+(- Connect timeout: connect timeout 5 seconds.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 614 Tm
+(- Read timeout: read timeout 30 seconds.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 599 Tm
+(- Retry policy: 3 exponential backoff retries for idempotent) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 584 Tm
+(  requests returning HTTP 502, 503, or 504.) Tj
+ET
+BT
+/F1 11 Tf
+1 0 0 1 60 569 Tm
+(- Backoff timing: base delay 250 ms \(250 ms, 500 ms, 1000 ms\).) Tj
+ET
+endstream
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000133 00000 n 
+0000000203 00000 n 
+0000000278 00000 n 
+0000000414 00000 n 
+0000001355 00000 n 
+0000001491 00000 n 
+0000002403 00000 n 
+0000002540 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+3440
+%%EOF
