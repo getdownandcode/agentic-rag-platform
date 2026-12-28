@@ -172,7 +172,8 @@ def test_chat_streams_sse_status_and_answer(tmp_path: Path) -> None:
     assert all(set(item.keys()) == {"message"} for item in status_events)
 
     answer_payload = events[-1][1]
-    assert set(answer_payload.keys()) == {"answer", "citations", "tools"}
+    assert set(answer_payload.keys()) == {"answer", "answer_model", "citations", "tools"}
+    assert answer_payload["answer_model"] is None
     assert "+3.00 percentage points (+300 bps)" in answer_payload["answer"]
     assert any(
         c["kind"] == "financial" and c["url"] == "/demo/financials.csv"

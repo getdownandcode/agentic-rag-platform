@@ -1918,8 +1918,8 @@ class WorkspaceAgent:
 
         if draft.abstained:
             return AnswerEvent(
-                answer=draft.answer
-                or "I cannot answer this from the selected workspace documents.",
+                answer=draft.answer,
+                answer_model=self.provider.model,
                 citations=[],
                 tools=traces,
             )
@@ -2004,7 +2004,12 @@ class WorkspaceAgent:
         for idx, citation in enumerate(valid_citations, start=1):
             citation.id = str(idx)
 
-        return AnswerEvent(answer=answer_text, citations=valid_citations, tools=traces)
+        return AnswerEvent(
+            answer=answer_text,
+            answer_model=self.provider.model,
+            citations=valid_citations,
+            tools=traces,
+        )
 
     async def run(
         self,

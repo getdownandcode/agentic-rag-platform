@@ -85,7 +85,7 @@ export function MessageTurn({
         ) : null}
 
         {turn.status !== 'streaming' &&
-        (citationCount > 0 || turn.error || turn.status === 'aborted') ? (
+        (citationCount > 0 || turn.answer || turn.error || turn.status === 'aborted') ? (
           <div className="turn-footer">
             {citationCount > 0 ? (
               <button
@@ -112,6 +112,14 @@ export function MessageTurn({
               >
                 Retry
               </button>
+            ) : null}
+
+            {turn.answer ? (
+              <span className="answer-model">
+                {turn.answerModel ? (
+                  <>Model used <code translate="no">{turn.answerModel}</code></>
+                ) : 'Application response'}
+              </span>
             ) : null}
           </div>
         ) : null}

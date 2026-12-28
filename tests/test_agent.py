@@ -322,6 +322,7 @@ def test_agent_provider_calc_answer_includes_supporting_financial_citations(
     )
 
     assert len(result.citations) == 3
+    assert result.answer_model == "fake-1"
     assert [c.id for c in result.citations] == ["1", "2", "3"]
     assert result.citations[0].kind == "calculation"
     assert result.citations[1].kind == "financial"

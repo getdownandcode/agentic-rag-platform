@@ -1059,6 +1059,7 @@ class FinancialAgent:
                     answer_text = "\n\n".join(f"{item.excerpt} [{item.id}]" for item in citations)
                 return AnswerEvent(
                     answer=answer_text,
+                    answer_model=self.provider.model,
                     citations=citations,
                     tools=ctx.tools,
                 )

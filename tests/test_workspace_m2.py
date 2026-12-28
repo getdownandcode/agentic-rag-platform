@@ -391,6 +391,7 @@ def test_workspace_agent_single_doc_and_cross_doc_comparison(tmp_path: Path) -> 
         )
     )
     assert "on-call lead" in single.answer.lower()
+    assert single.answer_model is None
     assert len(single.citations) == 1
     assert single.citations[0].id == "1"
     assert "[1]" in single.answer
@@ -569,6 +570,7 @@ def test_workspace_agent_llm_valid_quote_and_prompt_delimiter(tmp_path: Path) ->
 
     assert "[1]" in event.answer
     assert "[doc-1]" not in event.answer
+    assert event.answer_model == "fake-model"
     assert len(event.citations) == 1
     assert event.citations[0].excerpt == (
         "Customers may request a full refund within 30 days of purchase."
@@ -608,6 +610,7 @@ def test_workspace_agent_llm_rejects_hallucinated_quote_and_abstains(tmp_path: P
     event = asyncio.run(agent.run("What is the refund policy?", workspace_id="llm-ws"))
 
     assert event.citations == []
+    assert event.answer_model is None
     assert "cannot provide a verified answer" in event.answer.lower()
 
 

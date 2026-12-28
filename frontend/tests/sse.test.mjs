@@ -211,7 +211,7 @@ describe('createSseParser', () => {
       'event: status\n' +
       'data: {"message":"Checking Northstar — FY25…"}\n\n' +
       'event: answer\n' +
-      'data: {"answer":"Revenue rose 9.5% — €42M equivalent [1].","citations":[{"id":1,"kind":"row","title":"Summary","excerpt":"Revenue €42M"}],"tools":[]}\n\n';
+      'data: {"answer":"Revenue rose 9.5% — €42M equivalent [1].","answer_model":"openai/gpt-oss-120b","citations":[{"id":1,"kind":"row","title":"Summary","excerpt":"Revenue €42M"}],"tools":[]}\n\n';
     const bytes = encoder.encode(raw);
 
     const chunks = [];
@@ -235,6 +235,7 @@ describe('createSseParser', () => {
     assert.equal(result.outcome, 'answer');
     assert.deepEqual(statuses, ['Checking Northstar — FY25…']);
     assert.equal(answerEvent.answer, 'Revenue rose 9.5% — €42M equivalent [1].');
+    assert.equal(answerEvent.answerModel, 'openai/gpt-oss-120b');
     assert.equal(answerEvent.citations[0].excerpt, 'Revenue €42M');
   });
 });

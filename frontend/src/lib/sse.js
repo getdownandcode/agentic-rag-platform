@@ -252,7 +252,7 @@ function capMessage(text, maxLength = 400) {
  * @param {{ event?: string, data?: string }} rawEvent
  * @returns
  *   | { type: 'status', message: string }
- *   | { type: 'answer', answer: string, citations: Array<any>, tools: Array<any> }
+ *   | { type: 'answer', answer: string, answerModel: string | null, citations: Array<any>, tools: Array<any> }
  *   | { type: 'error', message: string, code?: string }
  *   | null
  */
@@ -315,6 +315,9 @@ export function parseChatSseEvent(rawEvent) {
     return {
       type: 'answer',
       answer: payload.answer,
+      answerModel: typeof payload.answer_model === 'string'
+        ? capMessage(payload.answer_model, 160) || null
+        : null,
       citations: normalizeCitations(payload.citations),
       tools: normalizeTools(payload.tools),
     };
@@ -474,7 +477,7 @@ function isAbortError(error, signal) {
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
  *   onStatus?: (message: string) => void,
- *   onAnswer?: (payload: { answer: string, citations: Array<any>, tools: Array<any> }) => void,
+ *   onAnswer?: (payload: { answer: string, answerModel: string | null, citations: Array<any>, tools: Array<any> }) => void,
  *   onError?: (payload: { message: string, code?: string }) => void,
  * }} options
  * @returns {Promise<{ outcome: 'answer' | 'error' | 'aborted' }>}
@@ -588,6 +591,7 @@ export async function streamChat({
       sawAnswer = true;
       onAnswer?.({
         answer: parsed.answer,
+        answerModel: parsed.answerModel,
         citations: parsed.citations,
         tools: parsed.tools,
       });

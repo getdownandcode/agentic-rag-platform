@@ -661,12 +661,13 @@ export default function App() {
               statusMessage: message,
             }));
           },
-          onAnswer: ({ answer, citations, tools }) => {
+          onAnswer: ({ answer, answerModel, citations, tools }) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: 'complete',
               statusMessage: '',
               answer,
+              answerModel,
               citations,
               tools,
               error: null,

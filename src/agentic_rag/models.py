@@ -90,6 +90,9 @@ class AnswerEvent(BaseModel):
     """SSE answer event payload."""
 
     answer: str
+    answer_model: str | None = Field(
+        default=None, description="Model used to draft or select the returned answer."
+    )
     citations: list[Citation] = Field(default_factory=list)
     tools: list[ToolTrace] = Field(default_factory=list)
 

@@ -64,6 +64,7 @@ def test_citation_forbids_extra_fields() -> None:
 def test_answer_event_serializes_expected_shape() -> None:
     event = AnswerEvent(
         answer="Margin expanded by 3.00 pp.",
+        answer_model="report-model",
         citations=[
             Citation(
                 id="calc-1",
@@ -86,7 +87,8 @@ def test_answer_event_serializes_expected_shape() -> None:
         ],
     )
     dumped = event.model_dump(mode="json")
-    assert set(dumped.keys()) == {"answer", "citations", "tools"}
+    assert set(dumped.keys()) == {"answer", "answer_model", "citations", "tools"}
+    assert dumped["answer_model"] == "report-model"
     assert dumped["citations"][0]["id"] == "calc-1"
     assert dumped["citations"][0]["page"] is None
     assert dumped["tools"][0]["name"] == "compute_margin"
