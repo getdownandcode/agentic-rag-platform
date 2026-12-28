@@ -16,21 +16,21 @@ This run used the real Qdrant server, BGE small English dense embeddings, BM25 s
 
 A hit means a labeled page appears in the five returned passages. Mean reciprocal rank uses the first matching passage. The top five can include multiple passages from one page. Multi-source completeness is checked separately by the answer evaluator. Timings exclude browser and model-provider latency. **Dense retrieval was the best setting for this corpus and question set.** The reranker promoted some topical passages over the filing pages that contained the specific answers. These 17 queries are too few to generalize the ranking to other issuers or corpora.
 
-## End-to-end answer baseline
+## End-to-end answers
 
-The baseline sent the 22 labeled questions through the actual FastAPI SSE endpoint with dense Qdrant retrieval, the plain agent, deterministic extractive synthesis, and the two audited financial rows from the checked-in CSV. The app returned a final event for all 22 requests.
+Both runs sent all 22 labeled questions through the FastAPI SSE endpoint with dense Qdrant retrieval, the plain agent, and the two audited rows from the checked-in CSV. One used deterministic extractive synthesis. The other enabled Gemini 3.5 Flash-Lite for tool planning and answer synthesis. The API returned a final event for every request in both runs.
 
-| Metric | Extractive baseline |
-| --- | ---: |
-| Answerable cases meeting every automated check | **5/17 (29.4%)** |
-| Required facts matched in answer text | 9/41 (22.0%) |
-| Listed evidence pages cited | 9/23 (39.1%) |
-| Responses with valid inline citation IDs | 22/22 |
-| Correct abstentions | 3/5 |
-| False answers on unanswerable cases | **2/5** |
-| SSE transport errors | 0/22 |
-| Median end-to-end latency | 8.89 ms |
-| p95 end-to-end latency | 26.38 ms |
+| Metric | Extractive baseline | Gemini 3.5 Flash-Lite |
+| --- | ---: | ---: |
+| Answerable cases meeting every automated check | **5/17 (29.4%)** | 3/17 (17.6%) |
+| Required facts matched in answer text | 9/41 (22.0%) | **12/41 (29.3%)** |
+| Listed evidence pages cited | 9/23 (39.1%) | 7/23 (30.4%) |
+| Responses with valid inline citation IDs | 22/22 | 22/22 |
+| Correct abstentions | 3/5 | **5/5** |
+| False answers on unanswerable cases | 2/5 | **0/5** |
+| SSE transport errors | 0/22 | 0/22 |
+| Median end-to-end latency | 8.89 ms | 9.72 s |
+| p95 end-to-end latency | 26.38 ms | 27.46 s |
 
 A strict case pass requires every labeled fact, each listed evidence page, and valid inline references. Page counts include all labeled alternatives, so the strict measure can penalize an answer with one sufficient source. Fact regexes detect required values and phrases. Manual review is needed to establish relevance, context, absence of extra errors, and semantic support. A false answer is any non-abstaining response to a negative control. Quoting a real number can still be a false answer when it refers to a different metric or reporting scope.
 
@@ -40,6 +40,8 @@ A strict case pass requires every labeled fact, each listed evidence page, and v
 - The system found the cash flow statement and revenue breakdown. The extractive path did not calculate cash flow after capital expenditure or the service revenue share. These were relevant passages with incomplete answers.
 - Diluted EPS, finance and operating lease totals, and the original Activision acquisition were the three other strict passes. Narrative and cross-year tasks often retrieved relevant text but selected a weak or incomplete passage for the answer.
 - The FY26, FY2020, and wrong-issuer requests abstained. The Washington-only data center spend request received unrelated company-wide material. The standalone Microsoft 365 Copilot gross-margin request received consolidated results. Both are scope failures even though the cited source figures came from real filings.
+- Gemini abstained on all five negative controls and nine answerable questions. Its strict passes were the FY25 operating margin, remaining performance obligations, and the original Activision acquisition. The model selected more requested facts overall, with fewer cases satisfying the full evidence requirement and markedly longer latency.
+- Prioritize scope-aware evidence selection and deterministic arithmetic over adding a reranker on the strength of this sample. Reevaluate on held-out issuers and filings before changing the default retrieval mode.
 
 ## Reproduction
 
