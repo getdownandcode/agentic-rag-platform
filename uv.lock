@@ -61,6 +61,7 @@ retrieval = [
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
+    { name = "python-docx" },
     { name = "ruff" },
 ]
 
@@ -82,6 +83,7 @@ provides-extras = ["postgres", "retrieval", "ingest", "graph"]
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=8.3,<10" },
+    { name = "python-docx", specifier = ">=1.2,<2" },
     { name = "ruff", specifier = ">=0.11,<1" },
 ]
 

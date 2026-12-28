@@ -17,10 +17,14 @@ jobs:
         with:
           version: '0.11.23'
           enable-cache: true
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
       - run: uv sync --locked --extra postgres --extra retrieval --extra graph
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest
+      - run: uv run --no-sync python scripts/evaluate_multi_domain.py
   frontend:
     runs-on: ubuntu-latest
     defaults:
