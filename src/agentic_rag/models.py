@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-CitationKind = Literal["document", "financial", "calculation"]
+CitationKind = Literal["document", "financial", "calculation", "table"]
 ToolStatus = Literal["ok", "error", "empty", "skipped"]
 PlannerAction = Literal[
     "search_documents",
@@ -59,6 +59,13 @@ class Citation(BaseModel):
     company: str | None = None
     year: int | None = None
     page: int | None = None
+    document_id: str | None = None
+    filename: str | None = None
+    section: str | None = None
+    location: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+    format: str | None = None
 
 
 class ToolTrace(BaseModel):
@@ -153,6 +160,13 @@ class EvidenceItem(BaseModel):
     company: str | None = None
     year: int | None = None
     page: int | None = None
+    document_id: str | None = None
+    filename: str | None = None
+    section: str | None = None
+    location: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+    format: str | None = None
 
 
 class QuotedClaim(BaseModel):

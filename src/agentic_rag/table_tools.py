@@ -1,0 +1,404 @@
+"""Read-only structured table query and exact Decimal calculation tools."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from decimal import ROUND_HALF_UP, Decimal, localcontext
+from typing import Any
+
+from agentic_rag.parsers import parse_numeric_value
+from agentic_rag.workspace_store import WorkspaceStore
+
+ALLOWED_FILTER_OPS = frozenset({"eq", "neq", "contains", "gt", "gte", "lt", "lte"})
+ALLOWED_CALC_OPS = frozenset(
+    {"sum", "avg", "mean", "min", "max", "count", "diff", "ratio", "pct_change"}
+)
+_COMPARE_OPS = frozenset({"diff", "ratio", "pct_change"})
+_DECIMAL_PRECISION = 28
+_PCT_QUANT = Decimal("0.01")
+_RATIO_QUANT = Decimal("0.0001")
+_AVG_QUANT = Decimal("0.0001")
+_MAX_QUERY_LIMIT = 200
+
+
+def format_decimal(value: Decimal | None, *, quantize: Decimal | None = None) -> str | None:
+    """Format a Decimal without scientific notation or unnecessary trailing zeros."""
+    if value is None:
+        return None
+    if quantize is not None:
+        with localcontext() as ctx:
+            ctx.prec = _DECIMAL_PRECISION
+            value = value.quantize(quantize, rounding=ROUND_HALF_UP)
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
+
+
+def _resolve_column(columns: Sequence[str], requested: str, *, allow_star: bool = False) -> str:
+    candidate = requested.strip()
+    if allow_star and candidate == "*":
+        return "*"
+    by_lower = {col.lower(): col for col in columns}
+    resolved = by_lower.get(candidate.lower())
+    if resolved is None:
+        available = ", ".join(columns)
+        raise ValueError(f"Column {requested!r} not found. Available columns: {available}.")
+    return resolved
+
+
+def _normalize_filter(
+    raw_filter: Mapping[str, Any],
+    columns: Sequence[str],
+) -> tuple[str, str, Any]:
+    col_raw = raw_filter.get("column")
+    if not isinstance(col_raw, str) or not col_raw.strip():
+        raise ValueError("Each filter must include a non-empty 'column' string.")
+    column = _resolve_column(columns, col_raw)
+    op = str(raw_filter.get("op", "eq")).strip().lower()
+    if op not in ALLOWED_FILTER_OPS:
+        allowed = ", ".join(sorted(ALLOWED_FILTER_OPS))
+        raise ValueError(f"Unsupported filter op {op!r}. Allowed ops: {allowed}.")
+    if "value" not in raw_filter:
+        raise ValueError(f"Filter on column {column!r} must include a 'value'.")
+    value = raw_filter["value"]
+    if op in {"gt", "gte", "lt", "lte"} and parse_numeric_value(value) is None:
+        raise ValueError(f"Numeric filter op {op!r} requires a numeric value, got {value!r}.")
+    return column, op, value
+
+
+def _matches_filter(cell: Any, op: str, target: Any) -> bool:
+    cell_str = "" if cell is None else str(cell).strip()
+    target_str = "" if target is None else str(target).strip()
+
+    if op == "contains":
+        return target_str.lower() in cell_str.lower()
+
+    cell_num = parse_numeric_value(cell_str)
+    target_num = parse_numeric_value(target_str)
+
+    if op == "eq":
+        if cell_num is not None and target_num is not None:
+            return cell_num == target_num
+        return cell_str.lower() == target_str.lower()
+
+    if op == "neq":
+        if cell_num is not None and target_num is not None:
+            return cell_num != target_num
+        return cell_str.lower() != target_str.lower()
+
+    if cell_num is None or target_num is None:
+        return False
+    if op == "gt":
+        return cell_num > target_num
+    if op == "gte":
+        return cell_num >= target_num
+    if op == "lt":
+        return cell_num < target_num
+    if op == "lte":
+        return cell_num <= target_num
+    return False
+
+
+def _filter_rows(
+    rows: Sequence[dict[str, Any]],
+    columns: Sequence[str],
+    filters: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not filters:
+        return list(rows), []
+    normalized = [_normalize_filter(f, columns) for f in filters]
+    applied_specs = [{"column": col, "op": op, "value": val} for col, op, val in normalized]
+    matched = [
+        row
+        for row in rows
+        if all(_matches_filter(row["data"].get(col, ""), op, val) for col, op, val in normalized)
+    ]
+    return matched, applied_specs
+
+
+def _compute_single_group(
+    *,
+    rows: Sequence[dict[str, Any]],
+    op: str,
+    column: str,
+    compare_column: str | None,
+) -> tuple[str | None, str, list[dict[str, Any]], list[str]]:
+    warnings: list[str] = []
+    if not rows:
+        warnings.append("No rows matched the query filters.")
+        return None, f"{op}({column}) [0 matching rows]", [], warnings
+
+    if op == "count":
+        if column == "*":
+            count_val = len(rows)
+            return (
+                str(count_val),
+                f"count(*) = {count_val}",
+                list(rows),
+                warnings,
+            )
+        used = [r for r in rows if str(r["data"].get(column, "")).strip() != ""]
+        skipped = len(rows) - len(used)
+        if skipped:
+            warnings.append(f"Excluded {skipped} row(s) with blank {column!r}.")
+        return (
+            str(len(used)),
+            f"count({column}) = {len(used)}",
+            used,
+            warnings,
+        )
+
+    if op in _COMPARE_OPS:
+        assert compare_column is not None
+        left_vals: list[Decimal] = []
+        right_vals: list[Decimal] = []
+        used_rows: list[dict[str, Any]] = []
+        skipped = 0
+        for row in rows:
+            lv = parse_numeric_value(row["data"].get(column))
+            rv = parse_numeric_value(row["data"].get(compare_column))
+            if lv is None or rv is None:
+                skipped += 1
+                continue
+            left_vals.append(lv)
+            right_vals.append(rv)
+            used_rows.append(row)
+        if skipped:
+            warnings.append(
+                f"Skipped {skipped} row(s) with non-numeric values in "
+                f"{column!r} or {compare_column!r}."
+            )
+        if not used_rows:
+            warnings.append(f"No numeric rows found for columns {column!r} and {compare_column!r}.")
+            return None, f"{op}({column}, {compare_column}) [no numeric rows]", [], warnings
+
+        with localcontext() as ctx:
+            ctx.prec = _DECIMAL_PRECISION
+            left_sum = sum(left_vals, Decimal("0"))
+            right_sum = sum(right_vals, Decimal("0"))
+            left_str = format_decimal(left_sum) or "0"
+            right_str = format_decimal(right_sum) or "0"
+            prefix = (
+                f"{column} - {compare_column}"
+                if len(used_rows) == 1
+                else (f"sum({column}) - sum({compare_column})")
+            )
+            if op == "diff":
+                res = left_sum - right_sum
+                res_str = format_decimal(res)
+                formula = f"{prefix} = {left_str} - {right_str} = {res_str}"
+                return res_str, formula, used_rows, warnings
+            if right_sum == 0:
+                warnings.append(f"Cannot compute {op}: denominator ({compare_column}) is zero.")
+                return (
+                    None,
+                    f"{op}({column}, {compare_column}) [division by zero]",
+                    used_rows,
+                    warnings,
+                )
+            if op == "ratio":
+                res = left_sum / right_sum
+                res_str = format_decimal(res, quantize=_RATIO_QUANT)
+                ratio_expr = (
+                    f"{column} / {compare_column}"
+                    if len(used_rows) == 1
+                    else f"sum({column}) / sum({compare_column})"
+                )
+                formula = f"{ratio_expr} = {left_str} / {right_str} = {res_str}"
+                return res_str, formula, used_rows, warnings
+            # pct_change
+            res = ((left_sum - right_sum) / right_sum) * Decimal("100")
+            res_str = format_decimal(res, quantize=_PCT_QUANT)
+            pct_expr = (
+                f"({column} - {compare_column}) / {compare_column} * 100"
+                if len(used_rows) == 1
+                else f"(sum({column}) - sum({compare_column})) / sum({compare_column}) * 100"
+            )
+            formula = f"{pct_expr} = ({left_str} - {right_str}) / {right_str} * 100 = {res_str}%"
+            return res_str, formula, used_rows, warnings
+
+    numeric_vals: list[Decimal] = []
+    used_rows = []
+    skipped = 0
+    for row in rows:
+        num = parse_numeric_value(row["data"].get(column))
+        if num is None:
+            skipped += 1
+            continue
+        numeric_vals.append(num)
+        used_rows.append(row)
+    if skipped:
+        warnings.append(f"Skipped {skipped} row(s) with non-numeric values in {column!r}.")
+    if not numeric_vals:
+        warnings.append(f"No numeric values found in column {column!r}.")
+        return None, f"{op}({column}) [no numeric values]", [], warnings
+
+    with localcontext() as ctx:
+        ctx.prec = _DECIMAL_PRECISION
+        terms_preview = " + ".join(format_decimal(v) or "0" for v in numeric_vals[:10])
+        if len(numeric_vals) > 10:
+            terms_preview += f" + ... ({len(numeric_vals)} values)"
+        if op == "sum":
+            res = sum(numeric_vals, Decimal("0"))
+            res_str = format_decimal(res)
+            formula = f"sum({column}) = {terms_preview} = {res_str}"
+            return res_str, formula, used_rows, warnings
+        if op in {"avg", "mean"}:
+            total = sum(numeric_vals, Decimal("0"))
+            res = total / Decimal(len(numeric_vals))
+            res_str = format_decimal(res, quantize=_AVG_QUANT)
+            total_str = format_decimal(total) or "0"
+            formula = f"{op}({column}) = ({terms_preview}) / {len(numeric_vals)} = {total_str} / {len(numeric_vals)} = {res_str}"
+            return res_str, formula, used_rows, warnings
+        if op == "min":
+            res = min(numeric_vals)
+            res_str = format_decimal(res)
+            formula = f"min({column}) across {len(numeric_vals)} row(s) = {res_str}"
+            return res_str, formula, used_rows, warnings
+        # max
+        res = max(numeric_vals)
+        res_str = format_decimal(res)
+        formula = f"max({column}) across {len(numeric_vals)} row(s) = {res_str}"
+        return res_str, formula, used_rows, warnings
+
+
+class WorkspaceTableEngine:
+    """Strictly read-only CSV table query and exact Decimal calculation engine."""
+
+    def __init__(self, store: WorkspaceStore) -> None:
+        self.store = store
+
+    def list_tables(
+        self,
+        workspace_id: str,
+        document_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List ready structured tables within the workspace and optional document scope."""
+        return self.store.list_tables(workspace_id, document_ids=document_ids)
+
+    def _require_table(self, workspace_id: str, document_id: str) -> dict[str, Any]:
+        schema = self.store.get_table_schema(workspace_id, document_id)
+        if schema is None:
+            raise ValueError(
+                f"Table for document {document_id!r} was not found or is not ready "
+                f"in workspace {workspace_id!r}."
+            )
+        return schema
+
+    def query_rows(
+        self,
+        workspace_id: str,
+        document_id: str,
+        *,
+        filters: Sequence[Mapping[str, Any]] | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Return matching rows from a workspace CSV table using safe structured filters."""
+        schema = self._require_table(workspace_id, document_id)
+        columns: list[str] = schema["columns"]
+        all_rows = self.store.get_table_rows(workspace_id, document_id)
+        matched, applied_filters = _filter_rows(all_rows, columns, filters)
+        safe_limit = max(1, min(int(limit), _MAX_QUERY_LIMIT))
+        sliced = matched[:safe_limit]
+        return {
+            "document_id": schema["document_id"],
+            "filename": schema["filename"],
+            "columns": columns,
+            "numeric_columns": schema["numeric_columns"],
+            "total_rows": len(all_rows),
+            "matched_rows": len(matched),
+            "returned_rows": len(sliced),
+            "filters": applied_filters,
+            "rows": [{"row_number": row["row_number"], "values": row["data"]} for row in sliced],
+        }
+
+    def calculate(
+        self,
+        workspace_id: str,
+        document_id: str,
+        op: str,
+        column: str,
+        *,
+        compare_column: str | None = None,
+        group_by: str | None = None,
+        filters: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Perform an exact Decimal calculation over a workspace CSV table."""
+        normalized_op = op.strip().lower()
+        if normalized_op not in ALLOWED_CALC_OPS:
+            allowed = ", ".join(sorted(ALLOWED_CALC_OPS))
+            raise ValueError(f"Unsupported operation {op!r}. Allowed operations: {allowed}.")
+
+        schema = self._require_table(workspace_id, document_id)
+        columns: list[str] = schema["columns"]
+        resolved_col = _resolve_column(
+            columns,
+            column,
+            allow_star=(normalized_op == "count"),
+        )
+
+        resolved_compare: str | None = None
+        if normalized_op in _COMPARE_OPS:
+            if not compare_column or not compare_column.strip():
+                raise ValueError(f"Operation {normalized_op!r} requires 'compare_column'.")
+            resolved_compare = _resolve_column(columns, compare_column)
+
+        resolved_group_by: str | None = None
+        if group_by is not None and group_by.strip():
+            resolved_group_by = _resolve_column(columns, group_by)
+
+        all_rows = self.store.get_table_rows(workspace_id, document_id)
+        matched_rows, applied_filters = _filter_rows(all_rows, columns, filters)
+
+        result, formula, used_rows, warnings = _compute_single_group(
+            rows=matched_rows,
+            op=normalized_op,
+            column=resolved_col,
+            compare_column=resolved_compare,
+        )
+
+        groups: list[dict[str, Any]] | None = None
+        if resolved_group_by is not None:
+            buckets: dict[str, list[dict[str, Any]]] = {}
+            for row in matched_rows:
+                raw_key = str(row["data"].get(resolved_group_by, "")).strip() or "(blank)"
+                buckets.setdefault(raw_key, []).append(row)
+            groups = []
+            for key, bucket_rows in buckets.items():
+                g_result, g_formula, g_used, g_warnings = _compute_single_group(
+                    rows=bucket_rows,
+                    op=normalized_op,
+                    column=resolved_col,
+                    compare_column=resolved_compare,
+                )
+                groups.append(
+                    {
+                        "group": key,
+                        "result": g_result,
+                        "formula": g_formula,
+                        "count": len(g_used),
+                        "warnings": g_warnings,
+                    }
+                )
+
+        payload: dict[str, Any] = {
+            "document_id": schema["document_id"],
+            "filename": schema["filename"],
+            "operation": normalized_op,
+            "column": resolved_col,
+            "result": result,
+            "formula": formula,
+            "inputs": [
+                {"row_number": row["row_number"], "values": row["data"]} for row in used_rows
+            ],
+            "groups": groups,
+            "warnings": warnings,
+        }
+        if resolved_compare is not None:
+            payload["compare_column"] = resolved_compare
+        if resolved_group_by is not None:
+            payload["group_by"] = resolved_group_by
+        if applied_filters:
+            payload["filters"] = applied_filters
+        return payload
