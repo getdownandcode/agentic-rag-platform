@@ -1,8 +1,18 @@
 # Agentic RAG Platform
 
-Ask questions about annual reports and financial tables. The answer shows the report page or financial row that supports each result. Operating margins and year-over-year changes are calculated from source rows using decimal arithmetic. Missing coverage produces an explicit abstention.
+Upload PDFs, DOCX, plain text, Markdown, or CSV files into a workspace and ask questions across the selected documents. The agent searches passages, looks up table rows, and runs bounded calculations. Citations link to the original page, section, or row range. When the available evidence is insufficient, the agent can abstain.
 
-The bundled corpus covers Microsoft Corporation's FY2024 and FY2025 Forms 10-K. It runs without cloud credentials. The same API supports Docling ingestion, Qdrant, PostgreSQL, Gemini or Groq, and an optional LangGraph runner. See the [corpus and source editions](docs/corpus.md) and the [evaluation report](docs/evaluation.md).
+The local app can use lexical retrieval and extractive answers without cloud credentials. The optional Microsoft Forms 10-K collection provides a sample and a real-report benchmark. See the [corpus and source editions](docs/corpus.md) and the [evaluation report](docs/evaluation.md).
+
+## Project phase
+
+| Phase | Status |
+| --- | --- |
+| 1. Workspace storage and ingestion | Implemented for local file and folder uploads |
+| 2. Retrieval, table tools, and grounded answers | Implemented with workspace and document filters |
+| 3. Library, chat, and citation previews | Implemented for the supported document formats |
+| 4. End-to-end evaluation and public sample | Multi-domain regression suite and a separate real-report benchmark |
+| 5. Private hosted workspaces | Pending authentication, per-user access, durable file and index storage, and background jobs |
 
 ## Run locally
 
@@ -15,9 +25,9 @@ npm run build --prefix frontend
 uv run uvicorn app:app --port 8000
 ```
 
-Open [http://localhost:8000](http://localhost:8000). For frontend hot reload, run `npm run dev --prefix frontend` while Uvicorn is running. The Vite server proxies the API and demo files.
+Open [http://localhost:8000](http://localhost:8000), open the document library, and choose **Upload files** or **Upload folder**. Wait for indexing, select the documents you want to search, and open a citation to verify the evidence. The default local storage is `data/storage`. For PDFs, install Poppler's `pdftotext` or the optional Docling dependencies with `uv sync --locked --extra ingest`.
 
-Try **How did Microsoft's consolidated operating margin change from FY24 to FY25?** The answer should show 44.64% to 45.62%, with links to the audited income statements. Ask for FY27 results to see how missing coverage is handled.
+For frontend hot reload, run `npm run dev --prefix frontend` while Uvicorn is running. For the sample walkthrough, load the optional Microsoft collection and ask how its consolidated operating margin changed from FY24 to FY25.
 
 ## Full stack
 
@@ -39,6 +49,7 @@ Download the PDF from the source URL before ingesting. Run the same command with
 ## Evaluation and tests
 
 ```sh
+uv run --no-sync python scripts/evaluate_multi_domain.py --output /tmp/multi-domain-eval.json
 uv run --no-sync python -m agentic_rag.evaluate_answers \
   --base-url http://localhost:8000 --dataset data/evaluation/questions.jsonl \
   --output /tmp/microsoft-answer-run.json
@@ -46,11 +57,11 @@ uv run --no-sync pytest
 npm test --prefix frontend
 ```
 
-The answer evaluator runs the same chat endpoint as the frontend. For retrieval measurements and the limits of the scoring rubric, see the [evaluation report](docs/evaluation.md).
+The multi-domain suite creates isolated workspaces and exercises uploads, indexing, chat, and citation checks against test fixtures. The answer evaluator measures a running service against the labeled questions for the real Microsoft filings. See the [evaluation report](docs/evaluation.md) for retrieval measurements and scoring limitations.
 
 ## API and architecture
 
-`GET /health` reports the configured provider and execution mode. `POST /api/chat` accepts `question`, optional `company`, and optional numeric `year`. The SSE response sends status updates, then an `answer` with verified citations and tool traces or an `error` event. The API finishes validating the answer before streaming it to the client.
+`GET /health` reports the configured provider and execution mode. `/api/workspaces` manages the library. `POST /api/chat` accepts `question`, a `workspace_id`, and optional `document_ids`. The SSE response sends status updates, then an `answer` with citations and tool traces or an `error` event.
 
 - `ingest.py` extracts PDF layout and tables, preserves page provenance, and indexes passages in Qdrant.
 - `retrieval.py` supports dense retrieval and hybrid RRF with optional BGE reranking. The sample corpus also has an in-process lexical retriever.

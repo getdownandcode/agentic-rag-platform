@@ -2,7 +2,9 @@
 
 ## Public demo
 
-The repository root is a Vercel FastAPI project. Vercel builds the React UI using the command in `pyproject.toml`. The API and static files share an origin. Import the repository on a Hobby account for Git-based deployments. The default public configuration uses a compact Microsoft 10-K snapshot with no LLM key or database credential. Run the full-document dense and hybrid options with a separate Qdrant instance.
+The existing Vercel Hobby project serves the React UI and FastAPI from one origin. It exposes the bundled Microsoft 10-K sample. Local workspaces provide uploads and persist files and indexes under `data/storage` by default. Serverless instances use temporary storage, so the public release keeps workspace mutations disabled with `RAG_UPLOADS_ENABLED=false`. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
+
+Verify the public release with `GET /health`, `GET /api/config`, and `GET /api/workspaces`. Confirm `uploads_enabled` is false. Ask a sample question, open its citation, and check that a workspace creation request returns HTTP 403. Private hosted uploads require authenticated workspace access, durable storage, and a background indexer.
 
 Vercel Hobby includes 100 GB of fast data transfer and 1 million CDN requests per month. Usage can pause when an allowance is exhausted. See [Vercel Hobby](https://vercel.com/docs/plans/hobby) and [FastAPI on Vercel](https://vercel.com/docs/frameworks/backend/fastapi).
 
