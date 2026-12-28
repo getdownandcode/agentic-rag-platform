@@ -4,7 +4,7 @@ const PDF_PATH_RE = /\.pdf$/i;
 const SAME_ORIGIN_BASE = 'https://same-origin.invalid';
 
 /**
- * Normalize a page field into a positive integer when valid.
+ * Normalize a page or row number into a positive integer when valid.
  * @param {unknown} rawPage
  * @returns {number | null}
  */
@@ -115,24 +115,65 @@ export function formatCitationKind(rawKind, page) {
   if (value === 'pdf' || value === 'pdf_page' || value === 'page') {
     return 'PDF page';
   }
-  if (
-    value === 'row' ||
-    value === 'table' ||
-    value === 'table_row' ||
-    value === 'csv' ||
-    value === 'sheet' ||
-    value === 'spreadsheet'
-  ) {
+  if (value === 'calc' || value === 'calculation' || value === 'computed') {
+    return 'Calculation';
+  }
+  if (value === 'table' || value === 'table_row') {
+    return 'Table';
+  }
+  if (value === 'csv' || value === 'sheet' || value === 'spreadsheet') {
+    return 'Spreadsheet';
+  }
+  if (value === 'row') {
     return 'Row excerpt';
   }
+  if (value === 'section' || value === 'heading' || value === 'doc_section' || value === 'document_section') {
+    return 'Document section';
+  }
+  if (value === 'docx' || value === 'md' || value === 'markdown' || value === 'txt' || value === 'text') {
+    return 'Document section';
+  }
   if (value === 'filing' || value === 'report' || value === 'document' || value === 'doc') {
-    return page ? 'PDF page' : 'Filing excerpt';
+    return page ? 'PDF page' : 'Document section';
   }
   if (value) {
     const cleaned = value.replace(/[_-]+/g, ' ').slice(0, 40);
     return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
   }
   return page ? 'PDF page' : 'Excerpt';
+}
+
+/**
+ * Format a concise location label for a citation (e.g., "Page 2", "Section: Leave Policy", "Rows 2-9").
+ * @param {{
+ *   location?: string | null,
+ *   page?: number | null,
+ *   section?: string | null,
+ *   row_start?: number | null,
+ *   row_end?: number | null,
+ * }} citation
+ * @returns {string | null}
+ */
+export function formatCitationLocation(citation) {
+  if (!citation || typeof citation !== 'object') {
+    return null;
+  }
+  if (typeof citation.location === 'string' && citation.location.trim()) {
+    return citation.location.trim();
+  }
+  if (citation.page) {
+    return `Page ${citation.page}`;
+  }
+  if (citation.row_start) {
+    if (citation.row_end && citation.row_end !== citation.row_start) {
+      return `Rows ${citation.row_start}-${citation.row_end}`;
+    }
+    return `Row ${citation.row_start}`;
+  }
+  if (typeof citation.section === 'string' && citation.section.trim()) {
+    return `Section: ${citation.section.trim()}`;
+  }
+  return null;
 }
 
 function asTrimmedString(value, maxLength = 2000) {
@@ -167,6 +208,8 @@ export function normalizeCitation(raw, index) {
   }
 
   const page = normalizePage(raw.page);
+  const rowStart = normalizePage(raw.row_start);
+  const rowEnd = normalizePage(raw.row_end);
   const { url, rejected } = sanitizeCitationUrl(raw.url, page);
 
   let year = null;
@@ -176,19 +219,38 @@ export function normalizeCitation(raw, index) {
     year = asTrimmedString(raw.year, 32);
   }
 
+  const documentId =
+    typeof raw.document_id === 'number' && Number.isFinite(raw.document_id)
+      ? String(raw.document_id)
+      : asTrimmedString(raw.document_id, 128);
+  const filename = asTrimmedString(raw.filename, 260);
+  const section = asTrimmedString(raw.section, 200);
+  const location = asTrimmedString(raw.location, 200);
+  const formatRaw = asTrimmedString(raw.format, 24);
+  const format = formatRaw ? formatRaw.toLowerCase().replace(/^\./, '') : null;
   const excerptRaw = typeof raw.excerpt === 'string' ? raw.excerpt.replace(/\r\n?/g, '\n').trim() : '';
+
+  const fallbackKind = page ? 'pdf' : rowStart ? 'csv' : section ? 'section' : 'excerpt';
+  const kind = asTrimmedString(raw.kind, 40) ?? fallbackKind;
 
   return {
     id,
-    kind: asTrimmedString(raw.kind, 40) ?? (page ? 'pdf' : 'excerpt'),
-    kindLabel: formatCitationKind(raw.kind, page),
-    title: asTrimmedString(raw.title, 200) ?? 'Untitled source',
+    kind,
+    kindLabel: formatCitationKind(raw.kind ?? fallbackKind, page),
+    title: asTrimmedString(raw.title, 200) ?? filename ?? 'Untitled source',
     excerpt: excerptRaw,
     url,
     urlRejected: rejected,
     company: asTrimmedString(raw.company, 120),
     year,
     page,
+    document_id: documentId,
+    filename,
+    section,
+    location,
+    row_start: rowStart,
+    row_end: rowEnd ?? rowStart,
+    format,
   };
 }
 

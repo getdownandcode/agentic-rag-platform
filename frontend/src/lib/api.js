@@ -1,0 +1,189 @@
+import { sanitizeCitationUrl } from './citations.js';
+import {
+  ChatRequestError,
+  extractHttpErrorMessage,
+  getConfiguredApiBase,
+  resolveApiEndpoint,
+} from './sse.js';
+
+async function requestJson(
+  path,
+  {
+    method = 'GET',
+    body,
+    headers = {},
+    apiBase = getConfiguredApiBase(),
+    signal,
+    fetchImpl = globalThis.fetch,
+  } = {},
+) {
+  if (typeof fetchImpl !== 'function') {
+    throw new ChatRequestError('Fetch API is not available in this environment.', {
+      code: 'NO_FETCH',
+    });
+  }
+  const url = resolveApiEndpoint(apiBase, path);
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...headers,
+      },
+      body,
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') {
+      throw new ChatRequestError('Request cancelled.', { code: 'ABORTED' });
+    }
+    throw new ChatRequestError(
+      'Unable to reach the server. Check that the backend is running and try again.',
+      { code: 'NETWORK_ERROR' },
+    );
+  }
+
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  let rawText = '';
+  try {
+    rawText = await response.text();
+  } catch {
+    rawText = '';
+  }
+
+  if (!response.ok) {
+    throw new ChatRequestError(
+      extractHttpErrorMessage(response.status, contentType, rawText),
+      { status: response.status, code: 'HTTP_ERROR' },
+    );
+  }
+
+  if (!rawText.trim()) {
+    return { data: null, status: response.status };
+  }
+
+  try {
+    return { data: JSON.parse(rawText), status: response.status };
+  } catch {
+    throw new ChatRequestError('The server returned invalid JSON.', {
+      status: response.status,
+      code: 'INVALID_JSON',
+    });
+  }
+}
+
+export async function getConfig(options = {}) {
+  const { data } = await requestJson('/api/config', options);
+  return data;
+}
+
+export async function listWorkspaces(options = {}) {
+  const { data } = await requestJson('/api/workspaces', options);
+  return data;
+}
+
+export async function createWorkspace(name, options = {}) {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed) {
+    throw new ChatRequestError('Enter a workspace name.', { code: 'INVALID_INPUT' });
+  }
+  const { data } = await requestJson('/api/workspaces', {
+    ...options,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: JSON.stringify({ name: trimmed }),
+  });
+  return data;
+}
+
+export async function loadMicrosoftSample(workspaceId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/samples/microsoft`, {
+    ...options,
+    method: 'POST',
+  });
+  return data;
+}
+
+export async function listDocuments(workspaceId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/documents`, options);
+  return data;
+}
+
+export async function uploadDocument(workspaceId, file, metadata = null, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const formData = new FormData();
+  formData.append('file', file);
+  if (metadata && typeof metadata === 'object') {
+    formData.append('metadata', JSON.stringify(metadata));
+  }
+  const { data, status } = await requestJson(`/api/workspaces/${ws}/documents`, {
+    ...options,
+    method: 'POST',
+    body: formData,
+  });
+  return {
+    document: data?.document ?? null,
+    duplicate: Boolean(data?.duplicate),
+    status,
+  };
+}
+
+export async function retryDocument(workspaceId, documentId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const id = encodeURIComponent(documentId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/documents/${id}/retry`, {
+    ...options,
+    method: 'POST',
+  });
+  return data;
+}
+
+export async function deleteDocument(workspaceId, documentId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const id = encodeURIComponent(documentId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/documents/${id}`, {
+    ...options,
+    method: 'DELETE',
+  });
+  return data;
+}
+
+export async function getDocumentPreview(
+  workspaceId,
+  documentId,
+  { page, section, row, excerpt } = {},
+  options = {},
+) {
+  const ws = encodeURIComponent(workspaceId);
+  const id = encodeURIComponent(documentId);
+  const params = new URLSearchParams();
+  if (page !== undefined && page !== null && page !== '') {
+    params.set('page', String(page));
+  }
+  if (section) {
+    params.set('section', String(section));
+  }
+  if (row !== undefined && row !== null && row !== '') {
+    params.set('row', String(row));
+  }
+  if (excerpt) {
+    params.set('excerpt', String(excerpt).slice(0, 300));
+  }
+  const query = params.toString();
+  const path = `/api/workspaces/${ws}/documents/${id}/preview${query ? `?${query}` : ''}`;
+  const { data } = await requestJson(path, options);
+  if (!data || typeof data !== 'object') {
+    return null;
+  }
+  const { url: safeContentUrl } = sanitizeCitationUrl(data.content_url, data.page ?? page ?? null);
+  return {
+    ...data,
+    content_url: safeContentUrl,
+  };
+}

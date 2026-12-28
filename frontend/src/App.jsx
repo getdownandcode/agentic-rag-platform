@@ -1,13 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Composer } from './components/Composer.jsx';
 import { EmptyState } from './components/EmptyState.jsx';
 import { Header } from './components/Header.jsx';
+import { LibrarySidebar } from './components/LibrarySidebar.jsx';
 import { MessageTurn } from './components/MessageTurn.jsx';
 import { SourcesPanel } from './components/SourcesPanel.jsx';
-import { MAX_QUESTION_LENGTH } from './lib/constants.js';
+import {
+  createWorkspace,
+  deleteDocument,
+  getConfig,
+  listDocuments,
+  listWorkspaces,
+  loadMicrosoftSample,
+  retryDocument,
+  uploadDocument,
+} from './lib/api.js';
+import {
+  DEFAULT_CONFIG,
+  MAX_QUESTION_LENGTH,
+  POLL_INTERVAL_MS,
+} from './lib/constants.js';
+import { isIndexingStatus } from './lib/format.js';
 import { ChatRequestError, streamChat } from './lib/sse.js';
 
-const DESKTOP_MEDIA_QUERY = '(min-width: 960px)';
+const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
 
 function useIsDesktop() {
   const [isDesktop, setIsDesktop] = useState(() => {
@@ -37,24 +53,34 @@ function useIsDesktop() {
 
 export default function App() {
   const isDesktop = useIsDesktop();
-  const [company, setCompany] = useState('');
-  const [year, setYear] = useState('');
+  const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [workspaces, setWorkspaces] = useState([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState('');
+  const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
+
+  const [documents, setDocuments] = useState([]);
+  const [isLoadingDocs, setIsLoadingDocs] = useState(false);
+  const [docsError, setDocsError] = useState('');
+  const [selectedDocIds, setSelectedDocIds] = useState([]);
+
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadMessage, setUploadMessage] = useState(null);
+  const [isLoadingSample, setIsLoadingSample] = useState(false);
+
+  const [turnsByWorkspace, setTurnsByWorkspace] = useState({});
   const [question, setQuestion] = useState('');
   const [inputError, setInputError] = useState('');
-  const [turns, setTurns] = useState([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [confirmingClearThread, setConfirmingClearThread] = useState(false);
+
   const [selectedTurnId, setSelectedTurnId] = useState(null);
   const [activeCitationId, setActiveCitationId] = useState(null);
   const [focusRequestToken, setFocusRequestToken] = useState(0);
-  const [drawerOpen, setDrawerOpen] = useState(false);
   const [hasJumpBackTarget, setHasJumpBackTarget] = useState(false);
-  const [announcement, setAnnouncement] = useState('');
 
-  useEffect(() => {
-    if (isDesktop && drawerOpen) {
-      setDrawerOpen(false);
-    }
-  }, [isDesktop, drawerOpen]);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
 
   const abortControllerRef = useRef(null);
   const nextIdRef = useRef(1);
@@ -62,6 +88,29 @@ export default function App() {
   const threadEndRef = useRef(null);
   const lastTriggerRef = useRef(null);
   const mountedRef = useRef(true);
+  const activeWorkspaceRef = useRef('');
+
+  activeWorkspaceRef.current = activeWorkspaceId;
+
+  const turns = useMemo(
+    () => (activeWorkspaceId ? turnsByWorkspace[activeWorkspaceId] || [] : []),
+    [turnsByWorkspace, activeWorkspaceId],
+  );
+
+  const readyDocs = useMemo(
+    () => documents.filter((doc) => doc.status === 'ready'),
+    [documents],
+  );
+
+  const selectedReadyDocs = useMemo(() => {
+    const selectedSet = new Set(selectedDocIds);
+    return readyDocs.filter((doc) => selectedSet.has(doc.id));
+  }, [readyDocs, selectedDocIds]);
+
+  const hasActiveIndexing = useMemo(
+    () => documents.some((doc) => isIndexingStatus(doc.status)),
+    [documents],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -71,13 +120,149 @@ export default function App() {
     };
   }, []);
 
-  const updateTurn = useCallback((turnId, updater) => {
+  useEffect(() => {
+    if (isDesktop) {
+      if (libraryOpen) setLibraryOpen(false);
+      if (sourcesOpen) setSourcesOpen(false);
+    }
+  }, [isDesktop, libraryOpen, sourcesOpen]);
+
+  const refreshWorkspaces = useCallback(async (preferredId = '') => {
+    const data = await listWorkspaces();
+    if (!mountedRef.current) return null;
+    const list = Array.isArray(data?.workspaces) ? data.workspaces : [];
+    setWorkspaces(list);
+    if (preferredId && list.some((ws) => ws.id === preferredId)) {
+      setActiveWorkspaceId(preferredId);
+      return preferredId;
+    }
+    const nextId =
+      (data?.default_workspace_id && list.some((ws) => ws.id === data.default_workspace_id)
+        ? data.default_workspace_id
+        : list[0]?.id) || '';
+    setActiveWorkspaceId((current) => {
+      if (current && list.some((ws) => ws.id === current)) {
+        return current;
+      }
+      return nextId;
+    });
+    return nextId;
+  }, []);
+
+  const refreshDocuments = useCallback(async (workspaceId, { silent = false } = {}) => {
+    if (!workspaceId) {
+      setDocuments([]);
+      setDocsError('');
+      return [];
+    }
+    if (!silent) {
+      setIsLoadingDocs(true);
+    }
+    try {
+      const data = await listDocuments(workspaceId);
+      if (!mountedRef.current || activeWorkspaceRef.current !== workspaceId) {
+        return [];
+      }
+      const nextDocs = Array.isArray(data?.documents) ? data.documents : [];
+      setDocuments(nextDocs);
+      setDocsError('');
+      // Drop selected IDs that no longer exist or are no longer ready.
+      const readySet = new Set(
+        nextDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id),
+      );
+      setSelectedDocIds((prev) => {
+        const filtered = prev.filter((id) => readySet.has(id));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      // Keep workspace document count in sync in header dropdown.
+      setWorkspaces((prev) =>
+        prev.map((ws) =>
+          ws.id === workspaceId ? { ...ws, document_count: nextDocs.length } : ws,
+        ),
+      );
+      return nextDocs;
+    } catch (error) {
+      if (!mountedRef.current || activeWorkspaceRef.current !== workspaceId) {
+        return [];
+      }
+      if (!silent) {
+        setDocsError(error?.message || 'Unable to load workspace documents.');
+      }
+      return [];
+    } finally {
+      if (mountedRef.current && activeWorkspaceRef.current === workspaceId && !silent) {
+        setIsLoadingDocs(false);
+      }
+    }
+  }, []);
+
+  // Initial load: config + workspaces.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [configData, wsData] = await Promise.all([
+          getConfig().catch(() => null),
+          listWorkspaces(),
+        ]);
+        if (cancelled || !mountedRef.current) return;
+        if (configData && typeof configData === 'object') {
+          setConfig({ ...DEFAULT_CONFIG, ...configData });
+        }
+        const list = Array.isArray(wsData?.workspaces) ? wsData.workspaces : [];
+        setWorkspaces(list);
+        const initialId =
+          (wsData?.default_workspace_id && list.some((ws) => ws.id === wsData.default_workspace_id)
+            ? wsData.default_workspace_id
+            : list[0]?.id) || '';
+        setActiveWorkspaceId(initialId);
+      } catch (error) {
+        if (!cancelled && mountedRef.current) {
+          setDocsError(error?.message || 'Unable to connect to the backend API.');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Fetch documents when active workspace changes.
+  useEffect(() => {
+    if (!activeWorkspaceId) {
+      return;
+    }
+    setSelectedDocIds([]);
+    setUploadMessage(null);
+    setConfirmingClearThread(false);
+    setSelectedTurnId(null);
+    setActiveCitationId(null);
+    setHasJumpBackTarget(false);
+    void refreshDocuments(activeWorkspaceId);
+  }, [activeWorkspaceId, refreshDocuments]);
+
+  // Auto-poll while any document is queued or indexing.
+  useEffect(() => {
+    if (!activeWorkspaceId || !hasActiveIndexing) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      void refreshDocuments(activeWorkspaceId, { silent: true });
+    }, POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [activeWorkspaceId, hasActiveIndexing, refreshDocuments]);
+
+  const updateTurn = useCallback((workspaceId, turnId, updater) => {
     if (!mountedRef.current) {
       return;
     }
-    setTurns((prev) =>
-      prev.map((turn) => (turn.id === turnId ? updater(turn) : turn)),
-    );
+    setTurnsByWorkspace((prev) => {
+      const existing = prev[workspaceId] || [];
+      return {
+        ...prev,
+        [workspaceId]: existing.map((turn) => (turn.id === turnId ? updater(turn) : turn)),
+      };
+    });
   }, []);
 
   const scrollThreadToBottom = useCallback(() => {
@@ -101,11 +286,187 @@ export default function App() {
     abortControllerRef.current = null;
   }, []);
 
+  const handleSelectWorkspace = useCallback(
+    (nextWorkspaceId) => {
+      if (!nextWorkspaceId || nextWorkspaceId === activeWorkspaceId) {
+        return;
+      }
+      handleStop();
+      setIsStreaming(false);
+      setInputError('');
+      setActiveWorkspaceId(nextWorkspaceId);
+    },
+    [activeWorkspaceId, handleStop],
+  );
+
+  const handleCreateWorkspace = useCallback(
+    async (name) => {
+      setIsCreatingWorkspace(true);
+      try {
+        const result = await createWorkspace(name);
+        const created = result?.workspace;
+        if (created?.id) {
+          handleStop();
+          setIsStreaming(false);
+          await refreshWorkspaces(created.id);
+          setAnnouncement(`Created workspace ${created.name}.`);
+          return created;
+        }
+        return null;
+      } catch (error) {
+        setAnnouncement(error?.message || 'Failed to create workspace.');
+        return null;
+      } finally {
+        if (mountedRef.current) {
+          setIsCreatingWorkspace(false);
+        }
+      }
+    },
+    [handleStop, refreshWorkspaces],
+  );
+
+  const handleUploadFiles = useCallback(
+    async (files) => {
+      if (!activeWorkspaceId || !files || files.length === 0) {
+        return;
+      }
+      setIsUploading(true);
+      setUploadMessage(null);
+      let uploaded = 0;
+      let duplicates = 0;
+      let lastError = '';
+
+      for (const file of files) {
+        try {
+          const result = await uploadDocument(activeWorkspaceId, file);
+          if (result.duplicate) {
+            duplicates += 1;
+          } else {
+            uploaded += 1;
+          }
+        } catch (error) {
+          lastError = error?.message || `Failed to upload ${file.name}.`;
+        }
+      }
+
+      await refreshDocuments(activeWorkspaceId, { silent: true });
+
+      if (!mountedRef.current) return;
+      setIsUploading(false);
+
+      if (lastError && uploaded === 0 && duplicates === 0) {
+        setUploadMessage({ tone: 'error', text: lastError });
+      } else if (lastError) {
+        setUploadMessage({
+          tone: 'error',
+          text: `Uploaded ${uploaded}. Error: ${lastError}`,
+        });
+      } else if (duplicates > 0 && uploaded === 0) {
+        setUploadMessage({
+          tone: 'neutral',
+          text:
+            duplicates === 1
+              ? 'File already exists in this workspace.'
+              : `${duplicates} files already exist in this workspace.`,
+        });
+      } else {
+        const parts = [`Uploaded ${uploaded} ${uploaded === 1 ? 'file' : 'files'}`];
+        if (duplicates > 0) {
+          parts.push(`${duplicates} duplicate skipped`);
+        }
+        setUploadMessage({ tone: 'neutral', text: `${parts.join(', ')}. Indexing started.` });
+      }
+      setAnnouncement('Document upload complete.');
+    },
+    [activeWorkspaceId, refreshDocuments],
+  );
+
+  const handleRetryDoc = useCallback(
+    async (docId) => {
+      if (!activeWorkspaceId) return;
+      try {
+        await retryDocument(activeWorkspaceId, docId);
+        await refreshDocuments(activeWorkspaceId, { silent: true });
+        setAnnouncement('Document queued for reindexing.');
+      } catch (error) {
+        setUploadMessage({
+          tone: 'error',
+          text: error?.message || 'Unable to reindex document.',
+        });
+      }
+    },
+    [activeWorkspaceId, refreshDocuments],
+  );
+
+  const handleDeleteDoc = useCallback(
+    async (docId) => {
+      if (!activeWorkspaceId) return;
+      try {
+        await deleteDocument(activeWorkspaceId, docId);
+        setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
+        await refreshDocuments(activeWorkspaceId, { silent: true });
+        setAnnouncement('Document deleted.');
+      } catch (error) {
+        setUploadMessage({
+          tone: 'error',
+          text: error?.message || 'Unable to delete document.',
+        });
+      }
+    },
+    [activeWorkspaceId, refreshDocuments],
+  );
+
+  const handleLoadSample = useCallback(async () => {
+    if (!activeWorkspaceId) return;
+    setIsLoadingSample(true);
+    setUploadMessage(null);
+    try {
+      const result = await loadMicrosoftSample(activeWorkspaceId);
+      await refreshDocuments(activeWorkspaceId, { silent: true });
+      const loadedCount = Array.isArray(result?.documents)
+        ? result.documents.length
+        : result?.loaded
+          ? 2
+          : 0;
+      setUploadMessage({
+        tone: 'neutral',
+        text:
+          loadedCount > 0
+            ? `Sample collection ready (${loadedCount} documents).`
+            : 'Sample collection already loaded.',
+      });
+      setAnnouncement('Loaded Microsoft 10-K sample collection.');
+    } catch (error) {
+      setUploadMessage({
+        tone: 'error',
+        text: error?.message || 'Unable to load sample collection.',
+      });
+    } finally {
+      if (mountedRef.current) {
+        setIsLoadingSample(false);
+      }
+    }
+  }, [activeWorkspaceId, refreshDocuments]);
+
+  const handleToggleDoc = useCallback((docId) => {
+    setSelectedDocIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
+    );
+  }, []);
+
+  const handleSelectAllReady = useCallback(() => {
+    setSelectedDocIds(readyDocs.map((doc) => doc.id));
+  }, [readyDocs]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedDocIds([]);
+  }, []);
+
   const submitQuestion = useCallback(
     async (rawQuestion, scopeOverride) => {
       const trimmed = typeof rawQuestion === 'string' ? rawQuestion.trim() : '';
       if (!trimmed) {
-        setInputError('Enter a question about the Microsoft Corporation Form 10-K filings.');
+        setInputError('Enter a question about your documents.');
         inputRef.current?.focus();
         return;
       }
@@ -114,24 +475,34 @@ export default function App() {
         inputRef.current?.focus();
         return;
       }
+      if (!activeWorkspaceId) {
+        setInputError('No active workspace selected.');
+        return;
+      }
 
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
 
-      const appliedCompany =
-        scopeOverride && 'company' in scopeOverride ? scopeOverride.company : company;
-      const appliedYear =
-        scopeOverride && 'year' in scopeOverride ? scopeOverride.year : year;
+      const appliedDocIds =
+        scopeOverride && Array.isArray(scopeOverride.documentIds)
+          ? scopeOverride.documentIds
+          : selectedReadyDocs.map((doc) => doc.id);
+
+      const appliedDocLabels =
+        scopeOverride && Array.isArray(scopeOverride.documentLabels)
+          ? scopeOverride.documentLabels
+          : selectedReadyDocs.map((doc) => doc.filename || doc.title || doc.id);
 
       const turnId = `turn-${nextIdRef.current}`;
       nextIdRef.current += 1;
+      const targetWorkspaceId = activeWorkspaceId;
 
       const newTurn = {
         id: turnId,
         question: trimmed,
-        company: appliedCompany,
-        year: appliedYear,
+        documentIds: appliedDocIds,
+        documentLabels: appliedDocLabels,
         status: 'streaming',
         statusMessage: 'Connecting…',
         answer: '',
@@ -145,7 +516,10 @@ export default function App() {
 
       setInputError('');
       setQuestion('');
-      setTurns((prev) => [...prev, newTurn]);
+      setTurnsByWorkspace((prev) => ({
+        ...prev,
+        [targetWorkspaceId]: [...(prev[targetWorkspaceId] || []), newTurn],
+      }));
       setSelectedTurnId(turnId);
       setActiveCitationId(null);
       setHasJumpBackTarget(false);
@@ -157,17 +531,17 @@ export default function App() {
       try {
         const result = await streamChat({
           question: trimmed,
-          company: appliedCompany,
-          year: appliedYear,
+          workspaceId: targetWorkspaceId,
+          documentIds: appliedDocIds.length > 0 ? appliedDocIds : undefined,
           signal: controller.signal,
           onStatus: (message) => {
-            updateTurn(turnId, (turn) => ({
+            updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               statusMessage: message,
             }));
           },
           onAnswer: ({ answer, citations, tools }) => {
-            updateTurn(turnId, (turn) => ({
+            updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: 'complete',
               statusMessage: '',
@@ -177,13 +551,13 @@ export default function App() {
               error: null,
             }));
             setSelectedTurnId(turnId);
-            setActiveCitationId(null);
+            setActiveCitationId(citations[0]?.id ?? null);
             setAnnouncement(
               `Answer ready with ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}.`,
             );
           },
           onError: ({ message }) => {
-            updateTurn(turnId, (turn) => ({
+            updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: turn.answer ? 'complete' : 'error',
               statusMessage: '',
@@ -198,7 +572,7 @@ export default function App() {
         }
 
         if (result.outcome === 'aborted') {
-          updateTurn(turnId, (turn) => ({
+          updateTurn(targetWorkspaceId, turnId, (turn) => ({
             ...turn,
             status: turn.answer ? 'complete' : 'aborted',
             statusMessage: '',
@@ -213,7 +587,7 @@ export default function App() {
           error instanceof ChatRequestError
             ? error.message
             : 'An unexpected error occurred while contacting the server.';
-        updateTurn(turnId, (turn) => ({
+        updateTurn(targetWorkspaceId, turnId, (turn) => ({
           ...turn,
           status: 'error',
           statusMessage: '',
@@ -229,7 +603,7 @@ export default function App() {
         }
       }
     },
-    [company, year, scrollThreadToBottom, updateTurn],
+    [activeWorkspaceId, selectedReadyDocs, scrollThreadToBottom, updateTurn],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -238,8 +612,7 @@ export default function App() {
 
   const handleSelectExample = useCallback(
     (prompt) => {
-      // Examples run unscoped so stale filter selections never contradict the prompt.
-      void submitQuestion(prompt, { company: '', year: '' });
+      void submitQuestion(prompt);
     },
     [submitQuestion],
   );
@@ -250,27 +623,33 @@ export default function App() {
         return;
       }
       void submitQuestion(turn.question, {
-        company: turn.company,
-        year: turn.year,
+        documentIds: turn.documentIds || [],
+        documentLabels: turn.documentLabels || [],
       });
     },
     [isStreaming, submitQuestion],
   );
 
-  const handleReset = useCallback(() => {
+  const handleClearThread = useCallback(() => {
     handleStop();
-    setTurns([]);
+    if (activeWorkspaceId) {
+      setTurnsByWorkspace((prev) => ({
+        ...prev,
+        [activeWorkspaceId]: [],
+      }));
+    }
+    setConfirmingClearThread(false);
     setSelectedTurnId(null);
     setActiveCitationId(null);
     setHasJumpBackTarget(false);
-    setDrawerOpen(false);
+    setSourcesOpen(false);
     setInputError('');
     setQuestion('');
     setIsStreaming(false);
     setAnnouncement('Conversation cleared.');
     lastTriggerRef.current = null;
     inputRef.current?.focus();
-  }, [handleStop]);
+  }, [activeWorkspaceId, handleStop]);
 
   const handleSelectCitation = useCallback(
     (turnId, citationId, triggerEl) => {
@@ -280,28 +659,33 @@ export default function App() {
       setActiveCitationId(citationId);
       setFocusRequestToken((token) => token + 1);
       if (!isDesktop) {
-        setDrawerOpen(true);
+        setSourcesOpen(true);
       }
     },
     [isDesktop],
   );
+
+  const handleSelectCitationCard = useCallback((citationId) => {
+    setActiveCitationId(citationId);
+  }, []);
 
   const handleOpenSources = useCallback(
     (turnId, triggerEl) => {
       lastTriggerRef.current = triggerEl;
       setHasJumpBackTarget(false);
       setSelectedTurnId(turnId);
-      setActiveCitationId(null);
+      const targetTurn = turns.find((item) => item.id === turnId);
+      setActiveCitationId(targetTurn?.citations?.[0]?.id ?? null);
       if (!isDesktop) {
-        setDrawerOpen(true);
-        setAnnouncement('Sources panel opened.');
+        setSourcesOpen(true);
+        setAnnouncement('Citation viewer opened.');
       }
     },
-    [isDesktop],
+    [isDesktop, turns],
   );
 
-  const handleCloseDrawer = useCallback(() => {
-    setDrawerOpen(false);
+  const handleCloseSources = useCallback(() => {
+    setSourcesOpen(false);
     const trigger = lastTriggerRef.current;
     if (trigger && trigger.isConnected) {
       requestAnimationFrame(() => trigger.focus());
@@ -311,7 +695,7 @@ export default function App() {
   const handleJumpBack = useCallback(() => {
     const trigger = lastTriggerRef.current;
     if (!isDesktop) {
-      setDrawerOpen(false);
+      setSourcesOpen(false);
     }
     if (trigger && trigger.isConnected) {
       requestAnimationFrame(() => {
@@ -340,20 +724,123 @@ export default function App() {
       </div>
 
       <Header
-        company={company}
-        year={year}
-        onCompanyChange={setCompany}
-        onYearChange={setYear}
-        canReset={turns.length > 0}
-        onReset={handleReset}
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        onSelectWorkspace={handleSelectWorkspace}
+        onCreateWorkspace={handleCreateWorkspace}
+        isCreatingWorkspace={isCreatingWorkspace}
+        config={config}
+        readyDocCount={readyDocs.length}
+        selectedDocCount={selectedReadyDocs.length}
+        isDesktop={isDesktop}
+        libraryOpen={libraryOpen}
+        sourcesOpen={sourcesOpen}
+        onToggleLibrary={() => setLibraryOpen((open) => !open)}
+        onToggleSources={() => setSourcesOpen((open) => !open)}
+        activeSourcesCount={selectedTurn?.citations?.length ?? 0}
       />
 
-      <div className="workspace">
-        <main id="main" className="reading-pane">
+      <div className="workbench">
+        <LibrarySidebar
+          isDesktop={isDesktop}
+          isOpen={libraryOpen}
+          onClose={() => setLibraryOpen(false)}
+          documents={documents}
+          selectedDocIds={selectedDocIds}
+          onToggleDoc={handleToggleDoc}
+          onSelectAllReady={handleSelectAllReady}
+          onClearSelection={handleClearSelection}
+          onUploadFiles={handleUploadFiles}
+          isUploading={isUploading}
+          uploadMessage={uploadMessage}
+          onRetryDoc={handleRetryDoc}
+          onDeleteDoc={handleDeleteDoc}
+          onLoadSample={handleLoadSample}
+          isLoadingSample={isLoadingSample}
+          config={config}
+          isLoadingDocs={isLoadingDocs}
+          docsError={docsError}
+        />
+
+        <main id="main" className="chat-pane">
+          <div className="scope-bar">
+            <div className="scope-bar-left">
+              {selectedReadyDocs.length > 0 ? (
+                <>
+                  <span className="scope-prefix">Scope:</span>
+                  <div className="scope-chips">
+                    {selectedReadyDocs.slice(0, 3).map((doc) => (
+                      <span key={doc.id} className="scope-chip" title={doc.filename}>
+                        {doc.filename}
+                      </span>
+                    ))}
+                    {selectedReadyDocs.length > 3 ? (
+                      <span className="scope-chip">+{selectedReadyDocs.length - 3} more</span>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={handleClearSelection}
+                  >
+                    Clear scope
+                  </button>
+                </>
+              ) : (
+                <span className="scope-summary">
+                  {readyDocs.length === 0
+                    ? 'No ready documents in workspace'
+                    : `Searching all ${readyDocs.length} ready ${readyDocs.length === 1 ? 'document' : 'documents'}`}
+                </span>
+              )}
+            </div>
+
+            {turns.length > 0 ? (
+              <div className="scope-bar-right">
+                {confirmingClearThread ? (
+                  <>
+                    <span className="scope-confirm-text">Clear thread?</span>
+                    <button
+                      type="button"
+                      className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
+                      onClick={handleClearThread}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                      onClick={() => setConfirmingClearThread(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                    onClick={() => setConfirmingClearThread(true)}
+                  >
+                    Clear thread
+                  </button>
+                )}
+              </div>
+            ) : null}
+          </div>
+
           <div className="thread-scroll">
             <div className="thread-inner">
               {turns.length === 0 ? (
-                <EmptyState onSelectExample={handleSelectExample} />
+                <EmptyState
+                  documents={documents}
+                  uploadsEnabled={config?.uploads_enabled !== false}
+                  sampleEnabled={config?.sample_enabled !== false}
+                  isLoadingSample={isLoadingSample}
+                  onSelectExample={handleSelectExample}
+                  onLoadSample={handleLoadSample}
+                  onOpenLibrary={() => setLibraryOpen(true)}
+                  isDesktop={isDesktop}
+                />
               ) : (
                 <section aria-label="Conversation">
                   <h2 className="sr-only">Conversation</h2>
@@ -382,6 +869,8 @@ export default function App() {
             value={question}
             error={inputError}
             isStreaming={isStreaming}
+            readyDocCount={readyDocs.length}
+            selectedDocCount={selectedReadyDocs.length}
             inputRef={inputRef}
             onChange={(nextValue) => {
               setQuestion(nextValue);
@@ -395,15 +884,17 @@ export default function App() {
         </main>
 
         <SourcesPanel
+          workspaceId={activeWorkspaceId}
           isDesktop={isDesktop}
-          isOpen={drawerOpen}
+          isOpen={sourcesOpen}
           turn={selectedTurn}
           turnNumber={selectedTurnIndex >= 0 ? selectedTurnIndex + 1 : 0}
           activeCitationId={activeCitationId}
           focusRequestToken={focusRequestToken}
           canJumpBack={canJumpBack}
+          onSelectCitationCard={handleSelectCitationCard}
           onJumpBack={handleJumpBack}
-          onClose={handleCloseDrawer}
+          onClose={handleCloseSources}
         />
       </div>
     </div>

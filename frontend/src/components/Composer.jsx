@@ -4,6 +4,8 @@ export function Composer({
   value,
   error,
   isStreaming,
+  readyDocCount,
+  selectedDocCount,
   inputRef,
   onChange,
   onSubmit,
@@ -14,6 +16,13 @@ export function Composer({
   const describedBy = error
     ? 'composer-hint composer-count composer-error'
     : 'composer-hint composer-count';
+
+  const placeholder =
+    readyDocCount === 0
+      ? 'Upload and index a document to start asking questions…'
+      : selectedDocCount > 0
+        ? `Ask about ${selectedDocCount} selected ${selectedDocCount === 1 ? 'document' : 'documents'}…`
+        : `Ask across ${readyDocCount} ready ${readyDocCount === 1 ? 'document' : 'documents'}…`;
 
   const handleKeyDown = (event) => {
     if (event.key === 'Escape' && isStreaming) {
@@ -40,13 +49,13 @@ export function Composer({
     <div className="composer-dock">
       <form
         className="composer-form"
-        aria-label="Ask a question about Form 10-K filings"
+        aria-label="Ask a question about your documents"
         onSubmit={handleFormSubmit}
         noValidate
       >
         <div className={error ? 'composer-box composer-box-invalid' : 'composer-box'}>
           <label htmlFor="question-input" className="sr-only">
-            Question about Microsoft Corporation Form 10-K filings
+            Question about workspace documents
           </label>
           <textarea
             ref={inputRef}
@@ -56,7 +65,7 @@ export function Composer({
             rows={2}
             maxLength={MAX_QUESTION_LENGTH}
             autoComplete="off"
-            placeholder="Ask about Microsoft Corporation FY24 or FY25 Forms 10-K…"
+            placeholder={placeholder}
             value={value}
             aria-invalid={Boolean(error)}
             aria-describedby={describedBy}
@@ -83,7 +92,7 @@ export function Composer({
               {isStreaming ? (
                 <button
                   type="button"
-                  className="stop-button"
+                  className="kumo-btn kumo-btn-secondary stop-button"
                   aria-label="Stop generating answer"
                   onClick={onStop}
                 >
@@ -91,7 +100,7 @@ export function Composer({
                   <span>Stop</span>
                 </button>
               ) : (
-                <button type="submit" className="submit-button">
+                <button type="submit" className="kumo-btn kumo-btn-primary submit-button">
                   Ask
                 </button>
               )}

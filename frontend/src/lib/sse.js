@@ -32,15 +32,17 @@ export function getConfiguredApiBase() {
 }
 
 /**
- * Resolve the POST /api/chat endpoint from an optional API base.
- * Empty base defaults to same-origin "/api/chat".
+ * Resolve an API endpoint path against an optional API base URL.
+ * Empty base defaults to same-origin path.
  *
  * @param {string | undefined | null} apiBase
+ * @param {string} path
  * @returns {string}
  */
-export function resolveChatEndpoint(apiBase) {
+export function resolveApiEndpoint(apiBase, path) {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   if (apiBase === undefined || apiBase === null) {
-    return '/api/chat';
+    return normalizedPath;
   }
   if (typeof apiBase !== 'string') {
     throw new ChatRequestError('Invalid API base URL configuration.', { code: 'INVALID_API_BASE' });
@@ -51,7 +53,7 @@ export function resolveChatEndpoint(apiBase) {
 
   const trimmed = apiBase.trim();
   if (!trimmed) {
-    return '/api/chat';
+    return normalizedPath;
   }
   if (trimmed.startsWith('//')) {
     throw new ChatRequestError('Protocol-relative API base URLs are not allowed.', {
@@ -61,7 +63,7 @@ export function resolveChatEndpoint(apiBase) {
 
   if (trimmed.startsWith('/')) {
     const cleanBase = trimmed.replace(/\/+$/, '');
-    return `${cleanBase}/api/chat`;
+    return `${cleanBase}${normalizedPath}`;
   }
 
   let parsed;
@@ -80,11 +82,26 @@ export function resolveChatEndpoint(apiBase) {
     });
   }
 
+  const qIndex = normalizedPath.indexOf('?');
+  const pathPart = qIndex === -1 ? normalizedPath : normalizedPath.slice(0, qIndex);
+  const queryPart = qIndex === -1 ? '' : normalizedPath.slice(qIndex);
+
   const cleanPathname = parsed.pathname.replace(/\/+$/, '');
-  parsed.pathname = `${cleanPathname}/api/chat`;
-  parsed.search = '';
+  parsed.pathname = `${cleanPathname}${pathPart}`;
+  parsed.search = queryPart;
   parsed.hash = '';
   return parsed.toString();
+}
+
+/**
+ * Resolve the POST /api/chat endpoint from an optional API base.
+ * Empty base defaults to same-origin "/api/chat".
+ *
+ * @param {string | undefined | null} apiBase
+ * @returns {string}
+ */
+export function resolveChatEndpoint(apiBase) {
+  return resolveApiEndpoint(apiBase, '/api/chat');
 }
 
 /**
@@ -388,11 +405,17 @@ export function extractHttpErrorMessage(status, contentType, rawBody) {
 
 /**
  * Validate and build the POST /api/chat request body.
- * Omits empty optional company and year fields.
+ * Omits empty optional workspace_id, document_ids, company, and year fields.
  *
- * @param {{ question: string, company?: string, year?: string }} input
+ * @param {{
+ *   question: string,
+ *   workspaceId?: string,
+ *   documentIds?: string[],
+ *   company?: string,
+ *   year?: string,
+ * }} input
  */
-export function buildChatPayload({ question, company, year }) {
+export function buildChatPayload({ question, workspaceId, documentIds, company, year }) {
   const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
   if (!trimmedQuestion) {
     throw new ChatRequestError('Enter a question before sending.', { code: 'EMPTY_QUESTION' });
@@ -405,6 +428,23 @@ export function buildChatPayload({ question, company, year }) {
   }
 
   const payload = { question: trimmedQuestion };
+  if (typeof workspaceId === 'string' && workspaceId.trim()) {
+    payload.workspace_id = workspaceId.trim();
+  }
+  if (Array.isArray(documentIds) && documentIds.length > 0) {
+    const seen = new Set();
+    const cleaned = [];
+    for (const rawId of documentIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : typeof rawId === 'number' ? String(rawId) : '';
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        cleaned.push(id);
+      }
+    }
+    if (cleaned.length > 0) {
+      payload.document_ids = cleaned;
+    }
+  }
   if (typeof company === 'string' && company.trim()) {
     payload.company = company.trim();
   }
@@ -426,6 +466,8 @@ function isAbortError(error, signal) {
  *
  * @param {{
  *   question: string,
+ *   workspaceId?: string,
+ *   documentIds?: string[],
  *   company?: string,
  *   year?: string,
  *   apiBase?: string,
@@ -439,6 +481,8 @@ function isAbortError(error, signal) {
  */
 export async function streamChat({
   question,
+  workspaceId,
+  documentIds,
   company,
   year,
   apiBase = getConfiguredApiBase(),
@@ -448,7 +492,7 @@ export async function streamChat({
   onAnswer,
   onError,
 }) {
-  const payload = buildChatPayload({ question, company, year });
+  const payload = buildChatPayload({ question, workspaceId, documentIds, company, year });
   const endpoint = resolveChatEndpoint(apiBase);
 
   if (typeof fetchImpl !== 'function') {

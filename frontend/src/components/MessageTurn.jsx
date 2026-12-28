@@ -13,6 +13,7 @@ export function MessageTurn({
   const citationCount = turn.citations.length;
   const toolCount = turn.tools.length;
   const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
+  const scopedLabels = Array.isArray(turn.documentLabels) ? turn.documentLabels : [];
 
   return (
     <article
@@ -23,6 +24,13 @@ export function MessageTurn({
       <div className="question-block">
         <div className="turn-meta-row">
           <span className="turn-index">Question {index + 1}</span>
+          {scopedLabels.length > 0 ? (
+            <span className="filter-tag">
+              {scopedLabels.length === 1
+                ? scopedLabels[0]
+                : `${scopedLabels.length} selected docs`}
+            </span>
+          ) : null}
           {turn.company ? (
             <span className="filter-tag" translate="no">
               {turn.company}
@@ -73,15 +81,16 @@ export function MessageTurn({
           </div>
         ) : null}
 
-        {turn.status !== 'streaming' && (citationCount > 0 || turn.error || turn.status === 'aborted') ? (
+        {turn.status !== 'streaming' &&
+        (citationCount > 0 || turn.error || turn.status === 'aborted') ? (
           <div className="turn-footer">
             {citationCount > 0 ? (
               <button
                 type="button"
                 className={
                   isSelectedTurn && isDesktop
-                    ? 'action-link-button action-link-button-active'
-                    : 'action-link-button'
+                    ? 'kumo-btn kumo-btn-secondary kumo-btn-sm action-sources-active'
+                    : 'kumo-btn kumo-btn-secondary kumo-btn-sm'
                 }
                 aria-current={isSelectedTurn && isDesktop ? 'true' : undefined}
                 onClick={(event) => onOpenSources(turn.id, event.currentTarget)}
@@ -95,7 +104,7 @@ export function MessageTurn({
             {turn.error || turn.status === 'aborted' ? (
               <button
                 type="button"
-                className="action-link-button"
+                className="kumo-btn kumo-btn-secondary kumo-btn-sm"
                 onClick={() => onRetry(turn)}
               >
                 Retry
@@ -121,9 +130,7 @@ export function MessageTurn({
                   strokeLinejoin="round"
                 />
               </svg>
-              <span>
-                Tools used ({toolCount})
-              </span>
+              <span>Tools used ({toolCount})</span>
             </summary>
             <ul className="tools-list">
               {turn.tools.map((tool) => (

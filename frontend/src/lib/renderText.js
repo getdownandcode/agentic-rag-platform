@@ -3,18 +3,89 @@ const HEADING_RE = /^#{1,4}\s+(.+?)\s*$/;
 const UNORDERED_ITEM_RE = /^\s*[-*•]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*\d+[.)]\s+(.+)$/;
 const CONTINUATION_RE = /^\s{2,}(.+)$/;
+const TABLE_SEPARATOR_CELL_RE = /^:?-{2,}:?$/;
+const DISCREPANCY_RE = /^(?:>\s*)?(?:\*\*)?discrepancy(?:\s*note)?\s*:(?:\*\*)?\s*(.*)$/i;
 const INLINE_TOKEN_PATTERN =
-  '\\*\\*([^*\\n]+?)\\*\\*|\\[(\\d+(?:\\s*[,;]\\s*\\d+)*)\\]|\\[([A-Za-z0-9_-]{1,16})\\]';
+  '`([^`\\n]+?)`|\\*\\*([^*\\n]+?)\\*\\*|\\[(\\d+(?:\\s*[,;]\\s*\\d+)*)\\]|\\[([A-Za-z0-9_-]{1,16})\\]';
+
+function splitTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) {
+    return null;
+  }
+  let inner = trimmed;
+  if (inner.startsWith('|')) {
+    inner = inner.slice(1);
+  }
+  if (inner.endsWith('|') && !inner.endsWith('\\|')) {
+    inner = inner.slice(0, -1);
+  }
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length && inner[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignmentRow(line, expectedColumns) {
+  const cells = splitTableRow(line);
+  if (!cells || cells.length === 0) {
+    return null;
+  }
+  if (expectedColumns && cells.length !== expectedColumns) {
+    return null;
+  }
+  const alignments = [];
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i].replace(/\s+/g, '');
+    if (!TABLE_SEPARATOR_CELL_RE.test(cell)) {
+      return null;
+    }
+    if (cell.startsWith(':') && cell.endsWith(':')) {
+      alignments.push('center');
+    } else if (cell.endsWith(':')) {
+      alignments.push('right');
+    } else {
+      alignments.push('left');
+    }
+  }
+  return alignments;
+}
+
+function normalizeRowCells(cells, columnCount) {
+  if (cells.length === columnCount) {
+    return cells;
+  }
+  if (cells.length > columnCount) {
+    return cells.slice(0, columnCount);
+  }
+  return [...cells, ...Array(columnCount - cells.length).fill('')];
+}
 
 /**
- * Parse plain answer text into safe structural blocks (paragraphs, headings, lists).
- * Does not produce HTML.
+ * Parse plain answer text into safe structural blocks (paragraphs, headings, lists,
+ * GitHub-style Markdown tables, and discrepancy callouts). Does not produce HTML.
  *
  * @param {string} text
  * @returns {Array<
  *   | { type: 'heading', text: string }
  *   | { type: 'paragraph', lines: string[] }
  *   | { type: 'list', ordered: boolean, items: string[] }
+ *   | { type: 'table', headers: string[], alignments: Array<'left'|'center'|'right'>, rows: string[][] }
+ *   | { type: 'callout', variant: 'discrepancy', lines: string[] }
  * >}
  */
 export function parseAnswerBlocks(text) {
@@ -26,6 +97,7 @@ export function parseAnswerBlocks(text) {
   const blocks = [];
   let currentParagraph = null;
   let currentList = null;
+  let currentCallout = null;
 
   const flushParagraph = () => {
     if (currentParagraph && currentParagraph.lines.length > 0) {
@@ -41,26 +113,88 @@ export function parseAnswerBlocks(text) {
     currentList = null;
   };
 
+  const flushCallout = () => {
+    if (currentCallout && currentCallout.lines.length > 0) {
+      blocks.push(currentCallout);
+    }
+    currentCallout = null;
+  };
+
+  const flushAll = () => {
+    flushParagraph();
+    flushList();
+    flushCallout();
+  };
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
     if (BLANK_LINE_RE.test(line)) {
-      flushParagraph();
-      flushList();
+      flushAll();
       continue;
+    }
+
+    // Check for GitHub-style Markdown table starting at line i.
+    if (line.includes('|') && i + 1 < lines.length) {
+      const headerCells = splitTableRow(line);
+      const alignments = headerCells
+        ? parseTableAlignmentRow(lines[i + 1], headerCells.length)
+        : null;
+      if (headerCells && headerCells.length > 0 && alignments) {
+        flushAll();
+        const rows = [];
+        let rowIdx = i + 2;
+        while (rowIdx < lines.length && !BLANK_LINE_RE.test(lines[rowIdx]) && lines[rowIdx].includes('|')) {
+          const rowCells = splitTableRow(lines[rowIdx]);
+          if (!rowCells || rowCells.length === 0) {
+            break;
+          }
+          rows.push(normalizeRowCells(rowCells, headerCells.length));
+          rowIdx += 1;
+        }
+        blocks.push({
+          type: 'table',
+          headers: headerCells,
+          alignments,
+          rows,
+        });
+        i = rowIdx - 1;
+        continue;
+      }
     }
 
     const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
-      flushParagraph();
-      flushList();
+      flushAll();
       blocks.push({ type: 'heading', text: headingMatch[1] });
       continue;
+    }
+
+    const discrepancyMatch = line.trim().match(DISCREPANCY_RE);
+    if (discrepancyMatch) {
+      flushAll();
+      const firstLine = discrepancyMatch[1] ? discrepancyMatch[1].trim() : '';
+      currentCallout = {
+        type: 'callout',
+        variant: 'discrepancy',
+        lines: firstLine ? [firstLine] : [],
+      };
+      continue;
+    }
+
+    if (currentCallout) {
+      const cleaned = line.trim().replace(/^>\s?/, '');
+      if (cleaned) {
+        currentCallout.lines.push(cleaned);
+        continue;
+      }
+      flushCallout();
     }
 
     const unorderedMatch = line.match(UNORDERED_ITEM_RE);
     if (unorderedMatch) {
       flushParagraph();
+      flushCallout();
       if (!currentList || currentList.ordered) {
         flushList();
         currentList = { type: 'list', ordered: false, items: [] };
@@ -72,6 +206,7 @@ export function parseAnswerBlocks(text) {
     const orderedMatch = line.match(ORDERED_ITEM_RE);
     if (orderedMatch) {
       flushParagraph();
+      flushCallout();
       if (!currentList || !currentList.ordered) {
         flushList();
         currentList = { type: 'list', ordered: true, items: [] };
@@ -96,20 +231,20 @@ export function parseAnswerBlocks(text) {
     currentParagraph.lines.push(line);
   }
 
-  flushParagraph();
-  flushList();
+  flushAll();
 
   return blocks;
 }
 
 /**
- * Parse inline safe tokens: balanced **strong** segments and clickable [id] citation markers.
- * Unknown citation IDs stay plain text.
+ * Parse inline safe tokens: inline `code`, balanced **strong** segments,
+ * and clickable [id] citation markers. Unknown citation IDs stay plain text.
  *
  * @param {string} text
  * @param {Set<string>} citationIds
  * @returns {Array<
  *   | { type: 'text', value: string }
+ *   | { type: 'code', value: string }
  *   | { type: 'citation', id: string, label: string }
  *   | { type: 'strong', tokens: Array<any> }
  * >}
@@ -133,7 +268,6 @@ export function parseInlineTokens(text, citationIds = new Set()) {
   };
 
   let lastIndex = 0;
-  // Fresh RegExp instance per call keeps recursive **strong** parsing re-entrant.
   const regex = new RegExp(INLINE_TOKEN_PATTERN, 'g');
   let match;
 
@@ -142,9 +276,11 @@ export function parseInlineTokens(text, citationIds = new Set()) {
       pushText(text.slice(lastIndex, match.index));
     }
 
-    const [fullMatch, strongContent, numericList, alphaId] = match;
+    const [fullMatch, codeContent, strongContent, numericList, alphaId] = match;
 
-    if (strongContent !== undefined) {
+    if (codeContent !== undefined) {
+      tokens.push({ type: 'code', value: codeContent });
+    } else if (strongContent !== undefined) {
       tokens.push({
         type: 'strong',
         tokens: parseInlineTokens(strongContent, citationIds),
@@ -181,4 +317,54 @@ export function parseInlineTokens(text, citationIds = new Set()) {
   }
 
   return tokens;
+}
+
+/**
+ * Split text into safe segments marking occurrences of a highlighted excerpt
+ * (case-insensitive substring match). Never produces HTML.
+ *
+ * @param {string} text
+ * @param {string | null | undefined} needle
+ * @returns {Array<{ text: string, match: boolean }>}
+ */
+export function splitHighlightSegments(text, needle) {
+  if (typeof text !== 'string' || !text) {
+    return [];
+  }
+  const cleanNeedle = typeof needle === 'string' ? needle.trim() : '';
+  if (!cleanNeedle || cleanNeedle.length < 3) {
+    return [{ text, match: false }];
+  }
+
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = cleanNeedle.toLowerCase();
+  const index = lowerText.indexOf(lowerNeedle);
+  if (index === -1) {
+    // Fall back to a whitespace-normalized probe of the first 60 chars.
+    const collapsedNeedle = lowerNeedle.replace(/\s+/g, ' ');
+    const probe = collapsedNeedle.slice(0, Math.min(60, collapsedNeedle.length)).trim();
+    if (probe.length >= 12) {
+      const probeIndex = lowerText.indexOf(probe);
+      if (probeIndex !== -1) {
+        const end = Math.min(text.length, probeIndex + probe.length);
+        const parts = [];
+        if (probeIndex > 0) parts.push({ text: text.slice(0, probeIndex), match: false });
+        parts.push({ text: text.slice(probeIndex, end), match: true });
+        if (end < text.length) parts.push({ text: text.slice(end), match: false });
+        return parts;
+      }
+    }
+    return [{ text, match: false }];
+  }
+
+  const parts = [];
+  if (index > 0) {
+    parts.push({ text: text.slice(0, index), match: false });
+  }
+  const end = index + cleanNeedle.length;
+  parts.push({ text: text.slice(index, end), match: true });
+  if (end < text.length) {
+    parts.push({ text: text.slice(end), match: false });
+  }
+  return parts;
 }

@@ -1,38 +1,112 @@
 export const MAX_QUESTION_LENGTH = 1000;
 
-export const DEMO_SCOPE = {
-  company: 'Microsoft Corporation',
-  yearsLabel: 'FY24 and FY25',
-  notice:
-    'Microsoft Corporation Forms 10-K for FY24 and FY25.',
+export const POLL_INTERVAL_MS = 1200;
+
+export const ACCEPTED_FORMATS = ['.pdf', '.docx', '.txt', '.md', '.csv'];
+
+export const ACCEPTED_INPUT_ATTR = ACCEPTED_FORMATS.join(',');
+
+export const DEFAULT_CONFIG = {
+  uploads_enabled: true,
+  sample_enabled: true,
+  retrieval_mode: 'hybrid',
+  provider: 'local',
+  max_upload_bytes: 25 * 1024 * 1024,
+  accepted_formats: ACCEPTED_FORMATS,
 };
 
-export const COMPANY_OPTIONS = [
-  { value: '', label: 'All companies' },
-  { value: 'Microsoft Corporation', label: 'Microsoft Corporation' },
-];
+export const STATUS_META = {
+  queued: { label: 'Queued', tone: 'warning' },
+  indexing: { label: 'Indexing', tone: 'info' },
+  ready: { label: 'Ready', tone: 'success' },
+  failed: { label: 'Failed', tone: 'danger' },
+};
 
-export const YEAR_OPTIONS = [
-  { value: '', label: 'All years' },
-  { value: '2024', label: 'FY24' },
-  { value: '2025', label: 'FY25' },
-];
+export const FORMAT_LABELS = {
+  pdf: 'PDF',
+  docx: 'DOCX',
+  txt: 'TXT',
+  md: 'MD',
+  markdown: 'MD',
+  csv: 'CSV',
+};
 
-export const EXAMPLE_QUESTIONS = [
-  {
-    id: 'fy25-revenue',
-    label: 'FY25 revenue',
-    prompt: 'What was Microsoft Corporation FY25 revenue?',
-  },
-  {
-    id: 'margin-change',
-    label: 'Margin change and reasons',
-    prompt:
-      'How did Microsoft Corporation operating margins change from FY24 to FY25, and what reasons were cited?',
-  },
-  {
-    id: 'fy27-missing',
-    label: 'FY27 out of scope',
-    prompt: 'What was Microsoft Corporation FY27 revenue and operating margin?',
-  },
-];
+export function normalizeFormat(rawFormat, filename = '') {
+  const fromField = typeof rawFormat === 'string' ? rawFormat.trim().toLowerCase().replace(/^\./, '') : '';
+  if (fromField) {
+    return fromField === 'markdown' ? 'md' : fromField;
+  }
+  if (typeof filename === 'string') {
+    const dotIndex = filename.lastIndexOf('.');
+    if (dotIndex !== -1 && dotIndex < filename.length - 1) {
+      const ext = filename.slice(dotIndex + 1).trim().toLowerCase();
+      return ext === 'markdown' ? 'md' : ext;
+    }
+  }
+  return '';
+}
+
+export function getFormatBadgeLabel(rawFormat, filename = '') {
+  const normalized = normalizeFormat(rawFormat, filename);
+  if (normalized && FORMAT_LABELS[normalized]) {
+    return FORMAT_LABELS[normalized];
+  }
+  return normalized ? normalized.toUpperCase().slice(0, 6) : 'FILE';
+}
+
+export function buildPromptSuggestions(documents = []) {
+  const ready = documents.filter((doc) => doc && doc.status === 'ready');
+  if (ready.length === 0) {
+    return [];
+  }
+
+  const first = ready[0];
+  const firstName = first.filename || first.title || 'the uploaded file';
+  const hasCsv = ready.some((doc) => normalizeFormat(doc.format, doc.filename) === 'csv');
+  const suggestions = [
+    {
+      id: 'summarize-primary',
+      label: 'Summarize a file',
+      prompt: `Summarize the key points, figures, and open items in ${firstName}.`,
+    },
+  ];
+
+  if (ready.length >= 2) {
+    const secondName = ready[1].filename || ready[1].title || 'the second file';
+    suggestions.push({
+      id: 'compare-two',
+      label: 'Compare two files',
+      prompt: `Compare ${firstName} and ${secondName}, highlighting differences or discrepancies with citations.`,
+    });
+  } else {
+    suggestions.push({
+      id: 'extract-details',
+      label: 'Extract structured facts',
+      prompt: `List the main dates, entities, rules, or metrics documented in ${firstName} with exact locations.`,
+    });
+  }
+
+  if (hasCsv) {
+    const csvDoc = ready.find((doc) => normalizeFormat(doc.format, doc.filename) === 'csv');
+    const csvName = csvDoc?.filename || 'the CSV file';
+    suggestions.push({
+      id: 'calculate-csv',
+      label: 'Calculate from a CSV',
+      prompt: `Summarize totals, averages, and notable outliers from ${csvName}, showing your calculation inputs table.`,
+    });
+  } else {
+    suggestions.push({
+      id: 'cross-check',
+      label: 'Check for contradictions',
+      prompt: 'Are there any conflicting claims, numbers, or policies across the selected documents?',
+    });
+  }
+
+  suggestions.push({
+    id: 'out-of-scope',
+    label: 'Test an unanswerable question',
+    prompt: 'What are the finalized Q4 2029 revenue projections across these documents?',
+  });
+
+  return suggestions;
+}

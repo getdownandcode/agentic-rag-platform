@@ -2,18 +2,25 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  formatCitationKind,
+  formatCitationLocation,
   normalizeCitation,
   normalizeCitations,
   sanitizeCitationUrl,
   summarizeTool,
 } from '../src/lib/citations.js';
-import { parseAnswerBlocks, parseInlineTokens } from '../src/lib/renderText.js';
+import {
+  parseAnswerBlocks,
+  parseInlineTokens,
+  splitHighlightSegments,
+} from '../src/lib/renderText.js';
 import {
   ChatRequestError,
   buildChatPayload,
   createSseParser,
   extractHttpErrorMessage,
   parseChatSseEvent,
+  resolveApiEndpoint,
   resolveChatEndpoint,
   streamChat,
 } from '../src/lib/sse.js';
@@ -54,6 +61,10 @@ describe('resolveChatEndpoint', () => {
     assert.equal(resolveChatEndpoint('https://api.example.com'), 'https://api.example.com/api/chat');
     assert.equal(resolveChatEndpoint('https://api.example.com/v1///'), 'https://api.example.com/v1/api/chat');
     assert.equal(resolveChatEndpoint('http://localhost:8000'), 'http://localhost:8000/api/chat');
+    assert.equal(
+      resolveApiEndpoint('https://api.example.com/v1/', '/api/workspaces?limit=10'),
+      'https://api.example.com/v1/api/workspaces?limit=10',
+    );
   });
 
   it('rejects unsafe API bases', () => {
@@ -80,6 +91,31 @@ describe('buildChatPayload', () => {
         question: 'FY25 revenue?',
         company: 'Northstar Components',
         year: 'FY25',
+      },
+    );
+  });
+
+  it('includes workspace_id and deduplicated document_ids when provided', () => {
+    assert.deepEqual(
+      buildChatPayload({
+        question: 'Summarize Q3 metrics',
+        workspaceId: '  ws-123  ',
+        documentIds: ['doc-a', ' doc-b ', 'doc-a', ''],
+      }),
+      {
+        question: 'Summarize Q3 metrics',
+        workspace_id: 'ws-123',
+        document_ids: ['doc-a', 'doc-b'],
+      },
+    );
+    assert.deepEqual(
+      buildChatPayload({
+        question: 'Summarize Q3 metrics',
+        workspaceId: '   ',
+        documentIds: [],
+      }),
+      {
+        question: 'Summarize Q3 metrics',
       },
     );
   });
@@ -178,7 +214,6 @@ describe('createSseParser', () => {
       'data: {"answer":"Revenue rose 9.5% — €42M equivalent [1].","citations":[{"id":1,"kind":"row","title":"Summary","excerpt":"Revenue €42M"}],"tools":[]}\n\n';
     const bytes = encoder.encode(raw);
 
-    // Slice into 5-byte chunks so multi-byte em-dash, ellipsis, and euro sign split mid-codepoint.
     const chunks = [];
     for (let i = 0; i < bytes.length; i += 5) {
       chunks.push(bytes.subarray(i, i + 5));
@@ -260,9 +295,13 @@ describe('parseChatSseEvent', () => {
 describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
   it('extracts structured HTTP error details cleanly', () => {
     assert.equal(
-      extractHttpErrorMessage(422, 'application/json', JSON.stringify({
-        detail: [{ loc: ['body', 'question'], msg: 'String should have at most 1000 characters' }],
-      })),
+      extractHttpErrorMessage(
+        422,
+        'application/json',
+        JSON.stringify({
+          detail: [{ loc: ['body', 'question'], msg: 'String should have at most 1000 characters' }],
+        }),
+      ),
       'question: String should have at most 1000 characters',
     );
     assert.equal(
@@ -304,8 +343,7 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
     const errors = [];
     const result = await streamChat({
       question: 'FY25 revenue?',
-      fetchImpl: async () =>
-        makeSseResponse(['event: status\ndata: {"message":"Working"}\n\n']),
+      fetchImpl: async () => makeSseResponse(['event: status\ndata: {"message":"Working"}\n\n']),
       onError: (err) => errors.push(err),
     });
 
@@ -324,9 +362,7 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
       start(streamController) {
         streamController.enqueue(encoder.encode('event: status\ndata: {"message":"Started"}\n\n'));
       },
-      cancel() {
-        // Stream cancelled cleanly on abort.
-      },
+      cancel() {},
     });
 
     const promise = streamChat({
@@ -350,12 +386,14 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
     assert.equal(errors.length, 0);
   });
 
-  it('sends POST JSON with optional filters omitted when blank and respects apiBase', async () => {
+  it('sends POST JSON with workspace_id, document_ids, and optional filters', async () => {
     let capturedUrl = '';
     let capturedInit = null;
 
     const result = await streamChat({
       question: 'FY25 revenue?',
+      workspaceId: 'ws-default',
+      documentIds: ['doc-1', 'doc-2'],
       company: 'Northstar Components',
       year: '',
       apiBase: 'https://api.example.com/',
@@ -376,6 +414,8 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
     assert.equal(capturedInit.headers.Accept, 'text/event-stream');
     assert.deepEqual(JSON.parse(capturedInit.body), {
       question: 'FY25 revenue?',
+      workspace_id: 'ws-default',
+      document_ids: ['doc-1', 'doc-2'],
       company: 'Northstar Components',
     });
   });
@@ -460,6 +500,46 @@ describe('citation URL safety and normalization', () => {
     assert.equal(normalizeCitations([null, 'bad']).length, 0);
     assert.equal(summarizeTool({ name: 'search', query: 'FY25' }, 0).detail, 'FY25');
   });
+
+  it('preserves domain-agnostic document location fields and formats labels', () => {
+    const csvCitation = normalizeCitation(
+      {
+        id: 3,
+        kind: 'table',
+        title: 'Q3 Sales',
+        document_id: 'doc-csv-1',
+        filename: 'sales_q3.csv',
+        format: '.CSV',
+        row_start: 2,
+        row_end: 9,
+        excerpt: 'North region total: $42,100',
+      },
+      2,
+    );
+    assert.equal(csvCitation.document_id, 'doc-csv-1');
+    assert.equal(csvCitation.filename, 'sales_q3.csv');
+    assert.equal(csvCitation.format, 'csv');
+    assert.equal(csvCitation.row_start, 2);
+    assert.equal(csvCitation.row_end, 9);
+    assert.equal(csvCitation.kindLabel, 'Table');
+    assert.equal(formatCitationLocation(csvCitation), 'Rows 2-9');
+
+    const sectionCitation = normalizeCitation(
+      {
+        id: 4,
+        kind: 'calculation',
+        document_id: 'doc-md-1',
+        filename: 'handbook.md',
+        section: 'Leave Policy',
+        format: 'md',
+        excerpt: '20 PTO days accrued annually.',
+      },
+      3,
+    );
+    assert.equal(sectionCitation.kindLabel, 'Calculation');
+    assert.equal(formatCitationKind('section', null), 'Document section');
+    assert.equal(formatCitationLocation(sectionCitation), 'Section: Leave Policy');
+  });
 });
 
 describe('renderText safe block and inline parsing', () => {
@@ -476,6 +556,41 @@ describe('renderText safe block and inline parsing', () => {
     assert.equal(blocks[3].type, 'list');
     assert.equal(blocks[3].ordered, true);
     assert.equal(blocks[3].items.length, 2);
+  });
+
+  it('parses GitHub-style Markdown tables and Discrepancy callouts safely', () => {
+    const md = [
+      '### Calculation inputs',
+      '',
+      '| Item | Value | Notes |',
+      '| :--- | ---: | :---: |',
+      '| Base fee | $120 | Monthly |',
+      '| Overage | $30 | Per seat |',
+      '',
+      'Discrepancy: Policy A states 15 days while Policy B states 20 days [1, 2].',
+      'Review the updated addendum for precedence.',
+    ].join('\n');
+
+    const blocks = parseAnswerBlocks(md);
+    assert.equal(blocks.length, 3);
+    assert.deepEqual(blocks[0], { type: 'heading', text: 'Calculation inputs' });
+    assert.deepEqual(blocks[1], {
+      type: 'table',
+      headers: ['Item', 'Value', 'Notes'],
+      alignments: ['left', 'right', 'center'],
+      rows: [
+        ['Base fee', '$120', 'Monthly'],
+        ['Overage', '$30', 'Per seat'],
+      ],
+    });
+    assert.deepEqual(blocks[2], {
+      type: 'callout',
+      variant: 'discrepancy',
+      lines: [
+        'Policy A states 15 days while Policy B states 20 days [1, 2].',
+        'Review the updated addendum for precedence.',
+      ],
+    });
   });
 
   it('tokenizes known citation markers and leaves unknown markers and HTML as plain text', () => {
@@ -498,13 +613,40 @@ describe('renderText safe block and inline parsing', () => {
     ]);
   });
 
+  it('parses inline code spans alongside bold text and citations', () => {
+    const tokens = parseInlineTokens('See `sales_q3.csv` **total** [1].', new Set(['1']));
+    assert.deepEqual(tokens, [
+      { type: 'text', value: 'See ' },
+      { type: 'code', value: 'sales_q3.csv' },
+      { type: 'text', value: ' ' },
+      { type: 'strong', tokens: [{ type: 'text', value: 'total' }] },
+      { type: 'text', value: ' ' },
+      { type: 'citation', id: '1', label: '[1]' },
+      { type: 'text', value: '.' },
+    ]);
+  });
+
   it('handles multiple bold spans and unbalanced asterisks without looping', () => {
-    const tokens = parseInlineTokens('**Gross margin:** 41.2% [1] and **Operating:** 18% * 2 **unclosed', new Set(['1']));
+    const tokens = parseInlineTokens(
+      '**Gross margin:** 41.2% [1] and **Operating:** 18% * 2 **unclosed',
+      new Set(['1']),
+    );
     assert.equal(tokens[0].type, 'strong');
     assert.equal(tokens[1].type, 'text');
     assert.equal(tokens[2].type, 'citation');
     assert.equal(tokens[3].type, 'text');
     assert.equal(tokens[4].type, 'strong');
     assert.deepEqual(tokens[5], { type: 'text', value: ' 18% * 2 **unclosed' });
+  });
+
+  it('splits safe highlight segments without generating HTML', () => {
+    assert.deepEqual(
+      splitHighlightSegments('Annual leave is 20 PTO days per year.', '20 PTO days'),
+      [
+        { text: 'Annual leave is ', match: false },
+        { text: '20 PTO days', match: true },
+        { text: ' per year.', match: false },
+      ],
+    );
   });
 });

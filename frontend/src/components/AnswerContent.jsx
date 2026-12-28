@@ -1,4 +1,6 @@
 import { Fragment, useMemo } from 'react';
+import { formatCitationLocation } from '../lib/citations.js';
+import { isNumericValue } from '../lib/format.js';
 import { parseAnswerBlocks, parseInlineTokens } from '../lib/renderText.js';
 
 function renderInline(tokens, citationMap, activeCitationId, onSelectCitation, keyPrefix) {
@@ -6,6 +8,13 @@ function renderInline(tokens, citationMap, activeCitationId, onSelectCitation, k
     const key = `${keyPrefix}-${index}`;
     if (token.type === 'text') {
       return <Fragment key={key}>{token.value}</Fragment>;
+    }
+    if (token.type === 'code') {
+      return (
+        <code key={key} className="inline-code">
+          {token.value}
+        </code>
+      );
     }
     if (token.type === 'strong') {
       return (
@@ -17,9 +26,10 @@ function renderInline(tokens, citationMap, activeCitationId, onSelectCitation, k
     if (token.type === 'citation') {
       const citation = citationMap.get(token.id);
       const isActive = activeCitationId === token.id;
+      const locationLabel = citation ? formatCitationLocation(citation) : null;
       const ariaLabel = citation
-        ? `Jump to citation ${token.id}: ${citation.title}${citation.page ? `, page ${citation.page}` : ''}`
-        : `Jump to citation ${token.id}`;
+        ? `Inspect citation ${token.id}: ${citation.title}${locationLabel ? `, ${locationLabel}` : ''}`
+        : `Inspect citation ${token.id}`;
       return (
         <button
           key={key}
@@ -68,6 +78,82 @@ export function AnswerContent({ text, citations, activeCitationId, onSelectCitat
             <h4 key={blockKey} className="answer-heading">
               {renderInline(tokens, citationMap, activeCitationId, onSelectCitation, blockKey)}
             </h4>
+          );
+        }
+
+        if (block.type === 'callout') {
+          return (
+            <div key={blockKey} className="discrepancy-callout" role="note">
+              <div className="discrepancy-label">Discrepancy</div>
+              <div className="discrepancy-body">
+                {block.lines.map((line, lineIndex) => {
+                  const lineKey = `${blockKey}-line-${lineIndex}`;
+                  const tokens = parseInlineTokens(line, citationIds);
+                  return (
+                    <p key={lineKey}>
+                      {renderInline(tokens, citationMap, activeCitationId, onSelectCitation, lineKey)}
+                    </p>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        }
+
+        if (block.type === 'table') {
+          return (
+            <div key={blockKey} className="answer-table-wrap">
+              <table className="kumo-table answer-table">
+                <thead>
+                  <tr>
+                    {block.headers.map((header, colIndex) => {
+                      const align = block.alignments[colIndex] || 'left';
+                      const cellKey = `${blockKey}-th-${colIndex}`;
+                      const tokens = parseInlineTokens(header, citationIds);
+                      return (
+                        <th key={cellKey} className={`align-${align}`}>
+                          {renderInline(
+                            tokens,
+                            citationMap,
+                            activeCitationId,
+                            onSelectCitation,
+                            cellKey,
+                          )}
+                        </th>
+                      );
+                    })}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, rowIndex) => (
+                    <tr key={`${blockKey}-tr-${rowIndex}`}>
+                      {row.map((cell, colIndex) => {
+                        const cellKey = `${blockKey}-td-${rowIndex}-${colIndex}`;
+                        const explicitAlign = block.alignments[colIndex] || 'left';
+                        const numeric = isNumericValue(cell);
+                        const align =
+                          explicitAlign !== 'left' ? explicitAlign : numeric ? 'right' : 'left';
+                        const tokens = parseInlineTokens(cell, citationIds);
+                        return (
+                          <td
+                            key={cellKey}
+                            className={`align-${align}${numeric ? ' is-numeric' : ''}`}
+                          >
+                            {renderInline(
+                              tokens,
+                              citationMap,
+                              activeCitationId,
+                              onSelectCitation,
+                              cellKey,
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           );
         }
 
