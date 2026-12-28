@@ -34,7 +34,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.qdrant_collection == "annual_reports"
     assert settings.retrieval_mode == "demo"
     assert settings.rerank is False
-    assert settings.demo_data_dir == Path("data/demo")
+    assert settings.demo_data_dir == Path("data/public")
     assert settings.embedding_model == "BAAI/bge-small-en-v1.5"
     assert settings.sparse_model == "Qdrant/bm25"
     assert settings.rerank_model == "BAAI/bge-reranker-base"

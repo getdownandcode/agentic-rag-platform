@@ -8,9 +8,9 @@ from collections.abc import Callable, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from agentic_rag.config import Settings, validate_sql_table_name
+from agentic_rag.ingest import validate_source_url
 from agentic_rag.models import (
     FinancialRow,
     OperatingMarginResult,
@@ -86,24 +86,15 @@ def _parse_optional_page(raw: Any) -> int | None:
     return page
 
 
-def _parse_optional_source_url(raw: Any, default: str) -> str:
+def _parse_optional_source_url(raw: Any, default: str | None) -> str | None:
     if raw is None:
         return default
-    text = str(raw).strip()
-    if not text:
+    if isinstance(raw, str) and not raw.strip():
         return default
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text) or "\\" in text:
-        raise ValueError(f"Invalid source_url: {raw!r}")
-    if text.startswith("//"):
-        raise ValueError(f"Protocol-relative source_url is not allowed: {raw!r}")
-    if text.startswith("/"):
-        return text
-    parts = urlsplit(text)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise ValueError(f"Unsupported source_url scheme or format: {raw!r}")
-    if parts.username or parts.password:
-        raise ValueError(f"source_url must not contain credentials: {raw!r}")
-    return text
+    validated = validate_source_url(raw)
+    if not validated.startswith(("/", "https://")):
+        raise ValueError("source_url must be an HTTPS URL or a root-relative path.")
+    return validated
 
 
 def _quote_table_identifier(table_name: str) -> str:
@@ -260,8 +251,10 @@ class PostgresFinancialRepository:
 
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            "SELECT company, year, revenue, operating_profit, currency, unit "
-            f"FROM {self._quoted_table}{where_sql} "
+            "SELECT company, year, revenue, operating_profit, currency, unit, "
+            "to_jsonb(financials_row)->>'source_url' AS source_url, "
+            "to_jsonb(financials_row)->>'source_page' AS source_page "
+            f"FROM {self._quoted_table} AS financials_row{where_sql} "
             "ORDER BY year DESC, company ASC LIMIT 100"
         )
 
@@ -272,7 +265,25 @@ class PostgresFinancialRepository:
 
         results: list[FinancialRow] = []
         for record in db_rows:
-            rec_company, rec_year, rec_rev, rec_op, rec_currency, rec_unit = record
+            if len(record) == 6:
+                rec_company, rec_year, rec_rev, rec_op, rec_currency, rec_unit = record
+                rec_source_url: Any = None
+                rec_source_page: Any = None
+            elif len(record) == 8:
+                (
+                    rec_company,
+                    rec_year,
+                    rec_rev,
+                    rec_op,
+                    rec_currency,
+                    rec_unit,
+                    rec_source_url,
+                    rec_source_page,
+                ) = record
+            else:
+                raise ValueError(
+                    f"Expected 6 or 8 columns from financials table, got {len(record)}"
+                )
             results.append(
                 FinancialRow(
                     company=str(rec_company).strip(),
@@ -281,7 +292,8 @@ class PostgresFinancialRepository:
                     operating_profit=_parse_decimal(rec_op, "operating_profit"),
                     currency=str(rec_currency).strip(),
                     unit=str(rec_unit).strip(),
-                    source_url=self.source_url,
+                    source_url=_parse_optional_source_url(rec_source_url, self.source_url),
+                    source_page=_parse_optional_page(rec_source_page),
                 )
             )
         return results

@@ -97,7 +97,7 @@ class FastEmbedDenseEmbedder:
                     "Installed 'fastembed' package does not expose TextEmbedding. "
                     "Install a current version with: pip install 'fastembed>=0.4'."
                 ) from exc
-            self._model = text_embedding_cls(model_name=self.model_name)
+            self._model = text_embedding_cls(model_name=self.model_name, threads=1)
         return self._model
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
@@ -136,7 +136,7 @@ class FastEmbedSparseEmbedder:
                     "Installed 'fastembed' package does not expose SparseTextEmbedding. "
                     "Install a current version with: pip install 'fastembed>=0.4'."
                 ) from exc
-            self._model = sparse_cls(model_name=self.model_name)
+            self._model = sparse_cls(model_name=self.model_name, threads=1)
         return self._model
 
     def embed_documents(self, texts: Sequence[str]) -> list[SparseVectorData]:
@@ -175,7 +175,7 @@ class FastEmbedReranker:
                     "for BGE reranking. Install with: pip install 'agentic-rag[retrieval]' "
                     "(or pip install 'fastembed>=0.4')."
                 ) from exc
-            self._model = TextCrossEncoder(model_name=self.model_name)
+            self._model = TextCrossEncoder(model_name=self.model_name, threads=1)
         return self._model
 
     def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
