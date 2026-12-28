@@ -5,6 +5,51 @@ import {
   getFormatBadgeLabel,
 } from '../lib/constants.js';
 import { formatDocumentMeta, isIndexingStatus } from '../lib/format.js';
+import {
+  DEFAULT_LIBRARY_WIDTH,
+  MAX_LIBRARY_WIDTH,
+  MIN_LIBRARY_WIDTH,
+  filterSupportedUploadFiles,
+} from '../lib/layout.js';
+import { ResizeHandle } from './ResizeHandle.jsx';
+
+function LockIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M5.5 7V5.25C5.5 3.86929 6.61929 2.75 8 2.75C9.38071 2.75 10.5 3.86929 10.5 5.25V7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function UploadSmallIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M9 12V3.5M9 3.5L5.75 6.75M9 3.5L12.25 6.75M3 12.25V13.5C3 14.3284 3.67157 15 4.5 15H13.5C14.3284 15 15 14.3284 15 13.5V12.25"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function RailDocsIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M4.25 2.75H10.5L13.75 6V14.75C13.75 15.1642 13.4142 15.5 13 15.5H4.25C3.83579 15.5 3.5 15.1642 3.5 14.75V3.5C3.5 3.08579 3.83579 2.75 4.25 2.75Z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+      <path d="M10.25 2.75V6.25H13.75" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+      <path d="M6 9.5H11.25M6 12.25H9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
 
 function LibraryBody({
   documents,
@@ -19,11 +64,14 @@ function LibraryBody({
   onRetryDoc,
   onDeleteDoc,
   onLoadSample,
+  sampleEnabled,
   isLoadingSample,
   config,
   isLoadingDocs,
   docsError,
   showCloseButton,
+  closeLabel = 'Close document library',
+  closeText = 'Close',
   onClose,
   closeButtonRef,
 }) {
@@ -32,9 +80,16 @@ function LibraryBody({
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [busyDocId, setBusyDocId] = useState(null);
   const fileInputRef = useRef(null);
+  const folderInputRef = useRef(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (!el) return;
+    el.setAttribute('webkitdirectory', '');
+    el.setAttribute('directory', '');
+  }, []);
 
   const uploadsEnabled = config?.uploads_enabled !== false;
-  const sampleEnabled = config?.sample_enabled !== false;
   const acceptedFormats = Array.isArray(config?.accepted_formats) && config.accepted_formats.length > 0
     ? config.accepted_formats.join(',')
     : ACCEPTED_INPUT_ATTR;
@@ -58,14 +113,20 @@ function LibraryBody({
 
   const selectedSet = useMemo(() => new Set(selectedDocIds), [selectedDocIds]);
 
-  const handleFiles = async (fileList) => {
+  const handleFiles = async (fileList, { fromFolder = false } = {}) => {
     if (!uploadsEnabled || !fileList || fileList.length === 0) {
       return;
     }
-    const files = Array.from(fileList);
-    await onUploadFiles(files);
+    const { supported, skippedCount } = fromFolder
+      ? filterSupportedUploadFiles(fileList, config?.accepted_formats)
+      : { supported: Array.from(fileList), skippedCount: 0 };
+
+    await onUploadFiles(supported, { skippedCount, fromFolder });
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+    if (folderInputRef.current) {
+      folderInputRef.current.value = '';
     }
   };
 
@@ -112,11 +173,11 @@ function LibraryBody({
           <button
             ref={closeButtonRef}
             type="button"
-            className="kumo-btn kumo-btn-ghost kumo-btn-sm"
-            aria-label="Close document library"
+            className="kumo-btn kumo-btn-ghost kumo-btn-sm rail-close-btn"
+            aria-label={closeLabel}
             onClick={onClose}
           >
-            Close
+            {closeText}
           </button>
         ) : null}
       </div>
@@ -150,13 +211,24 @@ function LibraryBody({
               accept={acceptedFormats}
               disabled={isUploading}
               onChange={(event) => {
-                void handleFiles(event.target.files);
+                void handleFiles(event.target.files, { fromFolder: false });
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              id="library-folder-input"
+              type="file"
+              className="sr-only"
+              multiple
+              disabled={isUploading}
+              onChange={(event) => {
+                void handleFiles(event.target.files, { fromFolder: true });
               }}
             />
             <svg
               className="upload-icon"
-              width="18"
-              height="18"
+              width="20"
+              height="20"
               viewBox="0 0 18 18"
               fill="none"
               aria-hidden="true"
@@ -173,23 +245,33 @@ function LibraryBody({
               {isUploading ? 'Uploading files…' : 'Drop files here or browse'}
             </p>
             <p className="upload-hint">PDF, DOCX, TXT, MD, CSV</p>
-            <label
-              htmlFor="library-file-input"
-              className={
-                isUploading
-                  ? 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn is-disabled'
-                  : 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn'
-              }
-            >
-              {isUploading ? 'Uploading…' : 'Upload files'}
-            </label>
+            <div className="upload-buttons-row">
+              <label
+                htmlFor="library-file-input"
+                className={
+                  isUploading
+                    ? 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn is-disabled'
+                    : 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn'
+                }
+              >
+                {isUploading ? 'Uploading…' : 'Upload files'}
+              </label>
+              <label
+                htmlFor="library-folder-input"
+                className={
+                  isUploading
+                    ? 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn is-disabled'
+                    : 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn'
+                }
+              >
+                Upload folder
+              </label>
+            </div>
           </div>
         ) : (
-          <div className="upload-disabled-notice" role="note">
-            <p className="upload-disabled-title">Uploads disabled</p>
-            <p className="upload-disabled-text">
-              This public demo is read-only. You can inspect and query preloaded documents.
-            </p>
+          <div className="upload-disabled-strip" role="note" title="Uploads are disabled by server configuration.">
+            <LockIcon />
+            <span>Uploads disabled by server</span>
           </div>
         )}
 
@@ -222,8 +304,8 @@ function LibraryBody({
           </label>
           <svg
             className="search-icon"
-            width="14"
-            height="14"
+            width="15"
+            height="15"
             viewBox="0 0 16 16"
             fill="none"
             aria-hidden="true"
@@ -327,7 +409,7 @@ function LibraryBody({
                         </span>
                       </div>
                       {metaParts.length > 0 ? (
-                        <p className="doc-meta-line">{metaParts.join('  ')}</p>
+                        <p className="doc-meta-line">{metaParts.join(' · ')}</p>
                       ) : null}
                       {doc.status === 'failed' && doc.error_message ? (
                         <p className="doc-error-text">{doc.error_message}</p>
@@ -412,11 +494,16 @@ function LibraryBody({
 export function LibrarySidebar({
   isDesktop,
   isOpen,
+  width = DEFAULT_LIBRARY_WIDTH,
+  onResize,
+  onOpen,
   onClose,
   ...props
 }) {
   const closeButtonRef = useRef(null);
   const drawerRef = useRef(null);
+  const uploadsEnabled = props.config?.uploads_enabled !== false;
+  const docCount = props.documents?.length ?? 0;
 
   useEffect(() => {
     if (isDesktop || !isOpen) {
@@ -453,9 +540,50 @@ export function LibrarySidebar({
   }, [isDesktop, isOpen, onClose]);
 
   if (isDesktop) {
+    if (!isOpen) {
+      return (
+        <aside className="library-collapsed-rail" aria-label="Document library collapsed rail">
+          <button
+            type="button"
+            className="collapsed-rail-tab"
+            aria-expanded="false"
+            aria-label={`Open document library (${docCount} ${docCount === 1 ? 'document' : 'documents'})`}
+            title={`Open Document Library (${docCount})`}
+            onClick={onOpen}
+          >
+            <RailDocsIcon />
+            <span className="collapsed-rail-count">{docCount}</span>
+            <span className="collapsed-rail-label">Docs</span>
+            <span className="collapsed-rail-footer-icon" aria-hidden="true">
+              {uploadsEnabled ? <UploadSmallIcon /> : <LockIcon />}
+            </span>
+          </button>
+        </aside>
+      );
+    }
+
     return (
-      <aside className="library-rail" aria-labelledby="library-panel-title">
-        <LibraryBody {...props} showCloseButton={false} onClose={onClose} />
+      <aside
+        className="library-rail"
+        style={{ width: `${width}px`, flexBasis: `${width}px` }}
+        aria-labelledby="library-panel-title"
+      >
+        <LibraryBody
+          {...props}
+          showCloseButton
+          closeLabel="Collapse document library"
+          closeText="Close"
+          onClose={onClose}
+        />
+        <ResizeHandle
+          side="left"
+          label="Resize document library"
+          value={width}
+          min={MIN_LIBRARY_WIDTH}
+          max={MAX_LIBRARY_WIDTH}
+          defaultValue={DEFAULT_LIBRARY_WIDTH}
+          onChange={onResize}
+        />
       </aside>
     );
   }

@@ -9,11 +9,13 @@ export function MessageTurn({
   onOpenSources,
   onRetry,
   isDesktop,
+  sourcesOpen,
 }) {
   const citationCount = turn.citations.length;
   const toolCount = turn.tools.length;
   const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
   const scopedLabels = Array.isArray(turn.documentLabels) ? turn.documentLabels : [];
+  const isShowingInViewer = isSelectedTurn && isDesktop && sourcesOpen;
 
   return (
     <article
@@ -88,14 +90,14 @@ export function MessageTurn({
               <button
                 type="button"
                 className={
-                  isSelectedTurn && isDesktop
+                  isShowingInViewer
                     ? 'kumo-btn kumo-btn-secondary kumo-btn-sm action-sources-active'
                     : 'kumo-btn kumo-btn-secondary kumo-btn-sm'
                 }
-                aria-current={isSelectedTurn && isDesktop ? 'true' : undefined}
+                aria-current={isShowingInViewer ? 'true' : undefined}
                 onClick={(event) => onOpenSources(turn.id, event.currentTarget)}
               >
-                {isSelectedTurn && isDesktop
+                {isShowingInViewer
                   ? `Showing ${citationCount} ${citationCount === 1 ? 'source' : 'sources'}`
                   : `Sources (${citationCount})`}
               </button>

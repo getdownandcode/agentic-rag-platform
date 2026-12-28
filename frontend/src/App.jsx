@@ -21,9 +21,35 @@ import {
   POLL_INTERVAL_MS,
 } from './lib/constants.js';
 import { isIndexingStatus } from './lib/format.js';
+import {
+  DEFAULT_LIBRARY_WIDTH,
+  DEFAULT_VIEWER_WIDTH,
+  LIBRARY_OPEN_KEY,
+  LIBRARY_WIDTH_KEY,
+  MAX_LIBRARY_WIDTH,
+  MAX_VIEWER_WIDTH,
+  MIN_LIBRARY_WIDTH,
+  MIN_VIEWER_WIDTH,
+  VIEWER_WIDTH_KEY,
+  hasSampleCollection,
+  readStoredBoolean,
+  readStoredWidth,
+  writeStoredValue,
+} from './lib/layout.js';
 import { ChatRequestError, streamChat } from './lib/sse.js';
 
 const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
+
+function getBrowserStorage() {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 function useIsDesktop() {
   const [isDesktop, setIsDesktop] = useState(() => {
@@ -78,9 +104,57 @@ export default function App() {
   const [focusRequestToken, setFocusRequestToken] = useState(0);
   const [hasJumpBackTarget, setHasJumpBackTarget] = useState(false);
 
-  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [desktopLibraryOpen, setDesktopLibraryOpen] = useState(() =>
+    readStoredBoolean(getBrowserStorage(), LIBRARY_OPEN_KEY, false),
+  );
+  const [mobileLibraryOpen, setMobileLibraryOpen] = useState(false);
+  const [libraryWidth, setLibraryWidth] = useState(() =>
+    readStoredWidth(
+      getBrowserStorage(),
+      LIBRARY_WIDTH_KEY,
+      MIN_LIBRARY_WIDTH,
+      MAX_LIBRARY_WIDTH,
+      DEFAULT_LIBRARY_WIDTH,
+    ),
+  );
+  const [viewerWidth, setViewerWidth] = useState(() =>
+    readStoredWidth(
+      getBrowserStorage(),
+      VIEWER_WIDTH_KEY,
+      MIN_VIEWER_WIDTH,
+      MAX_VIEWER_WIDTH,
+      DEFAULT_VIEWER_WIDTH,
+    ),
+  );
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [announcement, setAnnouncement] = useState('');
+
+  const libraryOpen = isDesktop ? desktopLibraryOpen : mobileLibraryOpen;
+
+  const setLibraryOpenState = useCallback(
+    (next) => {
+      if (isDesktop) {
+        setDesktopLibraryOpen((current) => {
+          const resolved = typeof next === 'function' ? next(current) : next;
+          writeStoredValue(getBrowserStorage(), LIBRARY_OPEN_KEY, resolved);
+          return resolved;
+        });
+      } else {
+        setMobileLibraryOpen(next);
+      }
+    },
+    [isDesktop],
+  );
+
+  const handleLibraryResize = useCallback((nextWidth) => {
+    setLibraryWidth(nextWidth);
+    writeStoredValue(getBrowserStorage(), LIBRARY_WIDTH_KEY, nextWidth);
+  }, []);
+
+  const handleViewerResize = useCallback((nextWidth) => {
+    setViewerWidth(nextWidth);
+    writeStoredValue(getBrowserStorage(), VIEWER_WIDTH_KEY, nextWidth);
+  }, []);
 
   const abortControllerRef = useRef(null);
   const nextIdRef = useRef(1);
@@ -102,6 +176,16 @@ export default function App() {
     [documents],
   );
 
+  const activeWorkspace = useMemo(
+    () => workspaces.find((ws) => ws.id === activeWorkspaceId) ?? null,
+    [workspaces, activeWorkspaceId],
+  );
+
+  const showSampleAction = useMemo(
+    () => config?.sample_enabled !== false && !hasSampleCollection(activeWorkspace, documents),
+    [config?.sample_enabled, activeWorkspace, documents],
+  );
+
   const selectedReadyDocs = useMemo(() => {
     const selectedSet = new Set(selectedDocIds);
     return readyDocs.filter((doc) => selectedSet.has(doc.id));
@@ -120,12 +204,14 @@ export default function App() {
     };
   }, []);
 
+  const prevIsDesktopRef = useRef(isDesktop);
   useEffect(() => {
-    if (isDesktop) {
-      if (libraryOpen) setLibraryOpen(false);
-      if (sourcesOpen) setSourcesOpen(false);
+    if (prevIsDesktopRef.current && !isDesktop) {
+      setMobileLibraryOpen(false);
+      setSourcesOpen(false);
     }
-  }, [isDesktop, libraryOpen, sourcesOpen]);
+    prevIsDesktopRef.current = isDesktop;
+  }, [isDesktop]);
 
   const refreshWorkspaces = useCallback(async (preferredId = '') => {
     const data = await listWorkspaces();
@@ -339,8 +425,17 @@ export default function App() {
   );
 
   const handleUploadFiles = useCallback(
-    async (files) => {
-      if (!activeWorkspaceId || !files || files.length === 0) {
+    async (files, { skippedCount = 0 } = {}) => {
+      if (!activeWorkspaceId) {
+        return;
+      }
+      if (!files || files.length === 0) {
+        if (skippedCount > 0) {
+          setUploadMessage({
+            tone: 'neutral',
+            text: `No supported files found (${skippedCount} unsupported skipped).`,
+          });
+        }
         return;
       }
       setIsUploading(true);
@@ -367,25 +462,32 @@ export default function App() {
       if (!mountedRef.current) return;
       setIsUploading(false);
 
+      const skippedSuffix =
+        skippedCount > 0 ? `, ${skippedCount} unsupported skipped` : '';
+
       if (lastError && uploaded === 0 && duplicates === 0) {
-        setUploadMessage({ tone: 'error', text: lastError });
+        setUploadMessage({ tone: 'error', text: `${lastError}${skippedSuffix}` });
       } else if (lastError) {
         setUploadMessage({
           tone: 'error',
-          text: `Uploaded ${uploaded}. Error: ${lastError}`,
+          text: `Uploaded ${uploaded}${skippedSuffix}. Error: ${lastError}`,
         });
       } else if (duplicates > 0 && uploaded === 0) {
         setUploadMessage({
           tone: 'neutral',
           text:
-            duplicates === 1
-              ? 'File already exists in this workspace.'
-              : `${duplicates} files already exist in this workspace.`,
+            (duplicates === 1
+              ? 'File already exists in this workspace'
+              : `${duplicates} files already exist in this workspace`) +
+            `${skippedSuffix}.`,
         });
       } else {
         const parts = [`Uploaded ${uploaded} ${uploaded === 1 ? 'file' : 'files'}`];
         if (duplicates > 0) {
           parts.push(`${duplicates} duplicate skipped`);
+        }
+        if (skippedCount > 0) {
+          parts.push(`${skippedCount} unsupported skipped`);
         }
         setUploadMessage({
           tone: 'neutral',
@@ -676,15 +778,14 @@ export default function App() {
       setSelectedTurnId(turnId);
       setActiveCitationId(citationId);
       setFocusRequestToken((token) => token + 1);
-      if (!isDesktop) {
-        setSourcesOpen(true);
-      }
+      setSourcesOpen(true);
     },
-    [isDesktop],
+    [],
   );
 
   const handleSelectCitationCard = useCallback((citationId) => {
     setActiveCitationId(citationId);
+    setSourcesOpen(true);
   }, []);
 
   const handleOpenSources = useCallback(
@@ -694,12 +795,10 @@ export default function App() {
       setSelectedTurnId(turnId);
       const targetTurn = turns.find((item) => item.id === turnId);
       setActiveCitationId(targetTurn?.citations?.[0]?.id ?? null);
-      if (!isDesktop) {
-        setSourcesOpen(true);
-        setAnnouncement('Citation viewer opened.');
-      }
+      setSourcesOpen(true);
+      setAnnouncement('Citation viewer opened.');
     },
-    [isDesktop, turns],
+    [turns],
   );
 
   const handleCloseSources = useCallback(() => {
@@ -748,12 +847,11 @@ export default function App() {
         onCreateWorkspace={handleCreateWorkspace}
         isCreatingWorkspace={isCreatingWorkspace}
         config={config}
-        readyDocCount={readyDocs.length}
+        totalDocCount={documents.length}
         selectedDocCount={selectedReadyDocs.length}
-        isDesktop={isDesktop}
         libraryOpen={libraryOpen}
         sourcesOpen={sourcesOpen}
-        onToggleLibrary={() => setLibraryOpen((open) => !open)}
+        onToggleLibrary={() => setLibraryOpenState((open) => !open)}
         onToggleSources={() => setSourcesOpen((open) => !open)}
         activeSourcesCount={selectedTurn?.citations?.length ?? 0}
       />
@@ -762,7 +860,10 @@ export default function App() {
         <LibrarySidebar
           isDesktop={isDesktop}
           isOpen={libraryOpen}
-          onClose={() => setLibraryOpen(false)}
+          width={libraryWidth}
+          onResize={handleLibraryResize}
+          onOpen={() => setLibraryOpenState(true)}
+          onClose={() => setLibraryOpenState(false)}
           documents={documents}
           selectedDocIds={selectedDocIds}
           onToggleDoc={handleToggleDoc}
@@ -775,6 +876,7 @@ export default function App() {
           onRetryDoc={handleRetryDoc}
           onDeleteDoc={handleDeleteDoc}
           onLoadSample={handleLoadSample}
+          sampleEnabled={showSampleAction}
           isLoadingSample={isLoadingSample}
           config={config}
           isLoadingDocs={isLoadingDocs}
@@ -853,12 +955,13 @@ export default function App() {
                 <EmptyState
                   documents={documents}
                   uploadsEnabled={config?.uploads_enabled !== false}
-                  sampleEnabled={config?.sample_enabled !== false}
+                  sampleEnabled={showSampleAction}
                   isLoadingSample={isLoadingSample}
                   onSelectExample={handleSelectExample}
                   onLoadSample={handleLoadSample}
-                  onOpenLibrary={() => setLibraryOpen(true)}
+                  onOpenLibrary={() => setLibraryOpenState(true)}
                   isDesktop={isDesktop}
+                  libraryOpen={libraryOpen}
                 />
               ) : (
                 <section aria-label="Conversation">
@@ -875,6 +978,7 @@ export default function App() {
                         onOpenSources={handleOpenSources}
                         onRetry={handleRetry}
                         isDesktop={isDesktop}
+                        sourcesOpen={sourcesOpen}
                       />
                     ))}
                   </div>
@@ -906,6 +1010,8 @@ export default function App() {
           workspaceId={activeWorkspaceId}
           isDesktop={isDesktop}
           isOpen={sourcesOpen}
+          width={viewerWidth}
+          onResize={handleViewerResize}
           turn={selectedTurn}
           turnNumber={selectedTurnIndex >= 0 ? selectedTurnIndex + 1 : 0}
           activeCitationId={activeCitationId}

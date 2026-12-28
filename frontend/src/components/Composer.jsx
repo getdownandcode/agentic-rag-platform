@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { MAX_QUESTION_LENGTH } from '../lib/constants.js';
 
 export function Composer({
@@ -17,9 +18,18 @@ export function Composer({
     ? 'composer-hint composer-count composer-error'
     : 'composer-hint composer-count';
 
+  // Auto-grow textarea smoothly up to 140px max-height while staying compact on 1 line.
+  useEffect(() => {
+    const el = inputRef?.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(140, Math.max(44, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+  }, [value, inputRef]);
+
   const placeholder =
     readyDocCount === 0
-      ? 'Upload and index a document to start asking questions…'
+      ? 'Open Documents to upload and index files…'
       : selectedDocCount > 0
         ? `Ask about ${selectedDocCount} selected ${selectedDocCount === 1 ? 'document' : 'documents'}…`
         : `Ask across ${readyDocCount} ready ${readyDocCount === 1 ? 'document' : 'documents'}…`;
@@ -62,7 +72,7 @@ export function Composer({
             id="question-input"
             name="question"
             className="composer-textarea"
-            rows={2}
+            rows={1}
             maxLength={MAX_QUESTION_LENGTH}
             autoComplete="off"
             placeholder={placeholder}
@@ -78,7 +88,7 @@ export function Composer({
               <span id="composer-hint" className="composer-hint">
                 {isStreaming
                   ? 'Press Escape or Stop to cancel'
-                  : 'Enter to send, Shift+Enter for new line'}
+                  : 'Enter to send · Shift+Enter for new line'}
               </span>
               <span
                 id="composer-count"

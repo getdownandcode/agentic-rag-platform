@@ -3,7 +3,13 @@ import { getDocumentPreview } from '../lib/api.js';
 import { formatCitationLocation } from '../lib/citations.js';
 import { getFormatBadgeLabel, normalizeFormat } from '../lib/constants.js';
 import { isNumericValue } from '../lib/format.js';
+import {
+  DEFAULT_VIEWER_WIDTH,
+  MAX_VIEWER_WIDTH,
+  MIN_VIEWER_WIDTH,
+} from '../lib/layout.js';
 import { splitHighlightSegments } from '../lib/renderText.js';
+import { ResizeHandle } from './ResizeHandle.jsx';
 
 function HighlightedText({ text, highlight }) {
   const parts = useMemo(() => splitHighlightSegments(text, highlight), [text, highlight]);
@@ -379,7 +385,7 @@ function SourcesBody({
             <button
               ref={closeButtonRef}
               type="button"
-              className="kumo-btn kumo-btn-ghost kumo-btn-sm"
+              className="kumo-btn kumo-btn-ghost kumo-btn-sm rail-close-btn"
               aria-label="Close citation viewer"
               onClick={onClose}
             >
@@ -392,8 +398,8 @@ function SourcesBody({
       <div className="sources-body">
         {!turn ? (
           <p className="sources-empty">
-            Numbered citations for the active answer appear here. Click any citation to inspect its
-            excerpt and source location preview.
+            Numbered citations for the active answer appear here. Click any inline citation to
+            inspect its excerpt and source location preview.
           </p>
         ) : turn.status === 'streaming' && turn.citations.length === 0 ? (
           <p className="sources-empty">Waiting for cited sources…</p>
@@ -508,6 +514,8 @@ export function SourcesPanel({
   workspaceId,
   isDesktop,
   isOpen,
+  width = DEFAULT_VIEWER_WIDTH,
+  onResize,
   turn,
   turnNumber,
   activeCitationId,
@@ -558,9 +566,26 @@ export function SourcesPanel({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isDesktop, isOpen, activeCitationId, onClose]);
 
+  if (!isOpen) {
+    return null;
+  }
+
   if (isDesktop) {
     return (
-      <aside className="sources-rail" aria-labelledby="sources-panel-title">
+      <aside
+        className="sources-rail"
+        style={{ width: `${width}px`, flexBasis: `${width}px` }}
+        aria-labelledby="sources-panel-title"
+      >
+        <ResizeHandle
+          side="right"
+          label="Resize citation viewer"
+          value={width}
+          min={MIN_VIEWER_WIDTH}
+          max={MAX_VIEWER_WIDTH}
+          defaultValue={DEFAULT_VIEWER_WIDTH}
+          onChange={onResize}
+        />
         <SourcesBody
           workspaceId={workspaceId}
           turn={turn}
@@ -571,14 +596,10 @@ export function SourcesPanel({
           canJumpBack={canJumpBack}
           onJumpBack={onJumpBack}
           onClose={onClose}
-          showCloseButton={false}
+          showCloseButton
         />
       </aside>
     );
-  }
-
-  if (!isOpen) {
-    return null;
   }
 
   return (

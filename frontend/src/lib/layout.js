@@ -1,0 +1,165 @@
+export const LIBRARY_OPEN_KEY = 'rag-library-open';
+export const LIBRARY_WIDTH_KEY = 'rag-library-width';
+export const VIEWER_WIDTH_KEY = 'rag-viewer-width';
+
+export const DEFAULT_LIBRARY_WIDTH = 320;
+export const MIN_LIBRARY_WIDTH = 260;
+export const MAX_LIBRARY_WIDTH = 480;
+
+export const DEFAULT_VIEWER_WIDTH = 420;
+export const MIN_VIEWER_WIDTH = 300;
+export const MAX_VIEWER_WIDTH = 640;
+
+export const RESIZE_KEYBOARD_STEP = 20;
+
+const DEFAULT_SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.markdown', '.csv'];
+
+const PROVIDER_DISPLAY_NAMES = {
+  groq: 'Groq',
+  gemini: 'Gemini',
+  google: 'Gemini',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  ollama: 'Ollama',
+  extractive: 'Extractive',
+  local: 'Local',
+};
+
+export function clampPaneWidth(value, min, max, fallback) {
+  const numeric = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof numeric !== 'number' || !Number.isFinite(numeric)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.round(numeric)));
+}
+
+export function readStoredBoolean(storage, key, fallback = false) {
+  if (!storage || typeof storage.getItem !== 'function') {
+    return fallback;
+  }
+  try {
+    const raw = storage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function readStoredWidth(storage, key, min, max, fallback) {
+  if (!storage || typeof storage.getItem !== 'function') {
+    return fallback;
+  }
+  try {
+    const raw = storage.getItem(key);
+    if (raw === null || raw === '') {
+      return fallback;
+    }
+    return clampPaneWidth(raw, min, max, fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeStoredValue(storage, key, value) {
+  if (!storage || typeof storage.setItem !== 'function') {
+    return;
+  }
+  try {
+    storage.setItem(key, String(value));
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+
+export function getNextOptionIndex(currentIndex, key, count) {
+  if (typeof count !== 'number' || count <= 0) {
+    return -1;
+  }
+  const safeIndex =
+    typeof currentIndex === 'number' && currentIndex >= 0 && currentIndex < count
+      ? currentIndex
+      : 0;
+  if (key === 'ArrowDown') {
+    return (safeIndex + 1) % count;
+  }
+  if (key === 'ArrowUp') {
+    return (safeIndex - 1 + count) % count;
+  }
+  if (key === 'Home') {
+    return 0;
+  }
+  if (key === 'End') {
+    return count - 1;
+  }
+  return safeIndex;
+}
+
+export function formatProviderBadge(config) {
+  const rawProvider = typeof config?.provider === 'string' ? config.provider.trim() : '';
+  const rawModel = typeof config?.model === 'string' ? config.model.trim() : '';
+
+  const providerKey = rawProvider.toLowerCase();
+  const providerLabel = rawProvider
+    ? PROVIDER_DISPLAY_NAMES[providerKey] ||
+      rawProvider.charAt(0).toUpperCase() + rawProvider.slice(1)
+    : 'Local';
+
+  const modelLabel =
+    rawModel && rawModel.toLowerCase() !== providerKey && rawModel.toLowerCase() !== providerLabel.toLowerCase()
+      ? rawModel
+      : null;
+
+  return {
+    providerLabel,
+    modelLabel,
+    fullLabel: modelLabel ? `${providerLabel} · ${modelLabel}` : providerLabel,
+  };
+}
+
+export function filterSupportedUploadFiles(fileList, acceptedFormats) {
+  const files = fileList ? Array.from(fileList) : [];
+  if (files.length === 0) {
+    return { supported: [], skippedCount: 0 };
+  }
+
+  const allowedSet = new Set(DEFAULT_SUPPORTED_EXTENSIONS);
+  if (Array.isArray(acceptedFormats)) {
+    for (const fmt of acceptedFormats) {
+      if (typeof fmt === 'string' && fmt.trim()) {
+        const normalized = fmt.trim().toLowerCase();
+        allowedSet.add(normalized.startsWith('.') ? normalized : `.${normalized}`);
+      }
+    }
+  }
+  if (allowedSet.has('.md')) {
+    allowedSet.add('.markdown');
+  }
+
+  const supported = [];
+  let skippedCount = 0;
+
+  for (const file of files) {
+    const name = typeof file?.name === 'string' ? file.name.trim() : '';
+    const dotIndex = name.lastIndexOf('.');
+    const ext = dotIndex > 0 ? name.slice(dotIndex).toLowerCase() : '';
+    if (ext && allowedSet.has(ext)) {
+      supported.push(file);
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return { supported, skippedCount };
+}
+
+export function hasSampleCollection(activeWorkspace, documents = []) {
+  if (activeWorkspace?.is_sample === true) {
+    return true;
+  }
+  return (
+    Array.isArray(documents) &&
+    documents.some((doc) => doc?.metadata?.sample_collection === 'microsoft-10k')
+  );
+}

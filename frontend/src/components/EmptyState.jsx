@@ -10,6 +10,7 @@ export function EmptyState({
   onLoadSample,
   onOpenLibrary,
   isDesktop,
+  libraryOpen,
 }) {
   const readyCount = documents.filter((doc) => doc.status === 'ready').length;
   const indexingCount = documents.filter(
@@ -22,7 +23,7 @@ export function EmptyState({
       <section className="empty-state" aria-labelledby="empty-state-heading">
         <div className="empty-card">
           <div className="empty-icon-box" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <svg width="22" height="22" viewBox="0 0 20 20" fill="none">
               <path
                 d="M4.5 3.5H11.2L15.5 7.8V16.5C15.5 17.0523 15.0523 17.5 14.5 17.5H4.5C3.94772 17.5 3.5 17.0523 3.5 16.5V4.5C3.5 3.94772 3.94772 3.5 4.5 3.5Z"
                 stroke="currentColor"
@@ -51,7 +52,7 @@ export function EmptyState({
 
           <div className="empty-actions">
             {uploadsEnabled ? (
-              isDesktop ? (
+              isDesktop && libraryOpen ? (
                 <label htmlFor="library-file-input" className="kumo-btn kumo-btn-primary">
                   Upload documents
                 </label>
@@ -61,10 +62,18 @@ export function EmptyState({
                   className="kumo-btn kumo-btn-primary"
                   onClick={onOpenLibrary}
                 >
-                  Open Document Library
+                  Upload documents
                 </button>
               )
-            ) : null}
+            ) : (
+              <button
+                type="button"
+                className="kumo-btn kumo-btn-secondary"
+                onClick={onOpenLibrary}
+              >
+                Documents ({documents.length})
+              </button>
+            )}
 
             {sampleEnabled ? (
               <button
@@ -111,8 +120,8 @@ export function EmptyState({
       </h2>
       <p className="empty-description">
         Query {readyCount} ready {readyCount === 1 ? 'document' : 'documents'} in this workspace.
-        Select specific files in the library to narrow retrieval, or click any inline citation to
-        inspect its exact location.
+        Open the Documents rail to narrow retrieval, or click any inline citation to inspect its
+        exact location.
       </p>
 
       {suggestions.length > 0 ? (
