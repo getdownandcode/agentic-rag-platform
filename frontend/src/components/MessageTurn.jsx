@@ -1,0 +1,146 @@
+import { AnswerContent } from './AnswerContent.jsx';
+
+export function MessageTurn({
+  turn,
+  index,
+  isSelectedTurn,
+  activeCitationId,
+  onSelectCitation,
+  onOpenSources,
+  onRetry,
+  isDesktop,
+}) {
+  const citationCount = turn.citations.length;
+  const toolCount = turn.tools.length;
+  const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
+
+  return (
+    <article
+      className="turn"
+      aria-labelledby={`turn-question-${turn.id}`}
+      data-turn-id={turn.id}
+    >
+      <div className="question-block">
+        <div className="turn-meta-row">
+          <span className="turn-index">Question {index + 1}</span>
+          {turn.company ? (
+            <span className="filter-tag" translate="no">
+              {turn.company}
+            </span>
+          ) : null}
+          {turn.year ? (
+            <span className="filter-tag" translate="no">
+              {turn.year}
+            </span>
+          ) : null}
+        </div>
+        <h3 id={`turn-question-${turn.id}`} className="question-text">
+          {turn.question}
+        </h3>
+      </div>
+
+      <div className="answer-block">
+        {turn.status === 'streaming' ? (
+          <div className="status-line" role="status" aria-live="polite" aria-atomic="true">
+            <span className="status-spinner" aria-hidden="true" />
+            <span>{turn.statusMessage || 'Connecting…'}</span>
+          </div>
+        ) : null}
+
+        {turn.answer ? (
+          <AnswerContent
+            text={turn.answer}
+            citations={turn.citations}
+            activeCitationId={activeIdForTurn}
+            onSelectCitation={(citationId, triggerEl) =>
+              onSelectCitation(turn.id, citationId, triggerEl)
+            }
+          />
+        ) : turn.status === 'complete' && !turn.error ? (
+          <p className="stopped-note">No answer text was returned.</p>
+        ) : null}
+
+        {turn.status === 'aborted' && !turn.answer ? (
+          <p className="stopped-note">Stopped before completion.</p>
+        ) : null}
+
+        {turn.error ? (
+          <div
+            className={turn.answer ? 'error-box error-box-secondary' : 'error-box'}
+            role="alert"
+          >
+            <p>{turn.error}</p>
+          </div>
+        ) : null}
+
+        {turn.status !== 'streaming' && (citationCount > 0 || turn.error || turn.status === 'aborted') ? (
+          <div className="turn-footer">
+            {citationCount > 0 ? (
+              <button
+                type="button"
+                className={
+                  isSelectedTurn && isDesktop
+                    ? 'action-link-button action-link-button-active'
+                    : 'action-link-button'
+                }
+                aria-current={isSelectedTurn && isDesktop ? 'true' : undefined}
+                onClick={(event) => onOpenSources(turn.id, event.currentTarget)}
+              >
+                {isSelectedTurn && isDesktop
+                  ? `Showing ${citationCount} ${citationCount === 1 ? 'source' : 'sources'}`
+                  : `Sources (${citationCount})`}
+              </button>
+            ) : null}
+
+            {turn.error || turn.status === 'aborted' ? (
+              <button
+                type="button"
+                className="action-link-button"
+                onClick={() => onRetry(turn)}
+              >
+                Retry
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {toolCount > 0 ? (
+          <details className="tools-details">
+            <summary className="tools-summary">
+              <svg
+                className="tools-chevron"
+                viewBox="0 0 12 12"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.5 2.5L8 6L4.5 9.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>
+                Tools used ({toolCount})
+              </span>
+            </summary>
+            <ul className="tools-list">
+              {turn.tools.map((tool) => (
+                <li key={tool.id} className="tool-item">
+                  <div className="tool-header">
+                    <span className="tool-name" translate="no">
+                      {tool.label}
+                    </span>
+                    {tool.status ? <span className="tool-status">{tool.status}</span> : null}
+                  </div>
+                  {tool.detail ? <p className="tool-detail">{tool.detail}</p> : null}
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </div>
+    </article>
+  );
+}
