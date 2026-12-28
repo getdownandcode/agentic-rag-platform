@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -217,3 +219,57 @@ def test_chat_streams_sse_error_on_missing_gemini_key(tmp_path: Path) -> None:
     events = _parse_sse(response.text)
     assert events[-1][0] == "error"
     assert events[-1][1]["message"] == "The answer provider is unavailable."
+
+
+def test_root_app_resolves_public_corpus_from_different_cwd(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from fastapi.testclient import TestClient\n"
+        "import app as hosted\n"
+        "client = TestClient(hosted.app)\n"
+        "csv_resp = client.get('/demo/financials.csv')\n"
+        "chat_resp = client.post('/api/chat', json={\n"
+        "    'question': \"How did Microsoft's operating margin change from FY24 to FY25?\"\n"
+        "})\n"
+        "fy27_resp = client.post('/api/chat', json={\n"
+        "    'question': 'What were Microsoft FY27 results?'\n"
+        "})\n"
+        "print(json.dumps({\n"
+        "    'demo_data_dir': str(hosted.app.state.settings.demo_data_dir),\n"
+        "    'is_absolute': hosted.app.state.settings.demo_data_dir.is_absolute(),\n"
+        "    'csv_status': csv_resp.status_code,\n"
+        "    'csv_body': csv_resp.text,\n"
+        "    'chat_status': chat_resp.status_code,\n"
+        "    'chat_body': chat_resp.text,\n"
+        "    'fy27_status': fy27_resp.status_code,\n"
+        "    'fy27_body': fy27_resp.text,\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    assert result["is_absolute"] is True
+    assert Path(result["demo_data_dir"]) == (repo_root / "data" / "public").resolve()
+    assert result["csv_status"] == 200
+    assert "Microsoft Corporation,2024,245122,109433" in result["csv_body"]
+    assert result["chat_status"] == 200
+    chat_events = _parse_sse(result["chat_body"])
+    assert chat_events[-1][0] == "answer"
+    answer_payload = chat_events[-1][1]
+    assert "44.64%" in answer_payload["answer"]
+    assert "45.62%" in answer_payload["answer"]
+    pages = {c["page"] for c in answer_payload["citations"]}
+    assert {56, 49}.issubset(pages)
+    assert result["fy27_status"] == 200
+    fy27_events = _parse_sse(result["fy27_body"])
+    assert fy27_events[-1][0] == "answer"
+    assert "FY2027" in fy27_events[-1][1]["answer"] or "FY27" in fy27_events[-1][1]["answer"]
+    assert "missing" in fy27_events[-1][1]["answer"].lower()
+    assert fy27_events[-1][1]["citations"] == []
