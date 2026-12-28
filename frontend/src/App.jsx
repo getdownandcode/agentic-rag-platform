@@ -105,7 +105,7 @@ export default function App() {
   const [hasJumpBackTarget, setHasJumpBackTarget] = useState(false);
 
   const [desktopLibraryOpen, setDesktopLibraryOpen] = useState(() =>
-    readStoredBoolean(getBrowserStorage(), LIBRARY_OPEN_KEY, false),
+    readStoredBoolean(getBrowserStorage(), LIBRARY_OPEN_KEY, true),
   );
   const [mobileLibraryOpen, setMobileLibraryOpen] = useState(false);
   const [libraryWidth, setLibraryWidth] = useState(() =>
@@ -161,6 +161,7 @@ export default function App() {
   const inputRef = useRef(null);
   const threadEndRef = useRef(null);
   const lastTriggerRef = useRef(null);
+  const libraryTriggerRef = useRef(null);
   const mountedRef = useRef(true);
   const activeWorkspaceRef = useRef('');
 
@@ -732,9 +733,11 @@ export default function App() {
 
   const handleSelectExample = useCallback(
     (prompt) => {
-      void submitQuestion(prompt);
+      setQuestion(prompt);
+      setInputError('');
+      inputRef.current?.focus();
     },
-    [submitQuestion],
+    [],
   );
 
   const handleRetry = useCallback(
@@ -823,6 +826,15 @@ export default function App() {
 
   const selectedTurnIndex = turns.findIndex((turn) => turn.id === selectedTurnId);
   const selectedTurn = selectedTurnIndex >= 0 ? turns[selectedTurnIndex] : null;
+  const modalOpen = !isDesktop && (libraryOpen || sourcesOpen);
+  const openLibrary = () => {
+    libraryTriggerRef.current = document.activeElement;
+    setLibraryOpenState(true);
+  };
+  const closeLibrary = () => {
+    setLibraryOpenState(false);
+    if (!isDesktop) requestAnimationFrame(() => libraryTriggerRef.current?.focus());
+  };
   const canJumpBack = Boolean(
     hasJumpBackTarget &&
       selectedTurn &&
@@ -832,7 +844,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#question-input">
+      <a className="skip-link" href="#question-input" inert={modalOpen}>
         Skip to question input
       </a>
 
@@ -841,6 +853,7 @@ export default function App() {
       </div>
 
       <Header
+        inert={modalOpen}
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
@@ -851,8 +864,15 @@ export default function App() {
         selectedDocCount={selectedReadyDocs.length}
         libraryOpen={libraryOpen}
         sourcesOpen={sourcesOpen}
-        onToggleLibrary={() => setLibraryOpenState((open) => !open)}
-        onToggleSources={() => setSourcesOpen((open) => !open)}
+        onToggleLibrary={libraryOpen ? closeLibrary : openLibrary}
+        onToggleSources={(event) => {
+          if (sourcesOpen) {
+            handleCloseSources();
+          } else {
+            lastTriggerRef.current = event.currentTarget;
+            setSourcesOpen(true);
+          }
+        }}
         activeSourcesCount={selectedTurn?.citations?.length ?? 0}
       />
 
@@ -862,8 +882,8 @@ export default function App() {
           isOpen={libraryOpen}
           width={libraryWidth}
           onResize={handleLibraryResize}
-          onOpen={() => setLibraryOpenState(true)}
-          onClose={() => setLibraryOpenState(false)}
+          onOpen={openLibrary}
+          onClose={closeLibrary}
           documents={documents}
           selectedDocIds={selectedDocIds}
           onToggleDoc={handleToggleDoc}
@@ -876,19 +896,19 @@ export default function App() {
           onRetryDoc={handleRetryDoc}
           onDeleteDoc={handleDeleteDoc}
           onLoadSample={handleLoadSample}
-          sampleEnabled={showSampleAction}
+          sampleEnabled={showSampleAction && (!isDesktop || documents.length > 0)}
           isLoadingSample={isLoadingSample}
           config={config}
           isLoadingDocs={isLoadingDocs}
           docsError={docsError}
         />
 
-        <main id="main" className="chat-pane">
+        <main id="main" className="chat-pane" inert={modalOpen}>
           <div className="scope-bar">
             <div className="scope-bar-left">
               {selectedReadyDocs.length > 0 ? (
                 <>
-                  <span className="scope-prefix">Scope:</span>
+                  <span className="scope-prefix">Selected documents</span>
                   <div className="scope-chips">
                     {selectedReadyDocs.slice(0, 3).map((doc) => (
                       <span key={doc.id} className="scope-chip" title={doc.filename}>
@@ -911,7 +931,7 @@ export default function App() {
                 <span className="scope-summary">
                   {readyDocs.length === 0
                     ? 'No ready documents in workspace'
-                    : `Searching all ${readyDocs.length} ready ${readyDocs.length === 1 ? 'document' : 'documents'}`}
+                    : `All documents · ${readyDocs.length} ready`}
                 </span>
               )}
             </div>
@@ -959,19 +979,19 @@ export default function App() {
                   isLoadingSample={isLoadingSample}
                   onSelectExample={handleSelectExample}
                   onLoadSample={handleLoadSample}
-                  onOpenLibrary={() => setLibraryOpenState(true)}
-                  isDesktop={isDesktop}
+                  onOpenLibrary={openLibrary}
                   libraryOpen={libraryOpen}
+                  isLoading={isLoadingDocs}
+                  loadError={docsError}
                 />
               ) : (
                 <section aria-label="Conversation">
                   <h2 className="sr-only">Conversation</h2>
                   <div className="turns-list">
-                    {turns.map((turn, idx) => (
+                    {turns.map((turn) => (
                       <MessageTurn
                         key={turn.id}
                         turn={turn}
-                        index={idx}
                         isSelectedTurn={turn.id === selectedTurnId}
                         activeCitationId={activeCitationId}
                         onSelectCitation={handleSelectCitation}

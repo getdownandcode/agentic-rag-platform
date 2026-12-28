@@ -2,7 +2,7 @@ export const MAX_QUESTION_LENGTH = 1000;
 
 export const POLL_INTERVAL_MS = 1200;
 
-export const ACCEPTED_FORMATS = ['.pdf', '.docx', '.txt', '.md', '.csv'];
+export const ACCEPTED_FORMATS = ['.pdf', '.docx', '.txt', '.md', '.markdown', '.csv'];
 
 export const ACCEPTED_INPUT_ATTR = ACCEPTED_FORMATS.join(',');
 
@@ -81,7 +81,7 @@ export function buildPromptSuggestions(documents = []) {
   } else {
     suggestions.push({
       id: 'extract-details',
-      label: 'Extract structured facts',
+      label: 'Find key facts',
       prompt: `List the main dates, entities, rules, or metrics documented in ${firstName} with exact locations.`,
     });
   }
@@ -101,12 +101,6 @@ export function buildPromptSuggestions(documents = []) {
       prompt: 'Are there any conflicting claims, numbers, or policies across the selected documents?',
     });
   }
-
-  suggestions.push({
-    id: 'out-of-scope',
-    label: 'Test an unanswerable question',
-    prompt: 'What are the finalized Q4 2029 revenue projections across these documents?',
-  });
 
   return suggestions;
 }

@@ -2,7 +2,6 @@ import { AnswerContent } from './AnswerContent.jsx';
 
 export function MessageTurn({
   turn,
-  index,
   isSelectedTurn,
   activeCitationId,
   onSelectCitation,
@@ -15,6 +14,7 @@ export function MessageTurn({
   const toolCount = turn.tools.length;
   const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
   const scopedLabels = Array.isArray(turn.documentLabels) ? turn.documentLabels : [];
+  const hasScope = scopedLabels.length > 0 || turn.company || turn.year;
   const isShowingInViewer = isSelectedTurn && isDesktop && sourcesOpen;
 
   return (
@@ -24,26 +24,27 @@ export function MessageTurn({
       data-turn-id={turn.id}
     >
       <div className="question-block">
-        <div className="turn-meta-row">
-          <span className="turn-index">Question {index + 1}</span>
-          {scopedLabels.length > 0 ? (
-            <span className="filter-tag">
-              {scopedLabels.length === 1
-                ? scopedLabels[0]
-                : `${scopedLabels.length} selected docs`}
-            </span>
-          ) : null}
-          {turn.company ? (
-            <span className="filter-tag" translate="no">
-              {turn.company}
-            </span>
-          ) : null}
-          {turn.year ? (
-            <span className="filter-tag" translate="no">
-              {turn.year}
-            </span>
-          ) : null}
-        </div>
+        {hasScope ? (
+          <div className="turn-meta-row">
+            {scopedLabels.length > 0 ? (
+              <span className="filter-tag">
+                {scopedLabels.length === 1
+                  ? scopedLabels[0]
+                  : `${scopedLabels.length} selected docs`}
+              </span>
+            ) : null}
+            {turn.company ? (
+              <span className="filter-tag" translate="no">
+                {turn.company}
+              </span>
+            ) : null}
+            {turn.year ? (
+              <span className="filter-tag" translate="no">
+                {turn.year}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
         <h3 id={`turn-question-${turn.id}`} className="question-text">
           {turn.question}
         </h3>

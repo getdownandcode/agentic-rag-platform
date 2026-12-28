@@ -1,25 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { formatProviderBadge, getNextOptionIndex } from '../lib/layout.js';
 
-function CloudMark() {
-  return (
-    <svg
-      className="brand-mark"
-      width="24"
-      height="16"
-      viewBox="0 0 24 16"
-      fill="none"
-      aria-hidden="true"
-    >
-      <path
-        d="M18.6 13.5H6.2C3.9 13.5 2 11.7 2 9.4C2 7.4 3.4 5.7 5.3 5.4C6 3.1 8.1 1.5 10.6 1.5C13.6 1.5 16.1 3.9 16.2 6.9C16.5 6.8 16.8 6.8 17.2 6.8C19.6 6.8 21.5 8.3 21.5 10.2C21.5 12 20.2 13.5 18.6 13.5Z"
-        fill="#f6821f"
-      />
-      <rect x="6" y="12.2" width="12.8" height="1.3" rx="0.65" fill="#e57210" />
-    </svg>
-  );
-}
-
 function ChevronDownIcon({ open }) {
   return (
     <svg
@@ -276,6 +257,7 @@ function WorkspaceDropdown({ workspaces, activeWorkspaceId, onSelectWorkspace })
 }
 
 export function Header({
+  inert,
   workspaces,
   activeWorkspaceId,
   onSelectWorkspace,
@@ -315,17 +297,17 @@ export function Header({
       setNewName('');
       setShowNewForm(false);
     } else {
-      setFormError('Could not create workspace.');
+      setFormError('Could not create the workspace. Try again.');
     }
   };
 
   const providerBadge = formatProviderBadge(config);
 
   return (
-    <header className="site-header">
+    <header className="site-header" inert={inert}>
       <div className="header-left">
         <div className="brand-group">
-          <CloudMark />
+          <span className="brand-mark" aria-hidden="true"><span /></span>
           <h1 className="site-title">Agentic RAG Platform</h1>
         </div>
 
@@ -338,7 +320,7 @@ export function Header({
             onSelectWorkspace={onSelectWorkspace}
           />
 
-          {showNewForm ? (
+          {config?.uploads_enabled === false ? null : showNewForm ? (
             <form className="new-workspace-form" onSubmit={handleSubmitNew}>
               <label htmlFor="new-workspace-input" className="sr-only">
                 New workspace name
@@ -393,7 +375,7 @@ export function Header({
               className="kumo-btn kumo-btn-secondary kumo-btn-sm"
               onClick={() => setShowNewForm(true)}
             >
-              + New workspace
+              New workspace
             </button>
           )}
         </div>
@@ -407,7 +389,7 @@ export function Header({
               ? 'kumo-btn kumo-btn-secondary kumo-btn-sm header-toggle-btn header-toggle-active'
               : 'kumo-btn kumo-btn-secondary kumo-btn-sm header-toggle-btn'
           }
-          aria-label={libraryOpen ? 'Collapse document library' : 'Open document library'}
+          aria-label={libraryOpen ? 'Documents: close library' : 'Documents: open library'}
           aria-expanded={libraryOpen}
           onClick={onToggleLibrary}
         >
@@ -425,7 +407,7 @@ export function Header({
               ? 'kumo-btn kumo-btn-secondary kumo-btn-sm header-toggle-btn header-toggle-active'
               : 'kumo-btn kumo-btn-secondary kumo-btn-sm header-toggle-btn'
           }
-          aria-label={sourcesOpen ? 'Close citation viewer' : 'Open citation viewer'}
+          aria-label={sourcesOpen ? 'Sources: close viewer' : 'Sources: open viewer'}
           aria-expanded={sourcesOpen}
           onClick={onToggleSources}
         >

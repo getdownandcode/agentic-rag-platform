@@ -2,11 +2,11 @@ export const LIBRARY_OPEN_KEY = 'rag-library-open';
 export const LIBRARY_WIDTH_KEY = 'rag-library-width';
 export const VIEWER_WIDTH_KEY = 'rag-viewer-width';
 
-export const DEFAULT_LIBRARY_WIDTH = 320;
+export const DEFAULT_LIBRARY_WIDTH = 284;
 export const MIN_LIBRARY_WIDTH = 260;
 export const MAX_LIBRARY_WIDTH = 480;
 
-export const DEFAULT_VIEWER_WIDTH = 420;
+export const DEFAULT_VIEWER_WIDTH = 380;
 export const MIN_VIEWER_WIDTH = 300;
 export const MAX_VIEWER_WIDTH = 640;
 

@@ -82,13 +82,6 @@ function LibraryBody({
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
 
-  useEffect(() => {
-    const el = folderInputRef.current;
-    if (!el) return;
-    el.setAttribute('webkitdirectory', '');
-    el.setAttribute('directory', '');
-  }, []);
-
   const uploadsEnabled = config?.uploads_enabled !== false;
   const acceptedFormats = Array.isArray(config?.accepted_formats) && config.accepted_formats.length > 0
     ? config.accepted_formats.join(',')
@@ -206,7 +199,7 @@ function LibraryBody({
               ref={fileInputRef}
               id="library-file-input"
               type="file"
-              className="sr-only"
+              hidden
               multiple
               accept={acceptedFormats}
               disabled={isUploading}
@@ -218,55 +211,33 @@ function LibraryBody({
               ref={folderInputRef}
               id="library-folder-input"
               type="file"
-              className="sr-only"
+              hidden
               multiple
+              webkitdirectory=""
               disabled={isUploading}
               onChange={(event) => {
                 void handleFiles(event.target.files, { fromFolder: true });
               }}
             />
-            <svg
-              className="upload-icon"
-              width="20"
-              height="20"
-              viewBox="0 0 18 18"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M9 12V3.5M9 3.5L5.75 6.75M9 3.5L12.25 6.75M3 12.25V13.5C3 14.3284 3.67157 15 4.5 15H13.5C14.3284 15 15 14.3284 15 13.5V12.25"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <p className="upload-title">
-              {isUploading ? 'Uploading files…' : 'Drop files here or browse'}
-            </p>
-            <p className="upload-hint">PDF, DOCX, TXT, MD, CSV</p>
             <div className="upload-buttons-row">
-              <label
-                htmlFor="library-file-input"
-                className={
-                  isUploading
-                    ? 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn is-disabled'
-                    : 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn'
-                }
+              <button
+                type="button"
+                className="kumo-btn kumo-btn-primary kumo-btn-sm upload-browse-btn"
+                disabled={isUploading}
+                onClick={() => fileInputRef.current?.click()}
               >
                 {isUploading ? 'Uploading…' : 'Upload files'}
-              </label>
-              <label
-                htmlFor="library-folder-input"
-                className={
-                  isUploading
-                    ? 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn is-disabled'
-                    : 'kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn'
-                }
+              </button>
+              <button
+                type="button"
+                className="kumo-btn kumo-btn-secondary kumo-btn-sm upload-browse-btn"
+                disabled={isUploading}
+                onClick={() => folderInputRef.current?.click()}
               >
                 Upload folder
-              </label>
+              </button>
             </div>
+            <p className="upload-hint">Drop PDF, DOCX, TXT, Markdown, or CSV here.</p>
           </div>
         ) : (
           <div className="upload-disabled-strip" role="note">
@@ -363,7 +334,7 @@ function LibraryBody({
           <p className="library-empty">Loading documents…</p>
         ) : documents.length === 0 ? (
           <p className="library-empty">
-            No documents in this workspace yet. Upload files above or load the sample collection below.
+            No documents yet.
           </p>
         ) : filteredDocs.length === 0 ? (
           <p className="library-empty">No documents match “{searchQuery}”.</p>
@@ -394,7 +365,7 @@ function LibraryBody({
                       className="doc-checkbox"
                       checked={isSelected}
                       disabled={!isReady}
-                      aria-label={`Scope chat to ${doc.filename}`}
+                      aria-label={`${doc.filename}: include in search`}
                       onChange={() => onToggleDoc(doc.id)}
                     />
                     <div className="doc-info">
@@ -417,44 +388,44 @@ function LibraryBody({
                     </div>
                   </div>
 
-                  <div className="doc-actions-row">
-                    {isConfirming ? (
-                      <div className="doc-delete-confirm">
-                        <span className="doc-confirm-label">Remove file?</span>
-                        <button
-                          type="button"
-                          className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
-                          disabled={isBusy}
-                          onClick={() => handleConfirmDelete(doc.id)}
-                        >
-                          {isBusy ? 'Deleting…' : 'Delete'}
-                        </button>
-                        <button
-                          type="button"
-                          className="kumo-btn kumo-btn-ghost kumo-btn-xs"
-                          disabled={isBusy}
-                          onClick={() => setConfirmDeleteId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        {doc.status === 'failed' || doc.status === 'ready' ? (
+                  {uploadsEnabled ? (
+                    <div className="doc-actions-row">
+                      {isConfirming ? (
+                        <div className="doc-delete-confirm">
+                          <span className="doc-confirm-label">Remove file?</span>
                           <button
                             type="button"
-                            className="inline-link-btn"
-                            disabled={isBusy || !uploadsEnabled}
-                            onClick={() => handleRetry(doc.id)}
+                            className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
+                            disabled={isBusy}
+                            onClick={() => handleConfirmDelete(doc.id)}
                           >
-                            {isBusy
-                              ? 'Working…'
-                              : doc.status === 'failed'
-                                ? 'Retry'
-                                : 'Reindex'}
+                            {isBusy ? 'Deleting…' : 'Delete'}
                           </button>
-                        ) : null}
-                        {uploadsEnabled ? (
+                          <button
+                            type="button"
+                            className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          {doc.status === 'failed' || doc.status === 'ready' ? (
+                            <button
+                              type="button"
+                              className="inline-link-btn"
+                              disabled={isBusy}
+                              onClick={() => handleRetry(doc.id)}
+                            >
+                              {isBusy
+                                ? 'Working…'
+                                : doc.status === 'failed'
+                                  ? 'Retry'
+                                  : 'Reindex'}
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className="inline-link-btn inline-link-btn-danger"
@@ -463,10 +434,10 @@ function LibraryBody({
                           >
                             Delete
                           </button>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
+                        </>
+                      )}
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
