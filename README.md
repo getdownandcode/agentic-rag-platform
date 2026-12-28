@@ -2,7 +2,7 @@
 
 Ask questions about annual reports and financial tables. The answer shows the report page or financial row that supports each result. Operating margins and year-over-year changes are calculated from source rows using decimal arithmetic. Missing coverage produces an explicit abstention.
 
-The starter corpus contains two fictional Northstar Components annual reports. It runs without cloud credentials. The same API supports Docling ingestion, Qdrant, PostgreSQL, Gemini or Groq, and an optional LangGraph runner.
+The bundled corpus covers Microsoft Corporation's FY2024 and FY2025 Forms 10-K. It runs without cloud credentials. The same API supports Docling ingestion, Qdrant, PostgreSQL, Gemini or Groq, and an optional LangGraph runner. See the [corpus and source editions](docs/corpus.md) and the [evaluation report](docs/evaluation.md).
 
 ## Run locally
 
@@ -17,11 +17,11 @@ uv run uvicorn app:app --port 8000
 
 Open [http://localhost:8000](http://localhost:8000). For frontend hot reload, run `npm run dev --prefix frontend` while Uvicorn is running. The Vite server proxies the API and demo files.
 
-Try **How did Northstar Components' operating margin change from FY24 to FY25, and why?** The answer should show 18% to 21%, with the source rows and the FY25 report's management discussion. Ask for FY27 guidance to see how missing coverage is handled.
+Try **How did Microsoft's consolidated operating margin change from FY24 to FY25?** The answer should show 44.64% to 45.62%, with links to the audited income statements. Ask for FY27 results to see how missing coverage is handled.
 
 ## Full stack
 
-1. Copy `.env.example` to `.env`. Set `LOCAL_POSTGRES_PASSWORD` and `RAG_DATABASE_URL`, then start the local stores with `docker compose up -d`. The schema and fictional financial rows load on initial PostgreSQL startup. For your own data, load a CSV with columns `company,year,revenue,operating_profit,currency,unit` into `financials` using PostgreSQL `\copy`.
+1. Copy `.env.example` to `.env`. Set `LOCAL_POSTGRES_PASSWORD` and `RAG_DATABASE_URL`, then start the local stores with `docker compose up -d`. For your own data, load a CSV with columns `company,year,revenue,operating_profit,currency,unit` into `financials` using PostgreSQL `\copy`.
 2. Install the required extras with `uv sync --locked --all-extras`. Run ingestion locally. The first run downloads public Docling and BGE model weights.
 3. Set `RAG_RETRIEVAL_MODE=hybrid`, `RAG_QDRANT_URL=http://127.0.0.1:6333`, and optionally `RAG_RERANK=true`. Use `RAG_ORCHESTRATOR=langgraph` to run the same bounded agent with LangGraph.
 4. Set `RAG_LLM_PROVIDER=gemini` with `GEMINI_API_KEY`, or `RAG_LLM_PROVIDER=groq` with `GROQ_API_KEY`. Set the corresponding model environment variable to override the default. Leave `RAG_LLM_PROVIDER=none` for deterministic extractive answers.
@@ -29,25 +29,24 @@ Try **How did Northstar Components' operating margin change from FY24 to FY25, a
 
 ```sh
 uv run --no-sync python -m agentic_rag.ingest \
-  --pdf data/demo/northstar-fy25.pdf --company 'Northstar Components' --year 2025 \
-  --source-url /demo/northstar-fy25.pdf --qdrant-url http://127.0.0.1:6333
+  --pdf /path/to/microsoft-fy25.pdf --company 'Microsoft Corporation' --year 2025 \
+  --source-url https://annualreports.ai/wp-content/uploads/10k-form-microsoft-2025.pdf \
+  --qdrant-url http://127.0.0.1:6333
 ```
 
-Run the same command with the FY24 filename and year for the second report. Use an HTTPS document URL visitors can access when indexing your own report. Maintain a versioned source URL and collection when replacing reports or changing embedding models. Ingestion uses stable chunk IDs so repeating an identical import updates the same points. The CLI reads Qdrant's optional credential from `QDRANT_API_KEY` by default, or from the variable named in `--qdrant-api-key-env`.
+Download the PDF from the source URL before ingesting. Run the same command with the FY24 PDF and matching source URL for the second report. Use an HTTPS document URL visitors can access when indexing your own report. Maintain a versioned source URL and collection when replacing reports or changing embedding models. Ingestion uses stable chunk IDs so repeating an identical import updates the same points. The CLI reads Qdrant's optional credential from `QDRANT_API_KEY` by default, or from the variable named in `--qdrant-api-key-env`.
 
 ## Evaluation and tests
 
 ```sh
-uv run --no-sync python -m agentic_rag.benchmark \
-  --eval-file data/demo/eval.jsonl --modes demo --k 1
-uv run --no-sync python -m agentic_rag.benchmark \
-  --eval-file data/demo/eval.jsonl --qdrant-url http://127.0.0.1:6333 \
-  --modes dense,hybrid,hybrid_rerank --k 3 --warmup
+uv run --no-sync python -m agentic_rag.evaluate_answers \
+  --base-url http://localhost:8000 --dataset data/evaluation/questions.jsonl \
+  --output /tmp/microsoft-answer-run.json
 uv run --no-sync pytest
 npm test --prefix frontend
 ```
 
-Benchmark after indexing both reports or the checked-in fixture chunks. Score by report page with hit rate and mean reciprocal rank. Five questions are a functional check. Compare accuracy on a larger held-out set before selecting production retrieval settings.
+The answer evaluator runs the same chat endpoint as the frontend. For retrieval measurements and the limits of the scoring rubric, see the [evaluation report](docs/evaluation.md).
 
 ## API and architecture
 

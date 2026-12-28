@@ -2,7 +2,7 @@
 
 ## Public demo
 
-The repository root is a Vercel FastAPI project. Vercel builds the React UI using the command in `pyproject.toml`. The API and static files share an origin. Import the repository on a Hobby account for Git-based deployments. Keep the demo in its default local-fixture mode. The public demo serves only the fictional Northstar corpus and does not require an LLM key or a database credential.
+The repository root is a Vercel FastAPI project. Vercel builds the React UI using the command in `pyproject.toml`. The API and static files share an origin. Import the repository on a Hobby account for Git-based deployments. The default public configuration uses a compact Microsoft 10-K snapshot with no LLM key or database credential. Run the full-document dense and hybrid options with a separate Qdrant instance.
 
 Vercel Hobby includes 100 GB of fast data transfer and 1 million CDN requests per month. Usage can pause when an allowance is exhausted. See [Vercel Hobby](https://vercel.com/docs/plans/hobby) and [FastAPI on Vercel](https://vercel.com/docs/frameworks/backend/fastapi).
 
