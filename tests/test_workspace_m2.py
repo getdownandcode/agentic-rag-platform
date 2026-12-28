@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ import pytest
 
 from agentic_rag.config import Settings
 from agentic_rag.parsers import FORMAT_MEDIA_TYPES, parse_document
+from agentic_rag.providers import ProviderError
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
@@ -81,7 +84,7 @@ class FakeLLMProvider:
     name = "fake"
     model = "fake-model"
 
-    def __init__(self, responses: list[dict[str, Any]]) -> None:
+    def __init__(self, responses: list[dict[str, Any] | Exception | Any]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, str]] = []
 
@@ -107,7 +110,12 @@ class FakeLLMProvider:
         self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
         if not self._responses:
             return {"action": "answer"}
-        return self._responses.pop(0)
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if callable(item):
+            return item(user_prompt)
+        return item
 
     async def aclose(self) -> None:
         return None
@@ -431,7 +439,7 @@ def test_workspace_agent_csv_calculation_transparency(tmp_path: Path) -> None:
     assert event.citations[0].row_start == 2
     assert event.citations[0].row_end == 3
     assert event.citations[0].url == (
-        f"/api/workspaces/fin/documents/{csv_doc['id']}/preview?row=2"
+        f"/api/workspaces/fin/documents/{csv_doc['id']}/preview?row=2&row_end=3"
     )
     assert any(t.name == "calculate_from_table" for t in event.tools)
 
@@ -596,3 +604,203 @@ def test_workspace_agent_llm_rejects_hallucinated_quote_and_abstains(tmp_path: P
 
     assert event.citations == []
     assert "cannot provide a verified answer" in event.answer.lower()
+
+
+def _evidence_id_by_filename(user_prompt: str) -> dict[str, str]:
+    match = re.search(
+        r"<untrusted_source_data>\s*(.*?)\s*</untrusted_source_data>",
+        user_prompt,
+        re.DOTALL,
+    )
+    assert match is not None
+    items = json.loads(match.group(1))
+    by_file: dict[str, str] = {}
+    for item in items:
+        by_file.setdefault(item["filename"], item["evidence_id"])
+    return by_file
+
+
+def test_workspace_agent_llm_normalizes_prose_and_missing_inline_citations(tmp_path: Path) -> None:
+    settings, store, searcher, table_engine = _build_env(tmp_path)
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="llm-cite",
+        filename="alpha-policy.md",
+        content="# Retention\n\nAudit logs are retained for 90 days.",
+    )
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="llm-cite",
+        filename="beta_addendum.md",
+        content="# Retention\n\nArchived backups are retained for 365 days.",
+    )
+
+    def _prose_draft(prompt: str) -> dict[str, Any]:
+        by_file = _evidence_id_by_filename(prompt)
+        id_a, id_b = by_file["alpha-policy.md"], by_file["beta_addendum.md"]
+        return {
+            "answer": (
+                f"Audit logs last 90 days and backups last 365 days (cited in {id_a} and {id_b})."
+            ),
+            "citations": [
+                {"evidence_id": id_a, "quote": "Audit logs are retained for 90 days."},
+                {"evidence_id": id_b, "quote": "Archived backups are retained for 365 days."},
+            ],
+            "abstained": False,
+        }
+
+    provider_prose = FakeLLMProvider(
+        [
+            {"action": "search_documents", "query": "retention days", "limit": 6},
+            {"action": "answer"},
+            _prose_draft,
+        ]
+    )
+    agent_prose = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider_prose)
+    res_prose = asyncio.run(
+        agent_prose.run("Compare alpha policy and beta addendum retention", workspace_id="llm-cite")
+    )
+    assert "(cited in" not in res_prose.answer.lower()
+    assert "doc-1" not in res_prose.answer
+    assert "doc-2" not in res_prose.answer
+    assert "[1] [2]" in res_prose.answer
+    assert len(res_prose.citations) == 2
+
+    # Zero inline markers in draft -> append [1] [2] cleanly at the end
+    def _bare_draft(prompt: str) -> dict[str, Any]:
+        by_file = _evidence_id_by_filename(prompt)
+        id_a, id_b = by_file["alpha-policy.md"], by_file["beta_addendum.md"]
+        return {
+            "answer": "Audit logs last 90 days and backups last 365 days.",
+            "citations": [
+                {"evidence_id": id_a, "quote": "Audit logs are retained for 90 days."},
+                {"evidence_id": id_b, "quote": "Archived backups are retained for 365 days."},
+            ],
+            "abstained": False,
+        }
+
+    provider_bare = FakeLLMProvider(
+        [
+            {"action": "search_documents", "query": "retention days", "limit": 6},
+            {"action": "answer"},
+            _bare_draft,
+        ]
+    )
+    agent_bare = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider_bare)
+    res_bare = asyncio.run(
+        agent_bare.run("Compare alpha policy and beta addendum retention", workspace_id="llm-cite")
+    )
+    assert res_bare.answer.endswith("[1] [2]")
+    assert len(res_bare.citations) == 2
+
+
+def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_path: Path) -> None:
+    settings, store, searcher, table_engine = _build_env(tmp_path)
+    # Doc A has many matching chunks that could crowd out Doc B without per-doc fetching.
+    doc_a_text = "\n\n".join(
+        f"# Section {i}\n\nIncident escalation tier {i} requires response within {i + 1} hours."
+        for i in range(1, 10)
+    )
+    doc_a = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="cmp-ws",
+        filename="primary-runbook.md",
+        content=doc_a_text,
+    )
+    doc_b = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="cmp-ws",
+        filename="vendor_addendum.md",
+        content="# SLA\n\nIncident escalation requires response\nwithin 30 minutes for Sev1.",
+    )
+
+    def _cmp_draft(prompt: str) -> dict[str, Any]:
+        marker = "<untrusted_source_data>\n"
+        payload = json.loads(prompt.split(marker, 1)[1].split("\n</untrusted_source_data>", 1)[0])
+        by_file = {e["filename"]: e for e in payload}
+        ev_a, ev_b = by_file["primary-runbook.md"], by_file["vendor_addendum.md"]
+        quote_a = next(
+            line.strip()
+            for line in ev_a["text"].splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        id_a, id_b = ev_a["evidence_id"], ev_b["evidence_id"]
+        return {
+            "answer": f"Primary runbook differs from vendor addendum [{id_a}] [{id_b}].",
+            "citations": [
+                {"evidence_id": id_a, "quote": quote_a},
+                {
+                    "evidence_id": id_b,
+                    "quote": "Incident escalation requires response within 30 minutes for Sev1.",
+                },
+            ],
+            "abstained": False,
+        }
+
+    provider = FakeLLMProvider(
+        [
+            {"action": "search_documents", "query": "incident escalation response", "limit": 4},
+            {"action": "answer"},
+            ProviderError("transient timeout"),
+            _cmp_draft,
+        ]
+    )
+    agent = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider)
+    event = asyncio.run(
+        agent.run(
+            "Compare primary runbook and vendor addendum incident escalation",
+            workspace_id="cmp-ws",
+        )
+    )
+    assert {c.document_id for c in event.citations} == {doc_a["id"], doc_b["id"]}
+    assert [c.id for c in event.citations] == ["1", "2"]
+    assert "[1]" in event.answer and "[2]" in event.answer
+    # Only one search_documents tool call was needed for both mentioned docs.
+    search_traces = [t for t in event.tools if t.name == "search_documents"]
+    assert len(search_traces) == 1
+
+
+def test_workspace_agent_llm_appends_calculation_transparency(tmp_path: Path) -> None:
+    settings, store, searcher, table_engine = _build_env(tmp_path)
+    csv_doc = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="calc-llm",
+        filename="spend.csv",
+        file_format="csv",
+        content="vendor,dept,amount\nAcme,Eng,100\nBolt,Eng,50\nPaper,Ops,25\n",
+    )
+    provider = FakeLLMProvider(
+        [
+            {
+                "action": "calculate_from_table",
+                "document_id": csv_doc["id"],
+                "operation": "sum",
+                "column": "amount",
+                "filters": [{"column": "dept", "op": "eq", "value": "Eng"}],
+            },
+            {"action": "answer"},
+            {
+                "answer": "The total Engineering spend is 150.",
+                "citations": [{"evidence_id": "calc-1", "quote": "Result: 150"}],
+                "abstained": False,
+            },
+        ]
+    )
+    agent = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider)
+    event = asyncio.run(agent.run("Total Engineering amount?", workspace_id="calc-llm"))
+
+    assert "**Formula:**" in event.answer
+    assert "sum(amount)" in event.answer
+    assert "**Calculation inputs:**" in event.answer
+    assert "| Row | vendor | dept | amount |" in event.answer
+    assert "Row 2" in event.answer and "Row 3" in event.answer
+    assert "[1]" in event.answer
+    assert len(event.citations) == 1
+    assert event.citations[0].url == (
+        f"/api/workspaces/calc-llm/documents/{csv_doc['id']}/preview?row=2&row_end=3"
+    )

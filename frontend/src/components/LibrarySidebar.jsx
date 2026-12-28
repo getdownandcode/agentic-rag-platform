@@ -15,6 +15,7 @@ function LibraryBody({
   onUploadFiles,
   isUploading,
   uploadMessage,
+  onDismissUploadMessage,
   onRetryDoc,
   onDeleteDoc,
   onLoadSample,
@@ -193,7 +194,7 @@ function LibraryBody({
         )}
 
         {uploadMessage ? (
-          <p
+          <div
             className={
               uploadMessage.tone === 'error'
                 ? 'library-notice library-notice-error'
@@ -201,8 +202,18 @@ function LibraryBody({
             }
             role={uploadMessage.tone === 'error' ? 'alert' : 'status'}
           >
-            {uploadMessage.text}
-          </p>
+            <span className="library-notice-text">{uploadMessage.text}</span>
+            {uploadMessage.tone === 'error' && onDismissUploadMessage ? (
+              <button
+                type="button"
+                className="library-notice-dismiss"
+                aria-label="Dismiss message"
+                onClick={onDismissUploadMessage}
+              >
+                ×
+              </button>
+            ) : null}
+          </div>
         ) : null}
 
         <div className="library-search-wrap">

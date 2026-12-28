@@ -252,6 +252,19 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [activeWorkspaceId, hasActiveIndexing, refreshDocuments]);
 
+  // Clear transient upload/indexing notices once no document is queued or indexing.
+  useEffect(() => {
+    if (
+      uploadMessage &&
+      uploadMessage.tone !== 'error' &&
+      uploadMessage.autoClearOnIdle &&
+      !isUploading &&
+      !hasActiveIndexing
+    ) {
+      setUploadMessage(null);
+    }
+  }, [uploadMessage, isUploading, hasActiveIndexing]);
+
   const updateTurn = useCallback((workspaceId, turnId, updater) => {
     if (!mountedRef.current) {
       return;
@@ -374,7 +387,11 @@ export default function App() {
         if (duplicates > 0) {
           parts.push(`${duplicates} duplicate skipped`);
         }
-        setUploadMessage({ tone: 'neutral', text: `${parts.join(', ')}. Indexing started.` });
+        setUploadMessage({
+          tone: 'neutral',
+          text: `${parts.join(', ')}. Indexing started.`,
+          autoClearOnIdle: true,
+        });
       }
       setAnnouncement('Document upload complete.');
     },
@@ -404,6 +421,7 @@ export default function App() {
       try {
         await deleteDocument(activeWorkspaceId, docId);
         setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
+        setUploadMessage((current) => (current && current.tone !== 'error' ? null : current));
         await refreshDocuments(activeWorkspaceId, { silent: true });
         setAnnouncement('Document deleted.');
       } catch (error) {
@@ -753,6 +771,7 @@ export default function App() {
           onUploadFiles={handleUploadFiles}
           isUploading={isUploading}
           uploadMessage={uploadMessage}
+          onDismissUploadMessage={() => setUploadMessage(null)}
           onRetryDoc={handleRetryDoc}
           onDeleteDoc={handleDeleteDoc}
           onLoadSample={handleLoadSample}

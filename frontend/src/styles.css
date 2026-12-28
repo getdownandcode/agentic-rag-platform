@@ -264,11 +264,19 @@ label[for] {
 
 .kumo-select {
   appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  height: 32px;
   padding: 0 28px 0 10px;
+  line-height: 30px;
   cursor: pointer;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23737373' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 8px center;
+}
+
+.kumo-select::-ms-expand {
+  display: none;
 }
 
 .inline-link-btn {
@@ -488,7 +496,12 @@ label[for] {
 
 .workspace-select {
   max-width: 210px;
+  height: 32px;
   font-weight: 500;
+}
+
+.workspace-switcher .kumo-btn-sm {
+  height: 32px;
 }
 
 .new-workspace-form {
@@ -671,6 +684,10 @@ label[for] {
 }
 
 .library-notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   margin: 0;
   padding: 6px 9px;
   background-color: var(--status-info-bg);
@@ -679,6 +696,27 @@ label[for] {
   font-size: 0.75rem;
   color: var(--status-info-text);
   line-height: 1.35;
+}
+
+.library-notice-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.library-notice-dismiss {
+  flex-shrink: 0;
+  padding: 0 2px;
+  background: transparent;
+  border: 0;
+  font-size: 0.9375rem;
+  line-height: 1;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.library-notice-dismiss:hover {
+  opacity: 1;
 }
 
 .library-notice-error {
@@ -960,15 +998,16 @@ label[for] {
 
 .thread-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 24px 20px 20px;
-  scroll-padding-bottom: 24px;
+  padding: 24px 20px 36px;
+  scroll-padding-bottom: 36px;
 }
 
 @media (min-width: 1120px) {
   .thread-scroll {
-    padding: 28px 32px 24px;
+    padding: 28px 32px 36px;
   }
 }
 
@@ -1493,6 +1532,8 @@ label[for] {
 
 .composer-dock {
   flex-shrink: 0;
+  position: relative;
+  z-index: 1;
   border-top: 1px solid var(--cf-line);
   background-color: var(--cf-base);
   padding: 12px 20px max(12px, env(safe-area-inset-bottom));
@@ -1698,16 +1739,20 @@ label[for] {
 
 .location-chip {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  height: 20px;
-  padding: 0 6px;
+  max-width: 100%;
+  padding: 2px 8px;
   background-color: var(--cf-base);
   border: 1px solid var(--cf-line);
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   font-size: 0.75rem;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--cf-text-subtle);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .preview-state {
@@ -1765,6 +1810,7 @@ label[for] {
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--cf-text-strong);
+  overflow-wrap: anywhere;
 }
 
 .preview-line-range {
@@ -1793,8 +1839,16 @@ label[for] {
 
 .preview-table-wrap {
   margin: 0;
+  max-width: 100%;
   max-height: 280px;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+.preview-table th,
+.preview-table td {
+  padding: 5px 8px;
+  white-space: nowrap;
 }
 
 .preview-table th.row-num-col,
@@ -2020,7 +2074,7 @@ label[for] {
   }
 
   .thread-scroll {
-    padding: 18px 14px 16px;
+    padding: 18px 14px 36px;
   }
 
   .composer-dock {

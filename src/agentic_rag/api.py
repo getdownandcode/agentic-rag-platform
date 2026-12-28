@@ -119,6 +119,7 @@ def _build_document_preview(
     page: int | None = None,
     section: str | None = None,
     row: int | None = None,
+    row_end: int | None = None,
     excerpt: str | None = None,
 ) -> dict[str, Any]:
     pub = _public_doc(doc)
@@ -130,8 +131,13 @@ def _build_document_preview(
     schema = store.get_table_schema(workspace_id, doc_id) if doc_format == "csv" else None
     if schema is not None:
         columns: list[str] = schema["columns"]
+        effective_row_end = (
+            row_end if (row is not None and row_end is not None and row_end >= row) else row
+        )
         if row is not None:
-            win_start = max(2, row - (_PREVIEW_TABLE_WINDOW // 2 - 1))
+            range_end = effective_row_end if effective_row_end is not None else row
+            range_center = (row + range_end) // 2
+            win_start = max(2, range_center - (_PREVIEW_TABLE_WINDOW // 2 - 1))
             win_end = win_start + _PREVIEW_TABLE_WINDOW - 1
             rows = store.get_table_rows(
                 workspace_id,
@@ -165,18 +171,15 @@ def _build_document_preview(
                 break
 
         highlight_start = row if row is not None else matched_start
-        highlight_end = row if row is not None else matched_end
+        highlight_end = effective_row_end if row is not None else matched_end
         table_rows = []
         for entry in rows:
             rn = entry["row_number"]
             data = entry["data"]
             is_hl = bool(
-                (row is not None and rn == row)
-                or (
-                    highlight_start is not None
-                    and highlight_end is not None
-                    and highlight_start <= rn <= highlight_end
-                )
+                highlight_start is not None
+                and highlight_end is not None
+                and highlight_start <= rn <= highlight_end
             )
             table_rows.append(
                 {
@@ -187,8 +190,10 @@ def _build_document_preview(
                 }
             )
 
-        if row is not None:
-            location_label = f"Row {row}"
+        if row is not None and effective_row_end is not None:
+            location_label = (
+                f"Rows {row}-{effective_row_end}" if effective_row_end > row else f"Row {row}"
+            )
         elif matched_start is not None and matched_end is not None:
             location_label = (
                 f"Row {matched_start}"
@@ -674,6 +679,7 @@ def create_app(
         page: int | None = Query(default=None, ge=1),
         section: str | None = Query(default=None, max_length=300),
         row: int | None = Query(default=None, ge=1),
+        row_end: int | None = Query(default=None, ge=1),
         excerpt: str | None = Query(default=None, max_length=1000),
     ) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
@@ -704,6 +710,7 @@ def create_app(
             page=page,
             section=section,
             row=row,
+            row_end=row_end,
             excerpt=excerpt,
         )
 

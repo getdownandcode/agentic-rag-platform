@@ -157,7 +157,7 @@ export async function deleteDocument(workspaceId, documentId, options = {}) {
 export async function getDocumentPreview(
   workspaceId,
   documentId,
-  { page, section, row, excerpt } = {},
+  { page, section, row, row_end, excerpt } = {},
   options = {},
 ) {
   const ws = encodeURIComponent(workspaceId);
@@ -171,6 +171,9 @@ export async function getDocumentPreview(
   }
   if (row !== undefined && row !== null && row !== '') {
     params.set('row', String(row));
+  }
+  if (row_end !== undefined && row_end !== null && row_end !== '') {
+    params.set('row_end', String(row_end));
   }
   if (excerpt) {
     params.set('excerpt', String(excerpt).slice(0, 300));

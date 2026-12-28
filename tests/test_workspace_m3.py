@@ -542,3 +542,47 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(tmp_path: Path) -> None:
             == 404
         )
         assert not storage_dir.exists()
+
+
+def test_csv_preview_range_highlighting_and_window_centering(tmp_path: Path) -> None:
+    demo_dir = _seed_sample_dir(tmp_path)
+    app = create_app(settings=_make_local_settings(tmp_path, demo_dir), provider=None)
+    lines = ["idx,region,value"] + [f"{i},R{i % 4},{i * 10}" for i in range(1, 101)]
+    csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/workspaces/default/documents",
+            files={"file": ("big.csv", csv_bytes, "text/csv")},
+        )
+        assert up.status_code == 202
+        csv_id = up.json()["document"]["id"]
+        _wait_until_ready(client, "default", csv_id)
+
+        # Range spanning rows 50..60 is highlighted and centered in a 60-row window
+        resp = client.get(
+            f"/api/workspaces/default/documents/{csv_id}/preview",
+            params={"row": 50, "row_end": 60},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["row_start"] == 50
+        assert data["row_end"] == 60
+        assert data["location_label"] == "Rows 50-60"
+        rows = data["table"]["rows"]
+        assert len(rows) == 60
+        hl_numbers = [r["row_number"] for r in rows if r["highlighted"]]
+        assert hl_numbers == list(range(50, 61))
+        assert rows[0]["row_number"] <= 30 and rows[-1]["row_number"] >= 80
+
+        # Equal row and row_end uses singular "Row N"
+        single_resp = client.get(
+            f"/api/workspaces/default/documents/{csv_id}/preview",
+            params={"row": 12, "row_end": 12},
+        )
+        assert single_resp.status_code == 200
+        single_data = single_resp.json()
+        assert single_data["location_label"] == "Row 12"
+        assert single_data["row_start"] == 12
+        assert single_data["row_end"] == 12
+        assert [r["row_number"] for r in single_data["table"]["rows"] if r["highlighted"]] == [12]

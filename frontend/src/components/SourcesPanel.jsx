@@ -22,7 +22,7 @@ function HighlightedText({ text, highlight }) {
   );
 }
 
-function PreviewTable({ table, rowStart, rowEnd }) {
+function PreviewTable({ table, rowStart, rowEnd, firstCitedRef }) {
   const headers = Array.isArray(table?.headers)
     ? table.headers
     : Array.isArray(table?.columns)
@@ -35,6 +35,22 @@ function PreviewTable({ table, rowStart, rowEnd }) {
 
   const startNum = typeof rowStart === 'number' ? rowStart : null;
   const endNum = typeof rowEnd === 'number' ? rowEnd : startNum;
+
+  const rowNumbers = rows.map((rowEntry, idx) => {
+    const isObj = rowEntry && typeof rowEntry === 'object' && !Array.isArray(rowEntry);
+    return isObj && typeof rowEntry.row_number === 'number'
+      ? rowEntry.row_number
+      : isObj && typeof rowEntry.row === 'number'
+        ? rowEntry.row
+        : Array.isArray(table?.row_numbers) && typeof table.row_numbers[idx] === 'number'
+          ? table.row_numbers[idx]
+          : idx + 1;
+  });
+
+  const firstCitedIndex =
+    startNum !== null
+      ? rowNumbers.findIndex((rowNum) => rowNum >= startNum && rowNum <= (endNum ?? startNum))
+      : -1;
 
   return (
     <div className="preview-table-wrap">
@@ -50,13 +66,7 @@ function PreviewTable({ table, rowStart, rowEnd }) {
         <tbody>
           {rows.map((rowEntry, idx) => {
             const isObj = rowEntry && typeof rowEntry === 'object' && !Array.isArray(rowEntry);
-            const rowNumber = isObj && typeof rowEntry.row_number === 'number'
-              ? rowEntry.row_number
-              : isObj && typeof rowEntry.row === 'number'
-                ? rowEntry.row
-                : Array.isArray(table?.row_numbers) && typeof table.row_numbers[idx] === 'number'
-                  ? table.row_numbers[idx]
-                  : idx + 1;
+            const rowNumber = rowNumbers[idx];
             const cells = Array.isArray(rowEntry)
               ? rowEntry
               : isObj && Array.isArray(rowEntry.cells)
@@ -70,7 +80,11 @@ function PreviewTable({ table, rowStart, rowEnd }) {
               rowNumber <= (endNum ?? startNum);
 
             return (
-              <tr key={idx} className={isCited ? 'preview-row-cited' : undefined}>
+              <tr
+                key={idx}
+                ref={idx === firstCitedIndex ? firstCitedRef : undefined}
+                className={isCited ? 'preview-row-cited' : undefined}
+              >
                 <td className="row-num-col is-numeric">{rowNumber}</td>
                 {cells.map((cell, cellIdx) => {
                   const text = cell === null || cell === undefined ? '' : String(cell);
@@ -96,6 +110,7 @@ function PreviewTable({ table, rowStart, rowEnd }) {
 function LocationPreview({ workspaceId, citation }) {
   const [state, setState] = useState({ status: 'idle', data: null, error: '' });
   const cacheRef = useRef(new Map());
+  const firstCitedRef = useRef(null);
 
   const cacheKey = useMemo(() => {
     if (!workspaceId || !citation?.document_id) {
@@ -107,6 +122,7 @@ function LocationPreview({ workspaceId, citation }) {
       citation.page ?? null,
       citation.section ?? null,
       citation.row_start ?? null,
+      citation.row_end ?? null,
       citation.excerpt ? citation.excerpt.slice(0, 120) : '',
     ]);
   }, [workspaceId, citation]);
@@ -133,6 +149,7 @@ function LocationPreview({ workspaceId, citation }) {
         page: citation.page ?? undefined,
         section: citation.section ?? undefined,
         row: citation.row_start ?? undefined,
+        row_end: citation.row_end ?? undefined,
         excerpt: citation.excerpt ?? undefined,
       },
       { signal: controller.signal },
@@ -158,6 +175,23 @@ function LocationPreview({ workspaceId, citation }) {
     return () => controller.abort();
   }, [cacheKey, workspaceId, citation]);
 
+  useEffect(() => {
+    if (state.status !== 'ready' || !state.data) {
+      return;
+    }
+    const target = firstCitedRef.current;
+    if (!target || typeof target.scrollIntoView !== 'function') {
+      return;
+    }
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({
+      block: 'center',
+      behavior: prefersReduced ? 'auto' : 'smooth',
+    });
+  }, [state.status, state.data, cacheKey]);
+
   if (!citation?.document_id) {
     return null;
   }
@@ -165,13 +199,24 @@ function LocationPreview({ workspaceId, citation }) {
   const preview = state.data;
   const format = normalizeFormat(preview?.format ?? citation.format, citation.filename || citation.title);
   const formatBadge = getFormatBadgeLabel(format, citation.filename || citation.title);
-  const locationLabel = preview?.location_label || formatCitationLocation(citation);
+  const resolvedRowStart = preview?.row_start ?? citation.row_start;
+  const resolvedRowEnd = preview?.row_end ?? citation.row_end;
+  const hasRowRange =
+    typeof resolvedRowStart === 'number' &&
+    typeof resolvedRowEnd === 'number' &&
+    resolvedRowEnd > resolvedRowStart;
+  const locationLabel = hasRowRange
+    ? `Rows ${resolvedRowStart}–${resolvedRowEnd}`
+    : preview?.location_label || formatCitationLocation(citation);
   const highlight = preview?.highlight_excerpt || citation.excerpt;
   const contentUrl = preview?.content_url || citation.url;
   const pageNum = preview?.page ?? citation.page;
   const openLabel =
     format === 'pdf' && pageNum ? `Open PDF (p. ${pageNum})` : 'Open file';
   const blocks = Array.isArray(preview?.blocks) ? preview.blocks : [];
+  const firstHighlightedBlockIndex = blocks.findIndex(
+    (block) => block && typeof block === 'object' && Boolean(block.highlighted),
+  );
 
   return (
     <section className="location-preview" aria-label="Source location preview">
@@ -202,8 +247,9 @@ function LocationPreview({ workspaceId, citation }) {
           {preview.table ? (
             <PreviewTable
               table={preview.table}
-              rowStart={preview.row_start ?? citation.row_start}
-              rowEnd={preview.row_end ?? citation.row_end}
+              rowStart={resolvedRowStart}
+              rowEnd={resolvedRowEnd}
+              firstCitedRef={firstCitedRef}
             />
           ) : blocks.length > 0 ? (
             <div className="preview-blocks">
@@ -218,12 +264,14 @@ function LocationPreview({ workspaceId, citation }) {
                       : `Line ${block.line_start}`
                     : null;
                 if (!text && !heading) return null;
+                const isCited = Boolean(isObj && block.highlighted);
                 return (
                   <div
                     key={index}
+                    ref={index === firstHighlightedBlockIndex ? firstCitedRef : undefined}
                     className={
-                      isObj && block.highlighted
-                        ? 'preview-block preview-block-highlighted'
+                      isCited
+                        ? 'preview-block preview-block-highlighted preview-block-cited'
                         : 'preview-block'
                     }
                   >
