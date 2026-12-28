@@ -1636,7 +1636,7 @@ class WorkspaceAgent:
 
                 citations.append(
                     Citation(
-                        id=ev.id,
+                        id=str(cite_num),
                         kind="calculation",
                         title=title,
                         excerpt=f"Formula: {calc['formula']}",
@@ -1668,7 +1668,7 @@ class WorkspaceAgent:
                 _format_markdown_table(rq["columns"], rows),
             ]
             citation = Citation(
-                id=ev.id,
+                id="1",
                 kind="table",
                 title=ev.title,
                 excerpt=f"Matched rows: {rq['matched_rows']}",
@@ -1759,7 +1759,7 @@ class WorkspaceAgent:
             idx_to_cite_num[hit_idx] = cite_num
             citations.append(
                 Citation(
-                    id=ev.id,
+                    id=str(cite_num),
                     kind=ev.kind,
                     title=ev.title,
                     excerpt=excerpt,

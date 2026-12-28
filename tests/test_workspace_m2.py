@@ -392,6 +392,8 @@ def test_workspace_agent_single_doc_and_cross_doc_comparison(tmp_path: Path) -> 
     )
     assert "on-call lead" in single.answer.lower()
     assert len(single.citations) == 1
+    assert single.citations[0].id == "1"
+    assert "[1]" in single.answer
     assert single.citations[0].url is not None
     assert f"/api/workspaces/acme/documents/{doc_a['id']}/preview?" in single.citations[0].url
 
@@ -403,6 +405,7 @@ def test_workspace_agent_single_doc_and_cross_doc_comparison(tmp_path: Path) -> 
     )
     cited_ids = {c.document_id for c in cross.citations}
     assert cited_ids == {doc_a["id"], doc_b["id"]}
+    assert [citation.id for citation in cross.citations] == ["1", "2"]
 
 
 def test_workspace_agent_csv_calculation_transparency(tmp_path: Path) -> None:
@@ -435,6 +438,8 @@ def test_workspace_agent_csv_calculation_transparency(tmp_path: Path) -> None:
     assert "Row 3" in event.answer
     assert "Row 4" not in event.answer
     assert len(event.citations) == 1
+    assert event.citations[0].id == "1"
+    assert "[1]" in event.answer
     assert event.citations[0].kind == "calculation"
     assert event.citations[0].row_start == 2
     assert event.citations[0].row_end == 3
