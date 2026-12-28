@@ -685,7 +685,7 @@ class TestConfigUploadsEnabled:
 
         monkeypatch.setenv("VERCEL", "1")
         vercel_cfg = Settings(_env_file=None)  # type: ignore[call-arg]
-        assert vercel_cfg.effective_uploads_enabled is True
+        assert vercel_cfg.effective_uploads_enabled is False
         assert vercel_cfg.effective_storage_dir == Path("/tmp/agentic-rag-storage")
         assert vercel_cfg.resolved_workspace_db_path == Path("/tmp/agentic-rag-storage/platform.db")
 

@@ -269,9 +269,9 @@ function LibraryBody({
             </div>
           </div>
         ) : (
-          <div className="upload-disabled-strip" role="note" title="Uploads are disabled by server configuration.">
+          <div className="upload-disabled-strip" role="note">
             <LockIcon />
-            <span>Uploads disabled by server</span>
+            <span>Use a local workspace to upload files.</span>
           </div>
         )}
 

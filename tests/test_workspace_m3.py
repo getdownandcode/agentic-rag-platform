@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agentic_rag.api import create_app
@@ -461,7 +462,11 @@ def test_microsoft_sample_loader_is_idempotent(tmp_path: Path) -> None:
         assert any("#page=49" in (c.get("url") or "") for c in ans["citations"])
 
 
-def test_readonly_hosted_demo_mode_never_writes_to_disk(tmp_path: Path) -> None:
+def test_readonly_hosted_demo_mode_never_writes_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("RAG_UPLOADS_ENABLED", raising=False)
     demo_dir = _seed_sample_dir(tmp_path)
     storage_dir = tmp_path / "never-created-storage"
     settings = Settings(
@@ -470,7 +475,6 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(tmp_path: Path) -> None:
         storage_dir=storage_dir,
         retrieval_mode="demo",
         llm_provider="none",
-        uploads_enabled=False,
     )
     app = create_app(settings=settings, provider=None)
     with TestClient(app) as client:

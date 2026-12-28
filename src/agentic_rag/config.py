@@ -128,10 +128,10 @@ class Settings(BaseSettings):
 
     @property
     def effective_uploads_enabled(self) -> bool:
-        """Enable uploads by default everywhere unless explicitly disabled."""
+        """Keep local uploads enabled and serverless deployments on the sample by default."""
         if self.uploads_enabled is not None:
             return self.uploads_enabled
-        return True
+        return os.environ.get("VERCEL") != "1"
 
     @property
     def effective_storage_dir(self) -> Path:
