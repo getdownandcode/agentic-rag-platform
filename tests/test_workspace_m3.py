@@ -586,3 +586,44 @@ def test_csv_preview_range_highlighting_and_window_centering(tmp_path: Path) -> 
         assert single_data["row_start"] == 12
         assert single_data["row_end"] == 12
         assert [r["row_number"] for r in single_data["table"]["rows"] if r["highlighted"]] == [12]
+
+
+def test_config_exposes_model_and_run_sync_indexes_immediately(tmp_path: Path) -> None:
+    from agentic_rag.indexer import WorkspaceIndexer
+    from agentic_rag.workspace_store import WorkspaceStore
+
+    demo_dir = _seed_sample_dir(tmp_path)
+    settings = _make_local_settings(tmp_path, demo_dir)
+    app = create_app(settings=settings, provider=None)
+    with TestClient(app) as client:
+        cfg = client.get("/api/config").json()
+        assert cfg["model"] == "extractive"
+
+    gemini_settings = Settings(
+        _env_file=None,
+        demo_data_dir=demo_dir,
+        storage_dir=tmp_path / "storage",
+        retrieval_mode="demo",
+        uploads_enabled=True,
+        llm_provider="gemini",
+        gemini_api_key="test-key",
+        gemini_model="gemini-3.5-flash-lite",
+    )
+    with TestClient(create_app(settings=gemini_settings, provider=None)) as client:
+        cfg = client.get("/api/config").json()
+        assert cfg["provider"] == "gemini"
+        assert cfg["model"] == "gemini-3.5-flash-lite"
+
+    store = WorkspaceStore(settings.resolved_workspace_db_path)
+    indexer = WorkspaceIndexer(settings=settings, store=store)
+    doc, is_dup = indexer.save_and_enqueue(
+        workspace_id="default",
+        filename="sync-note.md",
+        content=b"# Sync Test\nIndexed synchronously for serverless safety.\n",
+        start_worker=False,
+        run_sync=True,
+    )
+    assert is_dup is False
+    assert doc["status"] == "ready"
+    assert doc["chunk_count"] >= 1
+    assert len(store.search_chunks_fts("default", "serverless safety")) == 1

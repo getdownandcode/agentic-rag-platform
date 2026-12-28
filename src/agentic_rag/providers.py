@@ -317,6 +317,16 @@ def describe_active_provider(settings: Settings) -> str:
     return "extractive"
 
 
+def describe_active_model(settings: Settings) -> str:
+    """Return the active LLM model name without exposing secrets."""
+    active = describe_active_provider(settings)
+    if active == "gemini":
+        return settings.gemini_model
+    if active == "groq":
+        return settings.groq_model
+    return "extractive"
+
+
 def build_provider(
     settings: Settings,
     *,

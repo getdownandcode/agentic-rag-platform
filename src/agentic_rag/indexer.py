@@ -268,7 +268,7 @@ class WorkspaceIndexer:
         self._deleted_ids: set[str] = set()
         self._worker: threading.Thread | None = None
         self._stop_event = threading.Event()
-        self._files_root = (settings.storage_dir / "files").resolve()
+        self._files_root = (settings.effective_storage_dir / "files").resolve()
 
     def start(self) -> None:
         """Start the single background indexing worker and recover interrupted jobs."""
@@ -322,6 +322,7 @@ class WorkspaceIndexer:
         content: bytes,
         metadata: dict[str, Any] | None = None,
         start_worker: bool = True,
+        run_sync: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Validate, deduplicate, persist original bytes, and queue indexing.
 
@@ -366,6 +367,10 @@ class WorkspaceIndexer:
         job = self.store.enqueue_job(workspace_id, doc["id"])
         with self._deleted_lock:
             self._deleted_ids.discard(doc["id"])
+        if run_sync:
+            self._process_job(job["id"], workspace_id, doc["id"])
+            refreshed = self.store.get_document(workspace_id, doc["id"])
+            return refreshed or doc, False
         if start_worker:
             self.start()
         self._queue.put((job["id"], workspace_id, doc["id"]))
@@ -377,6 +382,7 @@ class WorkspaceIndexer:
         document_id: str,
         *,
         start_worker: bool = True,
+        run_sync: bool = False,
     ) -> dict[str, Any] | None:
         doc = self.store.get_document(workspace_id, document_id)
         if doc is None:
@@ -384,6 +390,9 @@ class WorkspaceIndexer:
         with self._deleted_lock:
             self._deleted_ids.discard(document_id)
         job = self.store.enqueue_job(workspace_id, document_id)
+        if run_sync:
+            self._process_job(job["id"], workspace_id, document_id)
+            return self.store.get_document(workspace_id, document_id)
         if start_worker:
             self.start()
         self._queue.put((job["id"], workspace_id, document_id))

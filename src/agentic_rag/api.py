@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from agentic_rag.providers import (
     LLMProvider,
     ProviderError,
     build_provider,
+    describe_active_model,
     describe_active_provider,
 )
 from agentic_rag.samples import (
@@ -425,6 +427,7 @@ def create_app(
             "sample_enabled": _sample_available(cfg),
             "retrieval_mode": cfg.retrieval_mode,
             "provider": describe_active_provider(cfg),
+            "model": describe_active_model(cfg),
             "max_upload_bytes": cfg.max_upload_bytes,
             "accepted_formats": list(_ACCEPTED_FORMATS),
         }
@@ -450,6 +453,20 @@ def create_app(
         store = get_workspace_store()
         default_id = _parse_workspace_id(cfg.default_workspace_id)
         store.ensure_workspace(default_id)
+        if os.environ.get("VERCEL") == "1" and _sample_available(cfg):
+            existing_ids = {ws["id"] for ws in store.list_workspaces()}
+            if SAMPLE_COLLECTION not in existing_ids:
+                store.ensure_workspace(
+                    SAMPLE_COLLECTION,
+                    "Microsoft 10-K Sample",
+                    is_sample=True,
+                )
+                await asyncio.to_thread(
+                    load_microsoft_sample_into_workspace,
+                    store,
+                    SAMPLE_COLLECTION,
+                    cfg.demo_data_dir,
+                )
         return {
             "workspaces": store.list_workspaces(),
             "default_workspace_id": default_id,
@@ -539,6 +556,7 @@ def create_app(
                 filename=file.filename or "document.txt",
                 content=content,
                 metadata=parsed_metadata,
+                run_sync=(os.environ.get("VERCEL") == "1"),
             )
         except UnsupportedFormatError as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
@@ -576,7 +594,12 @@ def create_app(
         _require_uploads_enabled(cfg)
         wid = _parse_workspace_id(workspace_id)
         worker = get_indexer()
-        doc = await asyncio.to_thread(worker.enqueue_retry, wid, document_id)
+        doc = await asyncio.to_thread(
+            worker.enqueue_retry,
+            wid,
+            document_id,
+            run_sync=(os.environ.get("VERCEL") == "1"),
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         return JSONResponse(status_code=202, content={"document": _public_doc(doc)})
@@ -633,7 +656,7 @@ def create_app(
 
         storage_path = doc.get("storage_path")
         if storage_path:
-            files_root = (cfg.storage_dir / "files").resolve()
+            files_root = (cfg.effective_storage_dir / "files").resolve()
             target = Path(storage_path).resolve()
             if not target.is_relative_to(files_root) or not target.is_file():
                 raise HTTPException(status_code=404, detail="Stored file not found.")

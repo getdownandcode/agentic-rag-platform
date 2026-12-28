@@ -679,10 +679,19 @@ class TestConfigUploadsEnabled:
         monkeypatch.delenv("VERCEL", raising=False)
         monkeypatch.delenv("RAG_UPLOADS_ENABLED", raising=False)
 
-        assert Settings(_env_file=None).effective_uploads_enabled is True  # type: ignore[call-arg]
+        local_cfg = Settings(_env_file=None)  # type: ignore[call-arg]
+        assert local_cfg.effective_uploads_enabled is True
+        assert local_cfg.effective_storage_dir == Path("data/storage")
 
         monkeypatch.setenv("VERCEL", "1")
-        assert Settings(_env_file=None).effective_uploads_enabled is False  # type: ignore[call-arg]
+        vercel_cfg = Settings(_env_file=None)  # type: ignore[call-arg]
+        assert vercel_cfg.effective_uploads_enabled is True
+        assert vercel_cfg.effective_storage_dir == Path("/tmp/agentic-rag-storage")
+        assert vercel_cfg.resolved_workspace_db_path == Path("/tmp/agentic-rag-storage/platform.db")
+
+        custom_storage = Path("/custom/storage")
+        custom_cfg = Settings(_env_file=None, storage_dir=custom_storage)  # type: ignore[call-arg]
+        assert custom_cfg.effective_storage_dir == custom_storage
 
         assert Settings(_env_file=None, uploads_enabled=True).effective_uploads_enabled is True  # type: ignore[call-arg]
         assert Settings(_env_file=None, uploads_enabled=False).effective_uploads_enabled is False  # type: ignore[call-arg]

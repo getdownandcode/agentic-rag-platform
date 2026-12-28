@@ -128,10 +128,17 @@ class Settings(BaseSettings):
 
     @property
     def effective_uploads_enabled(self) -> bool:
-        """Disable hosted uploads automatically on Vercel unless explicitly overridden."""
+        """Enable uploads by default everywhere unless explicitly disabled."""
         if self.uploads_enabled is not None:
             return self.uploads_enabled
-        return os.environ.get("VERCEL") != "1"
+        return True
+
+    @property
+    def effective_storage_dir(self) -> Path:
+        """Use writable /tmp storage on Vercel when storage_dir is still the default."""
+        if os.environ.get("VERCEL") == "1" and self.storage_dir == Path("data/storage"):
+            return Path("/tmp/agentic-rag-storage")
+        return self.storage_dir
 
     @property
     def resolved_workspace_db_path(self) -> Path:
@@ -139,7 +146,7 @@ class Settings(BaseSettings):
         return (
             self.workspace_db_path
             if self.workspace_db_path is not None
-            else self.storage_dir / "platform.db"
+            else self.effective_storage_dir / "platform.db"
         )
 
     @field_validator("gemini_base_url", "groq_base_url", mode="before")

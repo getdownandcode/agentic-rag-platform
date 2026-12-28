@@ -260,3 +260,76 @@ def test_agent_abstains_when_provider_fails_exact_quote_validation(
     )
     assert result.citations == []
     assert "abstaining" in result.answer.lower()
+
+
+def test_agent_provider_calc_answer_includes_supporting_financial_citations(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "financials.csv"
+    csv_path.write_text(
+        (
+            "company,year,revenue,operating_profit,currency,unit,source_url,source_page\n"
+            "Northstar Components,2024,400.00,60.00,USD,millions,/demo/fy24.pdf,56\n"
+            "Northstar Components,2025,500.00,90.00,USD,millions,/demo/fy25.pdf,49\n"
+        ),
+        encoding="utf-8",
+    )
+    searcher = FakeSearcher(_sample_hits())
+    repo = CsvFinancialRepository(csv_path)
+    calc_excerpt = (
+        "Northstar Components operating margin increased from 15.00% (FY2024) "
+        "to 18.00% (FY2025), a change of +3.00 percentage points (+300 bps)."
+    )
+    provider = FakeProvider(
+        [
+            {
+                "action": "query_financials",
+                "company": "Northstar Components",
+                "years": [2024, 2025],
+            },
+            {
+                "action": "compute_margin",
+                "company": "Northstar Components",
+                "years": [2024, 2025],
+            },
+            {"action": "answer"},
+            {
+                "answer": f"{calc_excerpt} [calc-1]",
+                "citations": [
+                    {
+                        "evidence_id": "calc-1",
+                        "quote": "+3.00 percentage points (+300 bps)",
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=searcher,
+        finance_repo=repo,
+        provider=provider,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What was Northstar's YoY operating margin change from FY24 to FY25?",
+                company="Northstar Components",
+            )
+        )
+    )
+
+    assert len(result.citations) == 3
+    assert [c.id for c in result.citations] == ["1", "2", "3"]
+    assert result.citations[0].kind == "calculation"
+    assert result.citations[1].kind == "financial"
+    assert result.citations[1].year == 2024
+    assert result.citations[1].page == 56
+    assert result.citations[2].kind == "financial"
+    assert result.citations[2].year == 2025
+    assert result.citations[2].page == 49
+    assert "[1] [2] [3]" in result.answer
+    assert "calc-1" not in result.answer
+    assert "fin-" not in result.answer

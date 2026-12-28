@@ -1022,8 +1022,43 @@ class FinancialAgent:
             all_errors = [*quote_errors, *inline_errors]
 
             if citations and not all_errors:
+                if any(item.kind == "calculation" for item in citations):
+                    extra_fin_citations = [
+                        Citation(
+                            id=item.id,
+                            kind=item.kind,
+                            title=item.title,
+                            excerpt=item.text,
+                            url=item.url,
+                            company=item.company,
+                            year=item.year,
+                            page=item.page,
+                        )
+                        for item in ctx.evidence
+                        if item.id.startswith("fin-") and item.id not in valid_ids and item.text
+                    ]
+                    if extra_fin_citations:
+                        citations.extend(extra_fin_citations)
+                        fin_items = [item for item in citations if item.kind == "financial"]
+                        non_fin_items = [item for item in citations if item.kind != "financial"]
+                        parts: list[str] = []
+                        calc_rendered = False
+                        for item in non_fin_items:
+                            if item.kind == "calculation" and not calc_rendered:
+                                refs = " ".join(f"[{c.id}]" for c in [item, *fin_items])
+                                parts.append(f"{item.excerpt} {refs}")
+                                calc_rendered = True
+                            else:
+                                parts.append(f"{item.excerpt} [{item.id}]")
+                        answer_text = "\n\n".join(parts)
+                    else:
+                        answer_text = "\n\n".join(
+                            f"{item.excerpt} [{item.id}]" for item in citations
+                        )
+                else:
+                    answer_text = "\n\n".join(f"{item.excerpt} [{item.id}]" for item in citations)
                 return AnswerEvent(
-                    answer="\n\n".join(f"{item.excerpt} [{item.id}]" for item in citations),
+                    answer=answer_text,
                     citations=citations,
                     tools=ctx.tools,
                 )

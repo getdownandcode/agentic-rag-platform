@@ -10,8 +10,11 @@ cfg = app.state.settings
 updates: dict[str, Path] = {}
 if not cfg.demo_data_dir.is_absolute():
     updates["demo_data_dir"] = (root / cfg.demo_data_dir).resolve()
-if not cfg.storage_dir.is_absolute():
-    updates["storage_dir"] = (root / cfg.storage_dir).resolve()
+effective_storage = cfg.effective_storage_dir
+if not effective_storage.is_absolute():
+    updates["storage_dir"] = (root / effective_storage).resolve()
+elif effective_storage != cfg.storage_dir:
+    updates["storage_dir"] = effective_storage
 if cfg.workspace_db_path is not None and not cfg.workspace_db_path.is_absolute():
     updates["workspace_db_path"] = (root / cfg.workspace_db_path).resolve()
 if cfg.qdrant_path is not None and not cfg.qdrant_path.is_absolute():
