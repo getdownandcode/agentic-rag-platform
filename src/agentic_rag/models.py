@@ -1,0 +1,187 @@
+"""Pydantic models for API payloads, evidence, planning, and financial data."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+CitationKind = Literal["document", "financial", "calculation"]
+ToolStatus = Literal["ok", "error", "empty", "skipped"]
+PlannerAction = Literal[
+    "search_documents",
+    "query_financials",
+    "compute_margin",
+    "answer",
+    "abstain",
+]
+
+
+class ChatRequest(BaseModel):
+    """Request body accepted by POST /api/chat."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    question: str = Field(..., min_length=1, max_length=1000)
+    company: str | None = Field(default=None, min_length=1, max_length=200)
+    year: int | None = Field(default=None, ge=1900, le=2100)
+
+    @field_validator("company", mode="before")
+    @classmethod
+    def _normalize_company(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("year", mode="before")
+    @classmethod
+    def _normalize_year(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("year must be an integer, not a boolean")
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+
+class Citation(BaseModel):
+    """Verified citation referencing a retrieved document, financial row, or calculation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    kind: CitationKind
+    title: str = Field(..., min_length=1)
+    excerpt: str = Field(..., min_length=1)
+    url: str | None = None
+    company: str | None = None
+    year: int | None = None
+    page: int | None = None
+
+
+class ToolTrace(BaseModel):
+    """Execution trace entry for a single tool invocation."""
+
+    name: str
+    input: dict[str, Any] = Field(default_factory=dict)
+    status: ToolStatus = "ok"
+    summary: str
+    duration_ms: float = Field(default=0.0, ge=0.0)
+
+
+class StatusEvent(BaseModel):
+    """SSE status event payload."""
+
+    message: str
+
+
+class AnswerEvent(BaseModel):
+    """SSE answer event payload."""
+
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    tools: list[ToolTrace] = Field(default_factory=list)
+
+
+class ErrorEvent(BaseModel):
+    """SSE error event payload."""
+
+    message: str
+
+
+class HealthResponse(BaseModel):
+    """Response payload for GET /health."""
+
+    status: Literal["ok"] = "ok"
+    retrieval_mode: Literal["demo", "dense", "hybrid"]
+    orchestrator: Literal["plain", "langgraph"]
+    provider: str
+
+
+class FinancialRow(BaseModel):
+    """Single annual financial record from Postgres or demo CSV fixture."""
+
+    company: str
+    year: int
+    revenue: Decimal
+    operating_profit: Decimal
+    currency: str
+    unit: str
+    source_url: str | None = "/demo/financials.csv"
+
+
+class OperatingMarginResult(BaseModel):
+    """Decimal operating margin computed for a single company and year."""
+
+    company: str
+    year: int
+    revenue: Decimal
+    operating_profit: Decimal
+    currency: str
+    unit: str
+    operating_margin_ratio: Decimal
+    operating_margin_pct: Decimal
+
+
+class OperatingMarginYoYResult(BaseModel):
+    """Decimal year-over-year operating margin comparison."""
+
+    company: str
+    prior_year: int
+    current_year: int
+    prior: OperatingMarginResult
+    current: OperatingMarginResult
+    margin_change_pct_points: Decimal
+    margin_change_bps: Decimal
+    revenue_change_abs: Decimal
+    revenue_change_pct: Decimal | None
+    operating_profit_change_abs: Decimal
+    operating_profit_change_pct: Decimal | None
+
+
+class EvidenceItem(BaseModel):
+    """Grounding source record against which exact quotes are validated."""
+
+    id: str
+    kind: CitationKind
+    title: str
+    text: str
+    url: str | None = None
+    company: str | None = None
+    year: int | None = None
+    page: int | None = None
+
+
+class QuotedClaim(BaseModel):
+    """Proposed citation claiming an exact quote from an evidence item."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    evidence_id: str = Field(..., min_length=1)
+    quote: str = Field(..., min_length=1)
+
+
+class DraftAnswer(BaseModel):
+    """Structured answer draft returned by an LLM or deterministic synthesizer."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    answer: str = Field(..., min_length=1)
+    citations: list[QuotedClaim] = Field(default_factory=list)
+    abstained: bool = False
+    missing_years: list[int] = Field(default_factory=list)
+
+
+class PlannerDecision(BaseModel):
+    """Single bounded step chosen by the planner."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    action: PlannerAction
+    query: str | None = Field(default=None, max_length=1000)
+    company: str | None = Field(default=None, max_length=200)
+    years: list[int] = Field(default_factory=list, max_length=6)
+    limit: int = Field(default=5, ge=1, le=20)
+    reason: str = ""

@@ -1,0 +1,127 @@
+"""Application configuration using RAG_-prefixed environment variables.
+
+Gemini and Groq API secrets are intentionally read from GEMINI_API_KEY and
+GROQ_API_KEY without the RAG_ prefix.
+"""
+
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+RetrievalMode = Literal["demo", "dense", "hybrid"]
+LLMProviderName = Literal["gemini", "groq", "auto", "none"]
+OrchestratorName = Literal["plain", "langgraph"]
+
+_SQL_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
+
+
+def validate_sql_table_name(table_name: str) -> str:
+    """Validate an unquoted SQL table or schema.table identifier."""
+    candidate = table_name.strip()
+    if not _SQL_TABLE_RE.fullmatch(candidate):
+        raise ValueError("financials_table must be a valid SQL identifier or schema.table name")
+    return candidate
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings loaded from environment variables and .env."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="RAG_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Core retrieval settings (contract shared with agentic_rag.retrieval)
+    qdrant_url: str | None = None
+    qdrant_api_key: str | None = Field(default=None, repr=False)
+    qdrant_collection: str = "annual_reports"
+    retrieval_mode: RetrievalMode = "demo"
+    rerank: bool = False
+    demo_data_dir: Path = Path("data/demo")
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    sparse_model: str = "Qdrant/bm25"
+    rerank_model: str = "BAAI/bge-reranker-base"
+
+    # LLM provider settings (API secrets do NOT use RAG_ prefix)
+    llm_provider: LLMProviderName = "none"
+    gemini_api_key: str | None = Field(
+        default=None,
+        validation_alias="GEMINI_API_KEY",
+        repr=False,
+    )
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    groq_api_key: str | None = Field(
+        default=None,
+        validation_alias="GROQ_API_KEY",
+        repr=False,
+    )
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
+
+    # Financial store settings
+    database_url: str | None = Field(default=None, repr=False)
+    financials_table: str = "financials"
+    history_database_url: str | None = Field(default=None, repr=False)
+
+    # Bounded agent / orchestration settings
+    orchestrator: OrchestratorName = "plain"
+    max_steps: int = Field(default=4, ge=1, le=10)
+    max_tool_calls: int = Field(default=6, ge=1, le=15)
+    max_search_limit: int = Field(default=5, ge=1, le=20)
+
+    # HTTP / CORS settings
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
+    )
+
+    @field_validator(
+        "qdrant_url",
+        "qdrant_api_key",
+        "gemini_api_key",
+        "groq_api_key",
+        "database_url",
+        "history_database_url",
+        mode="before",
+    )
+    @classmethod
+    def _empty_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("retrieval_mode", "llm_provider", "orchestrator", mode="before")
+    @classmethod
+    def _lowercase_enum(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("gemini_base_url", "groq_base_url", mode="before")
+    @classmethod
+    def _strip_trailing_slash(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().rstrip("/")
+        return value
+
+    @field_validator("financials_table")
+    @classmethod
+    def _validate_financials_table(cls, value: str) -> str:
+        return validate_sql_table_name(value)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings instance loaded from the environment."""
+    return Settings()

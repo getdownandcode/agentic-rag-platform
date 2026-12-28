@@ -7,3 +7,12 @@ CREATE TABLE IF NOT EXISTS financials (
     unit text NOT NULL CHECK (length(btrim(unit)) > 0),
     PRIMARY KEY (company, year)
 );
+
+CREATE TABLE IF NOT EXISTS chat_history (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    question text NOT NULL,
+    company text,
+    year integer,
+    response jsonb NOT NULL
+);
