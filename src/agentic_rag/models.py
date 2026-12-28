@@ -26,10 +26,12 @@ class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=1000)
     company: str | None = Field(default=None, min_length=1, max_length=200)
     year: int | None = Field(default=None, ge=1900, le=2100)
+    workspace_id: str | None = Field(default=None, min_length=1, max_length=64)
+    document_ids: list[str] | None = None
 
-    @field_validator("company", mode="before")
+    @field_validator("company", "workspace_id", mode="before")
     @classmethod
-    def _normalize_company(cls, value: Any) -> Any:
+    def _normalize_optional_text(cls, value: Any) -> Any:
         if isinstance(value, str):
             stripped = value.strip()
             return stripped or None
