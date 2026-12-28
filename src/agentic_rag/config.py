@@ -6,6 +6,7 @@ GROQ_API_KEY without the RAG_ prefix.
 
 from __future__ import annotations
 
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 RetrievalMode = Literal["demo", "dense", "hybrid"]
 LLMProviderName = Literal["gemini", "groq", "auto", "none"]
 OrchestratorName = Literal["plain", "langgraph"]
+PdfParserMode = Literal["auto", "pdftotext", "docling"]
 
 _SQL_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
@@ -42,6 +44,7 @@ class Settings(BaseSettings):
 
     # Core retrieval settings (contract shared with agentic_rag.retrieval)
     qdrant_url: str | None = None
+    qdrant_path: Path | None = None
     qdrant_api_key: str | None = Field(default=None, repr=False)
     qdrant_collection: str = "annual_reports"
     retrieval_mode: RetrievalMode = "demo"
@@ -50,6 +53,14 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "BAAI/bge-reranker-base"
+
+    # Local workspace library & ingestion settings
+    uploads_enabled: bool | None = None
+    storage_dir: Path = Path("data/storage")
+    workspace_db_path: Path | None = None
+    default_workspace_id: str = "default"
+    max_upload_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
+    pdf_parser: PdfParserMode = "auto"
 
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
     llm_provider: LLMProviderName = "none"
@@ -101,12 +112,35 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("retrieval_mode", "llm_provider", "orchestrator", mode="before")
+    @field_validator("retrieval_mode", "llm_provider", "orchestrator", "pdf_parser", mode="before")
     @classmethod
     def _lowercase_enum(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("qdrant_path", "workspace_db_path", mode="before")
+    @classmethod
+    def _empty_path_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def effective_uploads_enabled(self) -> bool:
+        """Disable hosted uploads automatically on Vercel unless explicitly overridden."""
+        if self.uploads_enabled is not None:
+            return self.uploads_enabled
+        return os.environ.get("VERCEL") != "1"
+
+    @property
+    def resolved_workspace_db_path(self) -> Path:
+        """Return the SQLite workspace database path."""
+        return (
+            self.workspace_db_path
+            if self.workspace_db_path is not None
+            else self.storage_dir / "platform.db"
+        )
 
     @field_validator("gemini_base_url", "groq_base_url", mode="before")
     @classmethod
