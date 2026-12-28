@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     qdrant_collection: str = "annual_reports"
     retrieval_mode: RetrievalMode = "demo"
     rerank: bool = False
-    demo_data_dir: Path = Path("data/demo")
+    demo_data_dir: Path = Path("data/public")
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "BAAI/bge-reranker-base"

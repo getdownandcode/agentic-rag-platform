@@ -105,7 +105,7 @@ export default function App() {
     async (rawQuestion, scopeOverride) => {
       const trimmed = typeof rawQuestion === 'string' ? rawQuestion.trim() : '';
       if (!trimmed) {
-        setInputError('Enter a question about the Northstar Components filings.');
+        setInputError('Enter a question about the Microsoft Corporation Form 10-K filings.');
         inputRef.current?.focus();
         return;
       }

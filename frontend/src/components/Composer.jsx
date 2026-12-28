@@ -40,13 +40,13 @@ export function Composer({
     <div className="composer-dock">
       <form
         className="composer-form"
-        aria-label="Ask a question about annual reports"
+        aria-label="Ask a question about Form 10-K filings"
         onSubmit={handleFormSubmit}
         noValidate
       >
         <div className={error ? 'composer-box composer-box-invalid' : 'composer-box'}>
           <label htmlFor="question-input" className="sr-only">
-            Question about Northstar Components filings
+            Question about Microsoft Corporation Form 10-K filings
           </label>
           <textarea
             ref={inputRef}
@@ -56,7 +56,7 @@ export function Composer({
             rows={2}
             maxLength={MAX_QUESTION_LENGTH}
             autoComplete="off"
-            placeholder="Ask about Northstar Components FY24 or FY25…"
+            placeholder="Ask about Microsoft Corporation FY24 or FY25 Forms 10-K…"
             value={value}
             aria-invalid={Boolean(error)}
             aria-describedby={describedBy}

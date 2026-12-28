@@ -657,7 +657,7 @@ class FinancialAgent:
                     url=row.source_url,
                     company=row.company,
                     year=row.year,
-                    page=None,
+                    page=row.source_page,
                 )
             )
             added += 1
@@ -741,7 +741,7 @@ class FinancialAgent:
                         url=current_row.source_url,
                         company=yoy.company,
                         year=yoy.current_year,
-                        page=None,
+                        page=current_row.source_page,
                     )
                 )
                 duration_ms = (time.perf_counter() - started) * 1000.0
@@ -774,7 +774,7 @@ class FinancialAgent:
                         url=target_row.source_url,
                         company=margin.company,
                         year=margin.year,
-                        page=None,
+                        page=target_row.source_page,
                     )
                 )
                 duration_ms = (time.perf_counter() - started) * 1000.0

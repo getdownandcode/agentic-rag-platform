@@ -110,6 +110,7 @@ class FinancialRow(BaseModel):
     currency: str
     unit: str
     source_url: str | None = "/demo/financials.csv"
+    source_page: int | None = Field(default=None, ge=1)
 
 
 class OperatingMarginResult(BaseModel):

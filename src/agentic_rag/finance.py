@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from agentic_rag.config import Settings, validate_sql_table_name
 from agentic_rag.models import (
@@ -66,6 +67,43 @@ def _parse_year(raw: Any) -> int:
     if year < 1900 or year > 2100:
         raise ValueError(f"Year out of supported range: {year}")
     return year
+
+
+def _parse_optional_page(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("source_page must be a positive integer, not boolean")
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        page = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer source_page: {raw!r}") from exc
+    if page < 1:
+        raise ValueError(f"source_page must be positive: {page}")
+    return page
+
+
+def _parse_optional_source_url(raw: Any, default: str) -> str:
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text:
+        return default
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text) or "\\" in text:
+        raise ValueError(f"Invalid source_url: {raw!r}")
+    if text.startswith("//"):
+        raise ValueError(f"Protocol-relative source_url is not allowed: {raw!r}")
+    if text.startswith("/"):
+        return text
+    parts = urlsplit(text)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"Unsupported source_url scheme or format: {raw!r}")
+    if parts.username or parts.password:
+        raise ValueError(f"source_url must not contain credentials: {raw!r}")
+    return text
 
 
 def _quote_table_identifier(table_name: str) -> str:
@@ -130,7 +168,10 @@ class CsvFinancialRepository:
                         ),
                         currency=currency,
                         unit=unit,
-                        source_url=self.source_url,
+                        source_url=_parse_optional_source_url(
+                            raw_row.get("source_url"), self.source_url
+                        ),
+                        source_page=_parse_optional_page(raw_row.get("source_page")),
                     )
                 )
 

@@ -4,7 +4,7 @@ export function EmptyState({ onSelectExample }) {
   return (
     <section className="empty-state" aria-labelledby="empty-state-heading">
       <h2 id="empty-state-heading" className="empty-heading">
-        Query the Northstar Components filings
+        Query the Microsoft Corporation Forms 10-K
       </h2>
       <p className="empty-description">
         Ask about financial performance or management commentary. Open a citation to verify the source.

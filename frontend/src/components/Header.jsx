@@ -96,8 +96,8 @@ export function Header({
         </div>
       </div>
 
-      <div className="scope-strip" role="note" aria-label="Demo dataset scope">
-        <span className="scope-badge">Demo</span>
+      <div className="scope-strip" role="note" aria-label="Filing dataset scope">
+        <span className="scope-badge">10-K</span>
         <p className="scope-text">{DEMO_SCOPE.notice}</p>
       </div>
     </header>
