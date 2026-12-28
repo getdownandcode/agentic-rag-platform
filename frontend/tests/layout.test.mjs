@@ -106,9 +106,9 @@ describe('formatProviderBadge', () => {
       },
     );
     assert.deepEqual(formatProviderBadge({ provider: 'extractive' }), {
-      providerLabel: 'Extractive',
+      providerLabel: 'Source excerpts',
       modelLabel: null,
-      fullLabel: 'Extractive',
+      fullLabel: 'Source excerpts',
     });
     assert.deepEqual(formatProviderBadge({}), {
       providerLabel: 'Local',

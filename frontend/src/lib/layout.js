@@ -21,7 +21,7 @@ const PROVIDER_DISPLAY_NAMES = {
   openai: 'OpenAI',
   anthropic: 'Anthropic',
   ollama: 'Ollama',
-  extractive: 'Extractive',
+  extractive: 'Source excerpts',
   local: 'Local',
 };
 

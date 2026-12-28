@@ -418,16 +418,18 @@ export function Header({
           ) : null}
         </button>
 
-        <span
-          className="kumo-pill kumo-pill-neutral header-provider-pill"
-          title={providerBadge.fullLabel}
-        >
-          <span className="pill-dot" aria-hidden="true" />
-          <span className="pill-provider">{providerBadge.providerLabel}</span>
-          {providerBadge.modelLabel ? (
-            <span className="pill-sub pill-model">{providerBadge.modelLabel}</span>
-          ) : null}
-        </span>
+        {config ? (
+          <span
+            className="kumo-pill kumo-pill-neutral header-provider-pill"
+            title={providerBadge.fullLabel}
+          >
+            <span className="pill-dot" aria-hidden="true" />
+            <span className="pill-provider">{providerBadge.providerLabel}</span>
+            {providerBadge.modelLabel ? (
+              <span className="pill-sub pill-model" translate="no">{providerBadge.modelLabel}</span>
+            ) : null}
+          </span>
+        ) : null}
       </div>
     </header>
   );
