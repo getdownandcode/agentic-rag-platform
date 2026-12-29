@@ -477,6 +477,54 @@ def _split_pdf_page_sections(
     return sections
 
 
+def _page_text_to_chunks(
+    raw_page: str,
+    *,
+    page_no: int,
+    workspace_id: str,
+    document_id: str,
+    start_ord: int,
+    max_chars: int,
+) -> list[StoredChunkInput]:
+    cleaned_lines = [line.rstrip() for line in raw_page.splitlines()]
+    page_text = "\n".join(cleaned_lines).strip()
+    if not page_text:
+        return []
+    nonempty_lines = [ln.strip() for ln in cleaned_lines if ln.strip()]
+    default_section: str | None = None
+    for candidate in nonempty_lines[:10]:
+        if _NUMBERED_HEADING_RE.match(candidate):
+            default_section = candidate[:90]
+            break
+        atx_match = _ATX_HEADING_RE.match(candidate)
+        if atx_match:
+            default_section = atx_match.group(2).strip()[:90]
+            break
+        eq_match = _EQUALS_HEADING_RE.match(candidate)
+        if eq_match:
+            default_section = eq_match.group(1).strip()[:90]
+            break
+    if default_section is None and nonempty_lines and _looks_like_heading(nonempty_lines[0]):
+        default_section = nonempty_lines[0][:90]
+    page_chunks: list[StoredChunkInput] = []
+    for section, section_text in _split_pdf_page_sections(cleaned_lines, default_section):
+        for piece in _split_long_block(section_text, max_chars=max_chars):
+            loc = f"Page {page_no}" + (f" · {section}" if section else "")
+            page_chunks.append(
+                StoredChunkInput(
+                    id=make_workspace_chunk_id(
+                        workspace_id, document_id, start_ord + len(page_chunks), piece
+                    ),
+                    text=piece,
+                    page=page_no,
+                    section=section,
+                    heading_path=section,
+                    location_label=loc,
+                )
+            )
+    return page_chunks
+
+
 def _parse_pdf_pdftotext(
     path: Path,
     *,
@@ -500,39 +548,44 @@ def _parse_pdf_pdftotext(
     raw_pages = proc.stdout.split("\f")
     chunks: list[StoredChunkInput] = []
     for page_no, raw_page in enumerate(raw_pages, start=1):
-        cleaned_lines = [line.rstrip() for line in raw_page.splitlines()]
-        page_text = "\n".join(cleaned_lines).strip()
-        if not page_text:
-            continue
-        nonempty_lines = [ln.strip() for ln in cleaned_lines if ln.strip()]
-        default_section: str | None = None
-        for candidate in nonempty_lines[:10]:
-            if _NUMBERED_HEADING_RE.match(candidate):
-                default_section = candidate[:90]
-                break
-            atx_match = _ATX_HEADING_RE.match(candidate)
-            if atx_match:
-                default_section = atx_match.group(2).strip()[:90]
-                break
-            eq_match = _EQUALS_HEADING_RE.match(candidate)
-            if eq_match:
-                default_section = eq_match.group(1).strip()[:90]
-                break
-        if default_section is None and nonempty_lines and _looks_like_heading(nonempty_lines[0]):
-            default_section = nonempty_lines[0][:90]
-        for section, section_text in _split_pdf_page_sections(cleaned_lines, default_section):
-            for piece in _split_long_block(section_text, max_chars=max_chars):
-                loc = f"Page {page_no}" + (f" · {section}" if section else "")
-                chunks.append(
-                    StoredChunkInput(
-                        id=make_workspace_chunk_id(workspace_id, document_id, len(chunks), piece),
-                        text=piece,
-                        page=page_no,
-                        section=section,
-                        heading_path=section,
-                        location_label=loc,
-                    )
-                )
+        chunks.extend(
+            _page_text_to_chunks(
+                raw_page,
+                page_no=page_no,
+                workspace_id=workspace_id,
+                document_id=document_id,
+                start_ord=len(chunks),
+                max_chars=max_chars,
+            )
+        )
+    return chunks
+
+
+def _parse_pdf_pypdf(
+    path: Path,
+    *,
+    workspace_id: str,
+    document_id: str,
+    max_chars: int = 1200,
+) -> list[StoredChunkInput]:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return []
+    reader = PdfReader(str(path))
+    chunks: list[StoredChunkInput] = []
+    for page_no, page in enumerate(reader.pages, start=1):
+        raw_page = page.extract_text() or ""
+        chunks.extend(
+            _page_text_to_chunks(
+                raw_page,
+                page_no=page_no,
+                workspace_id=workspace_id,
+                document_id=document_id,
+                start_ord=len(chunks),
+                max_chars=max_chars,
+            )
+        )
     return chunks
 
 
@@ -596,6 +649,14 @@ def _parse_pdf(
         max_chars=max_chars,
     )
     if chunks or pdf_parser == "pdftotext":
+        return chunks
+    chunks = _parse_pdf_pypdf(
+        path,
+        workspace_id=workspace_id,
+        document_id=document_id,
+        max_chars=max_chars,
+    )
+    if chunks:
         return chunks
     return _parse_pdf_docling(
         path,

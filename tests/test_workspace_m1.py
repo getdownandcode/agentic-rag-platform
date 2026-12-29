@@ -523,6 +523,33 @@ class TestParsers:
         assert result.chunks[1].page == 2
         assert "SLA commitments" in result.chunks[1].text
 
+    def test_multipage_pdf_falls_back_to_pypdf_without_pdftotext(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+        pdf_path = tmp_path / "manual.pdf"
+        pdf_path.write_bytes(
+            _build_minimal_pdf(
+                [
+                    "Page one overview of retrieval pipeline.",
+                    "Page two appendix with SLA commitments.",
+                ]
+            )
+        )
+        result = parse_document(
+            pdf_path,
+            workspace_id="ws-1",
+            document_id="doc-pdf-pypdf",
+            filename="manual.pdf",
+            file_format="pdf",
+            pdf_parser="auto",
+        )
+        assert len(result.chunks) == 2
+        assert result.chunks[0].page == 1
+        assert "retrieval pipeline" in result.chunks[0].text
+        assert result.chunks[1].page == 2
+        assert "SLA commitments" in result.chunks[1].text
+
     def test_sanitize_filename_and_rejections(self) -> None:
         assert sanitize_filename("../../etc/passwd") == "passwd"
         assert sanitize_filename("dir\\sub\\my report:v1\x00.pdf") == "my report_v1.pdf"
