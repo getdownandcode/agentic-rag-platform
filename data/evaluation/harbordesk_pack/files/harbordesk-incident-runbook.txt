@@ -1,0 +1,9 @@
+HARBORDESK INCIDENT RESPONSE RUNBOOK
+
+== Paging and Communication ==
+Primary alert channel: #sev1-war-room in Slack and PagerDuty rotation "HD-Core-OnCall".
+During an active Severity 1 outage, the Incident Commander posts a public status page update every 20 minutes until service recovers.
+
+== Postmortem Timeline ==
+Every Severity 1 or Severity 2 incident requires a blameless written postmortem published internally within 72 hours of resolution.
+Action items must include an owner, priority label, and target completion date.

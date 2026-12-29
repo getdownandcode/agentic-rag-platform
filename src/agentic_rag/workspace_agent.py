@@ -502,10 +502,19 @@ def _select_best_excerpt(question: str, text: str, max_len: int = 760) -> str:
     candidates = body_units or safe_units
 
     q_norms = {normalize_token(t) for t in extract_query_terms(question)}
+    # Include word+digit pairs (e.g. "severity 2", "tier 3") without matching bare digits
+    # inside unrelated tokens like "Page 3" or "2 hours".
+    q_bigrams = {
+        f"{w} {d}"
+        for w, d in re.findall(r"\b([a-z]{3,})\s+(\d)\b", question.lower())
+        if w not in STOPWORDS
+    }
     scored: list[tuple[int, set[str], int, int, str]] = []
     for s, e, unit in candidates:
-        u_norms = {normalize_token(w) for w in _WORD_RE.findall(unit.lower())}
+        u_lower = unit.lower()
+        u_norms = {normalize_token(w) for w in _WORD_RE.findall(u_lower)}
         matched = q_norms & u_norms
+        matched.update(bg for bg in q_bigrams if re.search(rf"\b{re.escape(bg)}\b", u_lower))
         scored.append((len(matched), matched, s, e, unit))
 
     matching = [item for item in scored if item[0] > 0]
@@ -795,6 +804,12 @@ def _extract_row_filters(
     ]
 
 
+_TABLE_CUE_RE = re.compile(
+    r"\b(?:rows?|csv|tables?|spreadsheets?|columns?|across\s+all)\b",
+    re.IGNORECASE,
+)
+
+
 def _pick_best_table_for_question(
     question: str,
     tables: Sequence[dict[str, Any]],
@@ -802,12 +817,19 @@ def _pick_best_table_for_question(
     workspace_id: str,
 ) -> dict[str, Any] | None:
     q_norm = _normalize_col_text(question)
+    has_table_cue = bool(_TABLE_CUE_RE.search(question))
     best: tuple[int, dict[str, Any]] | None = None
     for table in tables:
         col_matches = _match_columns_in_question(question, table["columns"])
+        exact_col_hit = any(score >= 75 for score, _ in col_matches)
         filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
         file_hit = bool(filename_stem and filename_stem in q_norm)
         filter_cands = _extract_row_filter_candidates(question, store, workspace_id, table)
+        # Avoid hijacking prose/PDF questions (e.g. "cost per seat per month ... minimum")
+        # onto an unrelated CSV unless the query references the file, an exact column name,
+        # a real cell value, or explicit table terminology.
+        if not (file_hit or exact_col_hit or filter_cands or (has_table_cue and col_matches)):
+            continue
         score = (
             sum(s for s, _ in col_matches)
             + (40 if file_hit else 0)

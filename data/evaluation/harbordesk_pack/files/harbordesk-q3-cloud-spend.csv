@@ -1,0 +1,14 @@
+﻿service,env,region,monthly_cost_usd,nodes,notes
+compute-api,prod,us-east,"$2,400.00",4,Core API servers
+search-cluster, prod ,us-east,1850.50,3,"Search, full-text index"
+postgres-primary,prod,  US-EAST,"$3,100.00",2,HA primary + replica
+worker-queue,staging,us-east,420.00,2,Background jobs
+compute-api,prod,eu-west,"$1,950.00",3,EU API nodes
+object-storage,prod, eu-west ,680.50,1,"Encrypted backups, logs"
+
+preview-env,STAGING,eu-west,$310.00,2,PR preview stacks
+compute-api,prod,ap-south,"$1,250.00",2,APAC API nodes
+cdn-egress,prod,ap-south,540.00,1,"Static assets, downloads"
+qa-runner,staging,ap-south,$199.00,2,Nightly E2E tests
+observability,prod,us-east,$900.00,1,"Metrics, traces, alerts"
+backup-vault,prod,eu-west,400.00,1,Immutable WORM archive
