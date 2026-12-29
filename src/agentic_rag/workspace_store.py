@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import re
@@ -14,6 +15,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+from agentic_rag import semantic_vectors
 
 DocumentStatus = Literal["queued", "indexing", "ready", "failed"]
 
@@ -232,6 +235,12 @@ class WorkspaceStore:
 
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc_ord
                     ON chunks (workspace_id, document_id, ord);
+
+                CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                    chunk_id TEXT PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+                    revision TEXT NOT NULL,
+                    embedding BLOB NOT NULL
+                );
 
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc_page
                     ON chunks (workspace_id, document_id, page);
@@ -575,6 +584,17 @@ class WorkspaceStore:
                     (chunk.id, wid, document_id, chunk.heading_path or "", chunk.text),
                 )
 
+                conn.execute(
+                    "INSERT INTO chunk_embeddings (chunk_id, revision, embedding) VALUES (?, ?, ?)",
+                    (
+                        chunk.id,
+                        semantic_vectors.INDEX_VERSION,
+                        semantic_vectors.encoder().encode_chunk(
+                            chunk.text, table=chunk.row_start is not None
+                        ),
+                    ),
+                )
+
             table_row_count = 0
             if table is not None:
                 table_row_count = len(table.rows)
@@ -754,6 +774,53 @@ class WorkspaceStore:
                 """
             ).fetchall()
             return [(row["id"], row["workspace_id"], row["document_id"]) for row in rows]
+
+    def search_chunks_semantic(
+        self, workspace_id: str, query: str, *, document_ids: Sequence[str] | None, limit: int
+    ) -> list[tuple[str, float]]:
+        """Exact cosine top-k for this bounded workspace; scope precedes ranking."""
+        wid = validate_workspace_id(workspace_id)
+        if document_ids is not None and not document_ids:
+            return []
+        embed = semantic_vectors.encoder().encode
+        score = semantic_vectors.similarities(embed(query))
+        params = [semantic_vectors.INDEX_VERSION, wid]
+        doc_filter = ""
+        if document_ids is not None:
+            doc_filter = " AND c.document_id IN (" + ",".join("?" for _ in document_ids) + ")"
+            params.extend(document_ids)
+        # Old SQLite files may predate embeddings. Only read passage text on a
+        # cache miss; each stored vector is 256 bytes (two for a table chunk).
+        sql = (
+            """
+            SELECT c.id, c.row_start, e.embedding, CASE WHEN e.embedding IS NULL THEN c.text END AS missing_text
+            FROM chunks c
+            JOIN documents d ON d.id = c.document_id AND d.workspace_id = c.workspace_id
+            LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id AND e.revision = ?
+            WHERE c.workspace_id = ? AND d.status = 'ready'
+        """
+            + doc_filter
+        )
+        top: list[tuple[float, str]] = []
+        with self._lock, self._connect() as conn:
+            for row in conn.execute(sql, params):
+                vec = row["embedding"]
+                if vec is None:
+                    # Backfill on read for old exports. No user text is cached in memory.
+                    vec = semantic_vectors.encoder().encode_chunk(
+                        row["missing_text"], table=row["row_start"] is not None
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO chunk_embeddings (chunk_id, revision, embedding) "
+                        "SELECT id, ?, ? FROM chunks WHERE id = ? AND workspace_id = ? AND text = ?",
+                        (semantic_vectors.INDEX_VERSION, vec, row["id"], wid, row["missing_text"]),
+                    )
+                item = (score(vec), row["id"])
+                if len(top) < limit:
+                    heapq.heappush(top, item)
+                elif item > top[0]:
+                    heapq.heapreplace(top, item)
+        return [(cid, value) for value, cid in sorted(top, reverse=True)]
 
     def search_chunks_fts(
         self,

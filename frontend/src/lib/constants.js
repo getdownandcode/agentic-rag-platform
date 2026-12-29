@@ -44,7 +44,7 @@ export const DEFAULT_CONFIG = {
   sandbox_max_upload_bytes: 4 * 1024 * 1024,
   sample_enabled: true,
   retrieval_mode: 'hybrid',
-  provider: 'local',
+  provider: null,
   max_upload_bytes: 25 * 1024 * 1024,
   accepted_formats: ACCEPTED_FORMATS,
 };

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -11,6 +12,7 @@ from typing import Any, Protocol
 import httpx
 
 from agentic_rag.config import Settings
+from agentic_rag.sandbox_blob import reserve_model_attempt
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,10 @@ class ProviderConfigurationError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """Raised when a provider HTTP request fails or returns invalid output."""
+
+
+class UnverifiedAnswerError(ProviderResponseError):
+    """The model did not return a verifiably grounded answer."""
 
 
 class LLMProvider(Protocol):
@@ -85,19 +91,20 @@ def parse_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _extract_error_detail(response: httpx.Response) -> str:
+def _extract_error_detail(response: httpx.Response, api_key: str) -> str:
+    detail = "unexpected HTTP error"
     try:
         payload = response.json()
     except ValueError:
-        text = response.text.strip()
-        return text[:200] if text else "unexpected HTTP error"
-    if isinstance(payload, dict):
-        error_obj = payload.get("error")
-        if isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
-            return error_obj["message"][:200]
-        if isinstance(error_obj, str):
-            return error_obj[:200]
-    return "unexpected HTTP error"
+        detail = response.text.strip() or detail
+    else:
+        if isinstance(payload, dict):
+            error_obj = payload.get("error")
+            if isinstance(error_obj, dict) and isinstance(error_obj.get("message"), str):
+                detail = error_obj["message"]
+            elif isinstance(error_obj, str):
+                detail = error_obj
+    return detail.replace(api_key, "[redacted]")[:200]
 
 
 class GeminiProvider:
@@ -118,6 +125,7 @@ class GeminiProvider:
             raise ProviderConfigurationError("GEMINI_API_KEY is required for GeminiProvider")
         self._api_key = api_key.strip()
         self.model = model.strip()
+        self.last_model: str | None = None
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -157,14 +165,15 @@ class GeminiProvider:
             "x-goog-api-key": self._api_key,
         }
         try:
+            await asyncio.to_thread(reserve_model_attempt)
             response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise ProviderResponseError("Gemini request timed out") from exc
         except httpx.RequestError as exc:
-            raise ProviderResponseError(f"Gemini request failed: {exc}") from exc
+            raise ProviderResponseError(f"Gemini request failed: {type(exc).__name__}") from exc
 
         if response.status_code >= 400:
-            detail = _extract_error_detail(response)
+            detail = _extract_error_detail(response, self._api_key)
             raise ProviderResponseError(f"Gemini returned HTTP {response.status_code}: {detail}")
 
         try:
@@ -195,6 +204,7 @@ class GeminiProvider:
         combined = "".join(texts).strip()
         if not combined:
             raise ProviderResponseError("Gemini response contained empty text output")
+        self.last_model = body.get("modelVersion") or self.model
         return combined
 
     async def generate_json(
@@ -233,6 +243,7 @@ class GroqProvider:
             raise ProviderConfigurationError("GROQ_API_KEY is required for GroqProvider")
         self._api_key = api_key.strip()
         self.model = model.strip()
+        self.last_model: str | None = None
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -272,14 +283,15 @@ class GroqProvider:
             "Authorization": f"Bearer {self._api_key}",
         }
         try:
+            await asyncio.to_thread(reserve_model_attempt)
             response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise ProviderResponseError("Groq request timed out") from exc
         except httpx.RequestError as exc:
-            raise ProviderResponseError(f"Groq request failed: {exc}") from exc
+            raise ProviderResponseError(f"Groq request failed: {type(exc).__name__}") from exc
 
         if response.status_code >= 400:
-            detail = _extract_error_detail(response)
+            detail = _extract_error_detail(response, self._api_key)
             raise ProviderResponseError(f"Groq returned HTTP {response.status_code}: {detail}")
 
         try:
@@ -296,6 +308,7 @@ class GroqProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ProviderResponseError("Groq response contained empty message content")
+        self.last_model = body.get("model") or self.model
         return content.strip()
 
     async def generate_json(
@@ -353,6 +366,7 @@ class OpenRouterProvider:
             )
         self._api_key = api_key.strip()
         self.model = model.strip()
+        self.last_model: str | None = None
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -393,14 +407,15 @@ class OpenRouterProvider:
             "X-Title": "Agentic RAG Platform",
         }
         try:
+            await asyncio.to_thread(reserve_model_attempt)
             response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise ProviderResponseError("OpenRouter request timed out") from exc
         except httpx.RequestError as exc:
-            raise ProviderResponseError(f"OpenRouter request failed: {exc}") from exc
+            raise ProviderResponseError(f"OpenRouter request failed: {type(exc).__name__}") from exc
 
         if response.status_code >= 400:
-            detail = _extract_error_detail(response)
+            detail = _extract_error_detail(response, self._api_key)
             raise ProviderResponseError(
                 f"OpenRouter returned HTTP {response.status_code}: {detail}"
             )
@@ -419,6 +434,7 @@ class OpenRouterProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ProviderResponseError("OpenRouter response contained empty message content")
+        self.last_model = body.get("model") or self.model
         return content.strip()
 
     async def generate_json(
@@ -458,6 +474,7 @@ class FallbackProvider:
         if not providers:
             raise ValueError("FallbackProvider requires at least one provider")
         self.providers: list[LLMProvider] = list(providers)
+        self._start_index = 0  # Request-scoped: do not retry failed primaries on every step.
         self.name = self.providers[0].name
         self.model = self.providers[0].model
 
@@ -467,14 +484,16 @@ class FallbackProvider:
 
     async def _run_with_fallback(self, fn_name: str, **kwargs: Any) -> Any:
         errors: list[str] = []
-        for idx, provider in enumerate(self.providers):
+        for idx in range(self._start_index, len(self.providers)):
+            provider = self.providers[idx]
             try:
                 result = await getattr(provider, fn_name)(**kwargs)
+                self._start_index = idx
                 self.name = provider.name
-                self.model = provider.model
+                self.model = getattr(provider, "last_model", None) or provider.model
                 return result
             except ProviderError as exc:
-                errors.append(f"{provider.name}: {exc}")
+                errors.append(f"{provider.name}: {type(exc).__name__}")
                 has_next = idx + 1 < len(self.providers)
                 if has_next:
                     nxt = self.providers[idx + 1]
@@ -484,7 +503,7 @@ class FallbackProvider:
                         provider.model,
                         nxt.name,
                         nxt.model,
-                        str(exc)[:180],
+                        type(exc).__name__,
                     )
         raise ProviderResponseError("All LLM providers failed: " + " | ".join(errors))
 
@@ -526,9 +545,8 @@ class FallbackProvider:
 def _ordered_provider_names(settings: Settings) -> list[str]:
     configured: list[str] = []
     available = {
-        "gemini": bool(settings.gemini_api_key),
-        "groq": bool(settings.groq_api_key),
-        "openrouter": bool(settings.openrouter_api_key),
+        provider: bool(settings.selected_provider_key(provider))
+        for provider in ("gemini", "groq", "openrouter")
     }
     mode = settings.llm_provider
     if mode == "none":
@@ -548,15 +566,11 @@ def describe_active_provider(settings: Settings) -> str:
     """Describe which primary LLM provider will be used without raising or exposing secrets."""
     mode = settings.llm_provider
     if mode == "none":
-        return "extractive"
-    if mode == "gemini" and not settings.gemini_api_key:
-        return "gemini (unconfigured)"
-    if mode == "groq" and not settings.groq_api_key:
-        return "groq (unconfigured)"
-    if mode == "openrouter" and not settings.openrouter_api_key:
-        return "openrouter (unconfigured)"
+        return "disabled"
     ordered = _ordered_provider_names(settings)
-    return ordered[0] if ordered else "extractive"
+    if ordered:
+        return ordered[0]
+    return "unconfigured" if mode == "auto" else f"{mode} (unconfigured)"
 
 
 def describe_fallback_providers(settings: Settings) -> list[str]:
@@ -574,7 +588,7 @@ def describe_active_model(settings: Settings) -> str:
         return settings.groq_model
     if active == "openrouter":
         return settings.openrouter_model
-    return "extractive"
+    return ""
 
 
 def _instantiate_provider(
@@ -584,27 +598,30 @@ def _instantiate_provider(
     http_client: httpx.AsyncClient | None = None,
 ) -> LLMProvider:
     if name == "gemini":
-        assert settings.gemini_api_key is not None
+        api_key = settings.selected_provider_key("gemini")
+        assert api_key is not None
         return GeminiProvider(
-            api_key=settings.gemini_api_key,
+            api_key=api_key,
             model=settings.gemini_model,
             base_url=settings.gemini_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
             http_client=http_client,
         )
     if name == "groq":
-        assert settings.groq_api_key is not None
+        api_key = settings.selected_provider_key("groq")
+        assert api_key is not None
         return GroqProvider(
-            api_key=settings.groq_api_key,
+            api_key=api_key,
             model=settings.groq_model,
             base_url=settings.groq_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
             http_client=http_client,
         )
     if name == "openrouter":
-        assert settings.openrouter_api_key is not None
+        api_key = settings.selected_provider_key("openrouter")
+        assert api_key is not None
         return OpenRouterProvider(
-            api_key=settings.openrouter_api_key,
+            api_key=api_key,
             model=settings.openrouter_model,
             base_url=settings.openrouter_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
@@ -622,17 +639,12 @@ def build_provider(
     mode = settings.llm_provider
     if mode == "none":
         return None
-    if mode == "gemini" and not settings.gemini_api_key:
-        raise ProviderConfigurationError("GEMINI_API_KEY must be set when RAG_LLM_PROVIDER=gemini")
-    if mode == "groq" and not settings.groq_api_key:
-        raise ProviderConfigurationError("GROQ_API_KEY must be set when RAG_LLM_PROVIDER=groq")
-    if mode == "openrouter" and not settings.openrouter_api_key:
-        raise ProviderConfigurationError(
-            "OPENROUTER_API_KEY must be set when RAG_LLM_PROVIDER=openrouter"
-        )
-
     ordered = _ordered_provider_names(settings)
     if not ordered:
+        if mode != "auto":
+            raise ProviderConfigurationError(
+                f"No provider key configured for {mode} or its fallbacks"
+            )
         return None
     instances = [_instantiate_provider(name, settings, http_client=http_client) for name in ordered]
     if len(instances) == 1:

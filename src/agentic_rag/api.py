@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from agentic_rag.parsers import UnsupportedFormatError
 from agentic_rag.providers import (
     LLMProvider,
     ProviderError,
+    UnverifiedAnswerError,
     build_provider,
     describe_active_model,
     describe_active_provider,
@@ -43,8 +45,12 @@ from agentic_rag.samples import (
     load_microsoft_sample_into_workspace,
 )
 from agentic_rag.sandbox import SANDBOX_WORKSPACE_NAME, SandboxManager
+from agentic_rag.sandbox_blob import Budget, Objects, PrivateBlob, unavailable
+from agentic_rag.sandbox_snapshot import HostedSandboxMiddleware
+from agentic_rag.sandbox_snapshot import current as current_snapshot
+from agentic_rag.semantic_vectors import MODEL as BUNDLED_EMBEDDING_MODEL
 from agentic_rag.table_tools import WorkspaceTableEngine
-from agentic_rag.workspace_agent import WorkspaceAgent
+from agentic_rag.workspace_agent import WorkspaceAgent, WorkspaceInputError
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
 from agentic_rag.workspace_store import WorkspaceStore, validate_workspace_id
 
@@ -90,7 +96,11 @@ def _parse_workspace_id(raw_workspace_id: str) -> str:
 
 
 def _is_sandbox_mode(cfg: Settings) -> bool:
-    return not cfg.effective_uploads_enabled and cfg.effective_sandbox_mode
+    return (
+        not cfg.effective_uploads_enabled
+        and cfg.effective_sandbox_mode
+        and cfg.sandbox_storage_available
+    )
 
 
 def _require_uploads_enabled(cfg: Settings) -> None:
@@ -340,6 +350,7 @@ def create_app(
     table_engine: WorkspaceTableEngine | None = None,
     workspace_agent: WorkspaceAgent | None = None,
     sandbox_manager: SandboxManager | None = None,
+    sandbox_objects: Objects | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     active_settings = settings if settings is not None else get_settings()
@@ -380,7 +391,27 @@ def create_app(
     fastapi_app.state.workspace_agent = workspace_agent
     fastapi_app.state.sandbox_manager = sandbox_manager
 
+    hosted = os.environ.get("VERCEL") == "1" or sandbox_objects is not None
+    if hosted:
+        objects = sandbox_objects
+        if objects is None and active_settings.durable_sandbox_configured:
+            objects = PrivateBlob(active_settings.sandbox_blob_token or "")
+        budget = (
+            Budget(
+                objects,
+                active_settings.sandbox_chats_per_day,
+                active_settings.sandbox_uploads_per_day,
+                active_settings.sandbox_model_attempts_per_day,
+            )
+            if objects
+            else None
+        )
+        fastapi_app.add_middleware(HostedSandboxMiddleware, settings=active_settings, budget=budget)
+
     def get_workspace_store() -> WorkspaceStore:
+        snap = current_snapshot.get()
+        if snap is not None and snap.store is not None:
+            return snap.store
         store: WorkspaceStore | None = fastapi_app.state.workspace_store
         if store is None:
             cfg: Settings = fastapi_app.state.settings
@@ -404,6 +435,9 @@ def create_app(
         return idx
 
     def get_indexer() -> WorkspaceIndexer:
+        snap = current_snapshot.get()
+        if snap is not None and snap.store is not None:
+            return snap.indexer
         worker: WorkspaceIndexer | None = fastapi_app.state.indexer
         if worker is None:
             worker = WorkspaceIndexer(
@@ -416,6 +450,9 @@ def create_app(
         return worker
 
     def get_workspace_searcher() -> WorkspaceSearcher:
+        snap = current_snapshot.get()
+        if snap is not None and snap.store is not None:
+            return snap.searcher
         ws_searcher: WorkspaceSearcher | None = fastapi_app.state.workspace_searcher
         if ws_searcher is None:
             ws_searcher = WorkspaceSearcher(
@@ -426,6 +463,9 @@ def create_app(
         return ws_searcher
 
     def get_table_engine() -> WorkspaceTableEngine:
+        snap = current_snapshot.get()
+        if snap is not None and snap.store is not None:
+            return snap.tables
         engine: WorkspaceTableEngine | None = fastapi_app.state.table_engine
         if engine is None:
             engine = WorkspaceTableEngine(get_workspace_store())
@@ -437,9 +477,25 @@ def create_app(
         if manager is None:
             manager = SandboxManager(
                 settings=fastapi_app.state.settings,
-                store=get_workspace_store(),
+                store=WorkspaceStore(":memory:") if hosted else get_workspace_store(),
             )
             fastapi_app.state.sandbox_manager = manager
+        return manager
+
+    async def prepare_sandbox(
+        request: Request, target: str | None = None, *, mutate: bool = False, public: bool = False
+    ) -> SandboxManager:
+        manager = get_sandbox_manager()
+        if not hosted:
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            return manager
+        snap = current_snapshot.get()
+        if snap is None:
+            raise unavailable()
+        wid, _, _ = manager.resolve_or_mint_session(request)
+        if not public and (target is None or target == wid):
+            await asyncio.to_thread(snap.open, wid, mutate=mutate)
+            return SandboxManager(settings=fastapi_app.state.settings, store=snap.store)
         return manager
 
     async def get_document_store(
@@ -449,8 +505,7 @@ def create_app(
         if _is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
             return await asyncio.to_thread(get_sample_store)
         if _is_sandbox_mode(cfg):
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            manager = await prepare_sandbox(request, workspace_id)
             visitor_sb_id, _, _ = manager.resolve_or_mint_session(request)
             if workspace_id == visitor_sb_id:
                 return manager.store
@@ -485,7 +540,9 @@ def create_app(
             "sandbox_mode": sandbox_active,
             "allow_uploads": cfg.effective_uploads_enabled or sandbox_active,
             "sample_enabled": bool(harbordesk_sample_files(cfg.sample_data_dir)),
-            "retrieval_mode": cfg.retrieval_mode,
+            "retrieval_mode": cfg.retrieval_mode,  # Legacy financial route.
+            "workspace_retrieval_mode": WorkspaceSearcher.retrieval_mode,
+            "bundled_embedding_model": BUNDLED_EMBEDDING_MODEL,
             "provider": describe_active_provider(cfg),
             "model": describe_active_model(cfg),
             "fallback_providers": describe_fallback_providers(cfg),
@@ -510,14 +567,18 @@ def create_app(
             "created_at": "",
         }
         if _is_sandbox_mode(cfg):
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            manager = await prepare_sandbox(http_request)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             session = manager.store.upsert_sandbox_session(
                 visitor_sb_id,
                 SANDBOX_WORKSPACE_NAME,
                 cfg.sandbox_ttl_seconds,
             )
+            snap = current_snapshot.get()
+            if snap is not None and snap.expiry is not None:
+                session["expires_at"] = datetime.fromtimestamp(
+                    snap.expiry, timezone.utc
+                ).isoformat()
             sb_docs = manager.store.list_documents(visitor_sb_id)
             response = JSONResponse(
                 content={
@@ -588,9 +649,17 @@ def create_app(
                 status_code=403,
                 detail="Sandbox reset is only available in sandbox mode.",
             )
-        manager = get_sandbox_manager()
-        await asyncio.to_thread(manager.purge_expired, get_indexer())
+        manager = await prepare_sandbox(http_request, mutate=True)
         visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+        snap = current_snapshot.get()
+        if snap is not None and snap.previous is None:
+            # An unused session needs no document cleanup. Fence an in-flight first upload,
+            # but do not let unlimited newly minted cookies create unlimited tombstones.
+            ok, retry = await asyncio.to_thread(
+                manager.check_upload_rate, manager.client_ip_hash(http_request), visitor_sb_id
+            )
+            if not ok:
+                raise HTTPException(429, "Please retry later.", headers={"Retry-After": str(retry)})
         await asyncio.to_thread(manager.wipe_session, visitor_sb_id, get_indexer())
         response = JSONResponse(content={"reset": True, "workspace_id": visitor_sb_id})
         if cookie_value is not None:
@@ -678,8 +747,7 @@ def create_app(
         visitor_sb_id: str | None = None
 
         if sandbox_active:
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            manager = await prepare_sandbox(http_request, wid, mutate=True)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             if wid != visitor_sb_id:
                 raise HTTPException(
@@ -687,7 +755,9 @@ def create_app(
                     detail="You can only upload documents into your own temporary sandbox.",
                 )
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = manager.check_upload_rate(ip_hash, visitor_sb_id)
+            allowed, retry_after = await asyncio.to_thread(
+                manager.check_upload_rate, ip_hash, visitor_sb_id
+            )
             if not allowed:
                 raise HTTPException(
                     status_code=429,
@@ -788,13 +858,14 @@ def create_app(
         manager: SandboxManager | None = None
 
         if sandbox_active:
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            manager = await prepare_sandbox(http_request, wid, mutate=True)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             if wid != visitor_sb_id:
                 raise HTTPException(status_code=404, detail="Document not found.")
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = manager.check_upload_rate(ip_hash, visitor_sb_id)
+            allowed, retry_after = await asyncio.to_thread(
+                manager.check_upload_rate, ip_hash, visitor_sb_id
+            )
             if not allowed:
                 raise HTTPException(
                     status_code=429,
@@ -833,8 +904,7 @@ def create_app(
         wid = _parse_workspace_id(workspace_id)
         _require_writable_workspace(cfg, wid)
         if _is_sandbox_mode(cfg):
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            manager = await prepare_sandbox(http_request, wid, mutate=True)
             visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
             if wid != visitor_sb_id:
                 raise HTTPException(status_code=404, detail="Document not found.")
@@ -980,9 +1050,8 @@ def create_app(
             workspace_id = READONLY_SAMPLE_WORKSPACE_ID
         use_sample = hosted_demo and workspace_id == READONLY_SAMPLE_WORKSPACE_ID
 
-        if sandbox_active:
-            manager = get_sandbox_manager()
-            await asyncio.to_thread(manager.purge_expired, get_indexer())
+        if sandbox_active or (hosted and use_sample):
+            manager = await prepare_sandbox(http_request, workspace_id, public=use_sample)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             if not use_sample:
                 if workspace_id != visitor_sb_id:
@@ -994,7 +1063,9 @@ def create_app(
                 )
 
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = manager.check_chat_rate(ip_hash, visitor_sb_id)
+            allowed, retry_after = await asyncio.to_thread(
+                manager.check_chat_rate, ip_hash, visitor_sb_id
+            )
             if not allowed:
                 raise HTTPException(
                     status_code=429,
@@ -1013,6 +1084,19 @@ def create_app(
             async def run_job() -> None:
                 cfg: Settings = fastapi_app.state.settings
                 owned_provider: LLMProvider | None = None
+
+                def chat_provider() -> LLMProvider | None:
+                    nonlocal owned_provider
+                    # Only an explicit Python-side injection can enable offline fixtures.
+                    # Normal HTTP clients cannot opt into an extractive answer.
+                    injected = fastapi_app.state.provider
+                    if injected is not _UNSET:
+                        return injected
+                    owned_provider = build_provider(cfg)
+                    if owned_provider is None:
+                        raise ProviderError("No live answer provider configured")
+                    return owned_provider
+
                 try:
                     if use_sample:
                         store = await asyncio.to_thread(get_sample_store)
@@ -1021,7 +1105,7 @@ def create_app(
                             store=store,
                             searcher=WorkspaceSearcher(store),
                             table_engine=WorkspaceTableEngine(store),
-                            provider=None,
+                            provider=chat_provider(),
                         )
                         answer_event = await active_sample_agent.run(
                             request.question,
@@ -1034,25 +1118,12 @@ def create_app(
                         if injected_ws_agent is not None:
                             active_ws_agent = injected_ws_agent
                         else:
-                            injected_provider = fastapi_app.state.provider
-                            if injected_provider is _UNSET:
-                                try:
-                                    owned_provider = build_provider(cfg)
-                                    active_provider = owned_provider
-                                except ProviderError as exc:
-                                    logger.warning(
-                                        "LLM provider unavailable; using extractive fallback (%s)",
-                                        type(exc).__name__,
-                                    )
-                                    active_provider = None
-                            else:
-                                active_provider = injected_provider
                             active_ws_agent = WorkspaceAgent(
                                 settings=cfg,
                                 store=get_workspace_store(),
                                 searcher=get_workspace_searcher(),
                                 table_engine=get_table_engine(),
-                                provider=active_provider,
+                                provider=chat_provider(),
                             )
                         answer_event = await active_ws_agent.run(
                             request.question,
@@ -1075,29 +1146,25 @@ def create_app(
                                 active_repo = build_financial_repository(cfg)
                                 fastapi_app.state.finance_repo = active_repo
 
-                            injected_provider = fastapi_app.state.provider
-                            if injected_provider is _UNSET:
-                                try:
-                                    owned_provider = build_provider(cfg)
-                                    active_provider = owned_provider
-                                except ProviderError as exc:
-                                    logger.warning(
-                                        "LLM provider unavailable; using extractive fallback (%s)",
-                                        type(exc).__name__,
-                                    )
-                                    active_provider = None
-                            else:
-                                active_provider = injected_provider
-
                             active_agent = FinancialAgent(
                                 settings=cfg,
                                 searcher=active_searcher,
                                 finance_repo=active_repo,
-                                provider=active_provider,
+                                provider=chat_provider(),
                             )
                         answer_event = await active_agent.run(request, on_status=push_status)
 
-                    if cfg.history_database_url:
+                    if fastapi_app.state.provider is not None and not answer_event.answer_model:
+                        # A legacy workflow or an input guard returned no model output.
+                        # Do not present it as a successful AI answer.
+                        raise UnverifiedAnswerError("No verified model answer was produced")
+                    if answer_event.answer_model and not answer_event.answer_provider:
+                        serving = owned_provider or fastapi_app.state.provider
+                        answer_event.answer_provider = getattr(serving, "name", None)
+                        answer_event.answer_model = (
+                            getattr(serving, "last_model", None) or answer_event.answer_model
+                        )
+                    if cfg.history_database_url and not hosted_demo and not sandbox_active:
                         try:
                             await asyncio.to_thread(
                                 record_turn, cfg.history_database_url, request, answer_event
@@ -1105,10 +1172,33 @@ def create_app(
                         except Exception as exc:
                             logger.error("Could not persist chat history (%s)", type(exc).__name__)
                     queue.put_nowait(("answer", answer_event))
+                except HTTPException as exc:
+                    message = (
+                        "The public demo model budget is exhausted. Please try again later."
+                        if exc.status_code == 429
+                        else "The demo service is unavailable. Please retry shortly."
+                    )
+                    queue.put_nowait(("error", ErrorEvent(message=message)))
+                except WorkspaceInputError as exc:
+                    queue.put_nowait(("error", ErrorEvent(message=str(exc))))
+                except UnverifiedAnswerError:
+                    queue.put_nowait(
+                        (
+                            "error",
+                            ErrorEvent(
+                                message="The model could not verify an answer against the selected documents. Check the selection and retry."
+                            ),
+                        )
+                    )
                 except ProviderError as exc:
                     logger.warning("Chat provider failed (%s)", type(exc).__name__)
                     queue.put_nowait(
-                        ("error", ErrorEvent(message="The answer provider is unavailable."))
+                        (
+                            "error",
+                            ErrorEvent(
+                                message="The answer provider is unavailable. Please retry shortly."
+                            ),
+                        )
                     )
                 except asyncio.CancelledError:
                     raise

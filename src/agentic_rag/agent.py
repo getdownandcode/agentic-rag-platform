@@ -36,7 +36,7 @@ from agentic_rag.models import (
     QuotedClaim,
     ToolTrace,
 )
-from agentic_rag.providers import LLMProvider, ProviderError
+from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
 
 StatusCallback = Callable[[str], Awaitable[None]]
 
@@ -221,6 +221,8 @@ _SYNTH_SYSTEM_PROMPT = (
     "and exact character-for-character quote copied from that evidence item's text.\n"
     "2. Place bracketed evidence IDs (e.g. [doc-1], [fin-1], [calc-1]) immediately after "
     "each supported claim in answer.\n"
+    "Answer directly with inline citation markers; do not append a separate Sources, References, "
+    "bibliography, evidence list or quote dump. Source details appear separately from citations.\n"
     "3. When the question asks for a difference, sum, percentage growth, or revenue share from "
     "numbers in the cited evidence, compute it accurately with exact arithmetic and show both "
     "the inputs and final result in answer (e.g. '$136,162 - $64,551 = $71,611 million').\n"
@@ -586,6 +588,8 @@ def _find_invalid_inline_ids(
             problems.append(f"Answer references unknown inline evidence ID '[{ref}]'")
         elif ref not in valid_ids:
             problems.append(f"Answer references '[{ref}]' without a verified matching citation")
+    if any(not 1 <= int(n) <= len(valid_ids) for n in re.findall(r"\[(\d+)\]", answer_text)):
+        problems.append("Answer refers to an out-of-range citation number")
     return problems
 
 
@@ -790,7 +794,7 @@ class FinancialAgent:
                 max_tokens=256,
             )
             decision = PlannerDecision.model_validate(raw_plan)
-        except (ValidationError, ProviderError):
+        except ValidationError:
             return self._deterministic_plan(ctx)
 
         if decision.action == "compute_margin" and not ctx.is_margin:
@@ -1328,7 +1332,33 @@ class FinancialAgent:
             temperature=0.0,
             max_tokens=1024,
         )
-        return DraftAnswer.model_validate(raw)
+        if not isinstance(raw.get("answer"), str) or not raw["answer"].strip():
+            raise ValueError("Missing model-generated answer text")
+        return DraftAnswer.model_validate(raw, strict=True)
+
+    async def _abstain(self, ctx: _AgentContext, reason: str) -> AnswerEvent:
+        if self.provider is None:  # Explicit offline fixture only.
+            return AnswerEvent(answer=reason, tools=ctx.tools)
+        raw = await self.provider.generate_json(
+            system_prompt="Explain in one short sentence why there is insufficient evidence. Use only the supplied reason. Return JSON with answer, abstained=true, and citations=[].",
+            user_prompt=json.dumps({"reason": reason}),
+            max_tokens=240,
+        )
+        if (
+            not isinstance(raw.get("answer"), str)
+            or not raw["answer"].strip()
+            or raw.get("abstained") is not True
+            or raw.get("citations") != []
+            or re.search(r"\[(?:\d+|(?:doc|fin|calc)-\d+)\]", raw["answer"])
+        ):
+            raise UnverifiedAnswerError("The model did not produce a valid abstention.")
+        return AnswerEvent(
+            answer=raw["answer"].strip(),
+            abstained=True,
+            tools=ctx.tools,
+            answer_provider=self.provider.name,
+            answer_model=getattr(self.provider, "last_model", None) or self.provider.model,
+        )
 
     async def _synthesize(
         self,
@@ -1374,30 +1404,23 @@ class FinancialAgent:
         missing_years = self._find_missing_years(ctx)
         if missing_years:
             ctx.available_years = await asyncio.to_thread(self._safe_available_years, ctx.company)
-            return self._build_missing_year_abstention(ctx, missing_years)
+            reason = self._build_missing_year_abstention(ctx, missing_years).answer
+            return await self._abstain(ctx, reason)
 
         if ctx.is_margin and ctx.is_yoy and len(ctx.financial_rows) < 2 and not ctx.requested_years:
-            return AnswerEvent(
-                answer=(
-                    "I cannot compute a year-over-year operating margin change because "
-                    "fewer than two annual financial records are available."
-                ),
-                citations=[],
-                tools=ctx.tools,
+            return await self._abstain(
+                ctx,
+                "I cannot compute a year-over-year operating margin change because fewer than two annual financial records are available.",
             )
 
         if not ctx.evidence:
-            return AnswerEvent(
-                answer="I could not find supporting evidence to answer this question.",
-                citations=[],
-                tools=ctx.tools,
+            return await self._abstain(
+                ctx, "I could not find supporting evidence to answer this question."
             )
 
         if _missing_explicit_scope(ctx.request.question, ctx.evidence):
-            return AnswerEvent(
-                answer="I could not find supporting evidence for the specific scope requested.",
-                citations=[],
-                tools=ctx.tools,
+            return await self._abstain(
+                ctx, "I could not find supporting evidence for the specific scope requested."
             )
 
         await self._emit_status(on_status, "Drafting grounded answer...")
@@ -1413,41 +1436,24 @@ class FinancialAgent:
 
         feedback: list[str] = []
         known_ids = set(ctx.evidence_by_id)
-        saw_quote_failure = False
-        saw_schema_error = False
-        saw_provider_error = False
         for attempt in range(2):
             try:
                 draft = await self._synthesize_with_provider(ctx, feedback=feedback)
-            except ProviderError as exc:
-                saw_provider_error = True
-                logger.warning(
-                    "LLM synthesis provider error on attempt %d: %s",
-                    attempt + 1,
-                    str(exc)[:300],
-                )
-                if "All LLM providers failed" in str(exc):
-                    break
-                feedback = ["Return a valid JSON object with the required fields."]
-                if attempt == 0:
-                    continue
-                break
-            except ValidationError as exc:
-                saw_schema_error = True
-                logger.warning(
-                    "LLM synthesis schema validation error on attempt %d: %s",
-                    attempt + 1,
-                    exc.error_count(),
-                )
-                feedback = ["Return a valid JSON object with the required fields."]
-                if attempt == 0:
-                    continue
-                break
+            except ValueError:
+                feedback = [
+                    "Return a valid JSON object with a nonempty answer and the required fields."
+                ]
+                continue
 
             if draft.abstained:
+                if draft.citations or re.search(r"\[(?:\d+|(?:doc|fin|calc)-\d+)\]", draft.answer):
+                    feedback = ["An abstention must have no citations."]
+                    continue
                 return AnswerEvent(
-                    answer=draft.answer.strip()
-                    or "I could not find supporting evidence to answer this question.",
+                    answer=draft.answer.strip(),
+                    abstained=True,
+                    answer_provider=self.provider.name,
+                    answer_model=getattr(self.provider, "last_model", None) or self.provider.model,
                     citations=[],
                     tools=ctx.tools,
                 )
@@ -1493,12 +1499,13 @@ class FinancialAgent:
                     answer_text = f"{answer_text} {' '.join(missing_refs)}"
                 return AnswerEvent(
                     answer=answer_text,
-                    answer_model=self.provider.model,
+                    abstained=False,
+                    answer_provider=self.provider.name,
+                    answer_model=getattr(self.provider, "last_model", None) or self.provider.model,
                     citations=citations,
                     tools=ctx.tools,
                 )
 
-            saw_quote_failure = True
             logger.warning(
                 "LLM synthesis citation validation failed on attempt %d: %s",
                 attempt + 1,
@@ -1508,29 +1515,7 @@ class FinancialAgent:
                 "At least one citation with a valid evidence_id and exact quote is required."
             ]
 
-        # Fall back to verified deterministic extractive synthesis when providers fail
-        # or return unparseable/incomplete schemas (keeping strict abstention when quotes
-        # are actively fabricated/mismatched without provider failure).
-        if saw_provider_error or (saw_schema_error and not saw_quote_failure):
-            fallback_draft = self._synthesize_deterministic(ctx)
-            fallback_citations, _ = validate_and_build_citations(
-                fallback_draft.citations, ctx.evidence_by_id
-            )
-            return AnswerEvent(
-                answer=fallback_draft.answer,
-                answer_model=None,
-                citations=fallback_citations,
-                tools=ctx.tools,
-            )
-
-        return AnswerEvent(
-            answer=(
-                "I could not verify exact supporting quotes from the retrieved evidence, "
-                "so I am abstaining from answering."
-            ),
-            citations=[],
-            tools=ctx.tools,
-        )
+        raise UnverifiedAnswerError("The model could not provide validated source citations.")
 
     async def _run_plain(
         self,
@@ -1618,7 +1603,7 @@ class FinancialAgent:
         await self._emit_status(on_status, "Planning retrieval steps...")
         ctx = await self._build_context(request)
         if len(ctx.requested_years) > 6:
-            return AnswerEvent(answer="Please limit the question to six fiscal years.")
+            return await self._abstain(ctx, "Please limit the question to six fiscal years.")
         if self.settings.orchestrator == "langgraph":
             result = await self._run_langgraph(ctx, on_status)
         else:

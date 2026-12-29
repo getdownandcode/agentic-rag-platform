@@ -123,7 +123,7 @@ def test_health_endpoint(tmp_path: Path) -> None:
         "status": "ok",
         "retrieval_mode": "demo",
         "orchestrator": "plain",
-        "provider": "extractive",
+        "provider": "disabled",
     }
 
 
@@ -175,6 +175,9 @@ def test_chat_streams_sse_status_and_answer(tmp_path: Path) -> None:
     assert set(answer_payload.keys()) == {
         "answer",
         "answer_model",
+        "answer_provider",
+        "abstained",
+        "retrieval_mode",
         "citations",
         "tools",
         "retrieved_sources",
@@ -208,13 +211,15 @@ def test_chat_streams_sse_error_on_backend_failure(tmp_path: Path) -> None:
     assert events[-1] == ("error", {"message": "Internal error while processing the request."})
 
 
-def test_chat_falls_back_to_extractive_on_missing_gemini_key(tmp_path: Path) -> None:
+def test_chat_fails_explicitly_on_missing_gemini_key(tmp_path: Path) -> None:
     csv_path = _seed_demo(tmp_path)
     settings = Settings(
         _env_file=None,
         demo_data_dir=tmp_path,
         llm_provider="gemini",
         GEMINI_API_KEY=None,
+        GROQ_API_KEY=None,
+        OPENROUTER_API_KEY=None,
     )
     app = create_app(
         settings=settings,
@@ -225,10 +230,9 @@ def test_chat_falls_back_to_extractive_on_missing_gemini_key(tmp_path: Path) -> 
     response = client.post("/api/chat", json={"question": "Margin?", "year": 2025})
     assert response.status_code == 200
     events = _parse_sse(response.text)
-    assert events[-1][0] == "answer"
-    assert events[-1][1]["answer_model"] is None
-    assert "18.00%" in events[-1][1]["answer"]
-    assert events[-1][1]["citations"]
+    assert events[-1][0] == "error"
+    assert "retry" in events[-1][1]["message"].lower()
+    assert not any(name == "answer" for name, _ in events)
 
 
 def test_root_app_resolves_public_corpus_from_different_cwd(tmp_path: Path) -> None:
@@ -238,6 +242,7 @@ def test_root_app_resolves_public_corpus_from_different_cwd(tmp_path: Path) -> N
         f"sys.path.insert(0, {str(repo_root)!r})\n"
         "from fastapi.testclient import TestClient\n"
         "import app as hosted\n"
+        "hosted.app.state.provider = None  # Offline corpus path fixture, not production.\n"
         "client = TestClient(hosted.app)\n"
         "csv_resp = client.get('/demo/financials.csv')\n"
         "chat_resp = client.post('/api/chat', json={\n"

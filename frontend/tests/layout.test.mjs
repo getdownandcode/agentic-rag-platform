@@ -113,9 +113,9 @@ describe('formatProviderBadge', () => {
       fullLabel: 'Source excerpts',
     });
     assert.deepEqual(formatProviderBadge({}), {
-      providerLabel: 'Local',
+      providerLabel: 'Not configured',
       modelLabel: null,
-      fullLabel: 'Local',
+      fullLabel: 'Not configured',
     });
   });
 });

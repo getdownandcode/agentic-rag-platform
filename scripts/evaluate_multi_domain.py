@@ -533,7 +533,7 @@ def main() -> int:
                 uploads_enabled=args.workspace_id is None,
                 sandbox_mode=False,
             )
-            app = create_app(settings=settings)
+            app = create_app(settings=settings, provider=None)  # Explicit offline fixture.
             with TestClient(app) as client:
                 report = _run_suite(
                     client,

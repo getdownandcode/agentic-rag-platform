@@ -720,5 +720,5 @@ class TestConfigUploadsEnabled:
         custom_cfg = Settings(_env_file=None, storage_dir=custom_storage)  # type: ignore[call-arg]
         assert custom_cfg.effective_storage_dir == custom_storage
 
-        assert Settings(_env_file=None, uploads_enabled=True).effective_uploads_enabled is True  # type: ignore[call-arg]
+        assert Settings(_env_file=None, uploads_enabled=True).effective_uploads_enabled is False  # type: ignore[call-arg]
         assert Settings(_env_file=None, uploads_enabled=False).effective_uploads_enabled is False  # type: ignore[call-arg]

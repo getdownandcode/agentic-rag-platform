@@ -89,7 +89,7 @@ def test_gemini_provider_surfaces_http_error_without_leaking_key() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             403,
-            json={"error": {"message": "Permission denied"}},
+            json={"error": {"message": "Permission denied for super-secret"}},
         )
 
     async def run() -> None:
@@ -226,7 +226,10 @@ def test_fallback_provider_fails_over_and_updates_active_model() -> None:
             return httpx.Response(429, json={"error": {"message": "rate limit"}})
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"answer": "from-openrouter"}'}}]},
+            json={
+                "model": "example/actual-free-model",
+                "choices": [{"message": {"content": '{"answer": "from-openrouter"}'}}],
+            },
         )
 
     async def run() -> tuple[dict[str, object], str, str]:
@@ -247,13 +250,15 @@ def test_fallback_provider_fails_over_and_updates_active_model() -> None:
     result, name, model = asyncio.run(run())
     assert result == {"answer": "from-openrouter"}
     assert name == "openrouter"
-    assert model == "openrouter/free"
+    assert model == "example/actual-free-model"
 
 
-def test_build_provider_selection_and_configuration_errors() -> None:
+def test_build_provider_selection_and_configuration_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
     none_settings = Settings(_env_file=None, llm_provider="auto")
     assert build_provider(none_settings) is None
-    assert describe_active_provider(none_settings) == "extractive"
+    assert describe_active_provider(none_settings) == "unconfigured"
     assert describe_fallback_providers(none_settings) == []
 
     all_three = Settings(
@@ -304,3 +309,115 @@ def test_build_provider_selection_and_configuration_errors() -> None:
     assert describe_active_provider(missing_or) == "openrouter (unconfigured)"
     with pytest.raises(ProviderConfigurationError):
         build_provider(missing_or)
+
+
+def test_fallback_reuses_successful_groq_for_synthesis() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if "generativelanguage" in request.url.host:
+            return httpx.Response(429, json={"error": {"message": "rate-limited"}})
+        assert request.url.host == "api.groq.com"
+        return httpx.Response(
+            200,
+            json={
+                "model": "actual-groq-model",
+                "choices": [{"message": {"content": '{"ok":true}'}}],
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            settings = Settings(
+                _env_file=None,
+                llm_provider="auto",
+                GEMINI_API_KEY="g",
+                GROQ_API_KEY="q",
+                OPENROUTER_API_KEY="o",
+            )
+            chain = build_provider(settings, http_client=client)
+            assert chain
+            for step in ("plan", "synthesize"):
+                assert await chain.generate_json(system_prompt=step, user_prompt="fictional") == {
+                    "ok": True
+                }
+            assert (chain.name, chain.model) == ("groq", "actual-groq-model")
+
+    asyncio.run(run())
+    assert calls == ["generativelanguage.googleapis.com", "api.groq.com", "api.groq.com"]
+
+
+def test_missing_selected_primary_uses_configured_secondary_without_claiming_primary() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        GEMINI_API_KEY=None,
+        GROQ_API_KEY="test",
+        OPENROUTER_API_KEY=None,
+    )
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200))
+        ) as c:
+            provider = build_provider(settings, http_client=c)
+            assert provider and provider.name == "groq"
+            assert describe_active_provider(settings) == "groq"
+
+    asyncio.run(exercise())
+
+
+def test_numbered_profile_failover_never_rotates_same_provider(caplog) -> None:
+    observed = []
+    active_gemini = "gemini-numbered-fixture"
+    active_groq = "groq-numbered-fixture"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request.url.host)
+        if request.url.host == "generativelanguage.googleapis.com":
+            assert request.headers["x-goog-api-key"] == active_gemini
+            return httpx.Response(
+                429, json={"error": {"message": f"Rate limited: {active_gemini}"}}
+            )
+        assert request.url.host == "api.groq.com"
+        assert request.headers["authorization"] == f"Bearer {active_groq}"
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+
+    async def run():
+        settings = Settings(
+            _env_file=None,
+            llm_provider="auto",
+            gemini_key_slot=2,
+            groq_key_slot=3,
+            GEMINI_API_KEY="unused-gemini-key-one",
+            GEMINI_API_KEY2=active_gemini,
+            GEMINI_API_KEY_3="unused-gemini-key-three",
+            GROQ_API_KEY="unused-groq-key-one",
+            GROQ_API_KEY_3=active_groq,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            chain = build_provider(settings, http_client=client)
+            assert isinstance(chain, FallbackProvider)
+            assert len(chain.providers) == 2
+            for step in ["plan", "answer"]:
+                assert await chain.generate_json(system_prompt=step, user_prompt="fictional") == {
+                    "ok": True
+                }
+            assert chain.name == "groq"
+
+    asyncio.run(run())
+    assert observed == ["generativelanguage.googleapis.com", "api.groq.com", "api.groq.com"]
+    assert active_gemini not in caplog.text and active_groq not in caplog.text
+
+
+def test_missing_selected_slot_skips_provider_without_rotating_to_other_key() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="auto",
+        gemini_key_slot=2,
+        GEMINI_API_KEY="unused-gemini-slot-one",
+        GROQ_API_KEY="active-groq-slot-one",
+    )
+    assert describe_active_provider(settings) == "groq"
+    assert describe_fallback_providers(settings) == []

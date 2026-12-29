@@ -207,9 +207,6 @@ export default function App() {
   );
 
   const sampleWorkspace = workspaces.find((ws) => ws.id === HARBORDESK_SAMPLE_WORKSPACE_ID && ws.is_sample);
-  const activeProviderConfig = config && sampleWorkspace?.id === activeWorkspaceId
-    ? { ...config, provider: 'extractive', model: 'extractive' }
-    : config;
   const hasHarborDeskSample = hasSampleCollection(activeWorkspace, documents);
   const canOpenSample = Boolean(sampleWorkspace && sampleWorkspace.id !== activeWorkspaceId);
   const canLoadSample = Boolean(
@@ -783,13 +780,14 @@ export default function App() {
               statusMessage: message,
             }));
           },
-          onAnswer: ({ answer, answerModel, citations, tools }) => {
+          onAnswer: ({ answer, answerModel, answerProvider, citations, tools }) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: 'complete',
               statusMessage: '',
               answer,
               answerModel,
+              answerProvider,
               citations,
               tools,
               error: null,
@@ -803,7 +801,7 @@ export default function App() {
           onError: ({ message }) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
-              status: turn.answer ? 'complete' : 'error',
+              status: 'error',
               statusMessage: '',
               error: message,
             }));
@@ -988,7 +986,7 @@ export default function App() {
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
         isCreatingWorkspace={isCreatingWorkspace}
-        config={activeProviderConfig}
+        config={config}
         totalDocCount={documents.length}
         selectedDocCount={selectedReadyDocs.length}
         libraryOpen={libraryOpen}

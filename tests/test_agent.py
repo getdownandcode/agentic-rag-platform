@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agentic_rag.agent import (
     FinancialAgent,
     extract_years,
@@ -15,6 +17,7 @@ from agentic_rag.agent import (
 from agentic_rag.config import Settings
 from agentic_rag.finance import CsvFinancialRepository
 from agentic_rag.models import ChatRequest, EvidenceItem, QuotedClaim
+from agentic_rag.providers import UnverifiedAnswerError
 
 
 @dataclass(frozen=True)
@@ -220,7 +223,7 @@ def test_agent_abstains_on_missing_year_without_hallucinating(tmp_path: Path) ->
     assert all(t.name != "compute_margin" for t in result.tools)
 
 
-def test_agent_abstains_when_provider_fails_exact_quote_validation(
+def test_agent_rejects_unverified_citations(
     tmp_path: Path,
 ) -> None:
     csv_path = _make_demo_csv(tmp_path)
@@ -249,17 +252,16 @@ def test_agent_abstains_when_provider_fails_exact_quote_validation(
         finance_repo=repo,
         provider=provider,
     )
-    result = asyncio.run(
-        agent.run(
-            ChatRequest(
-                question="What drove performance in FY25?",
-                company="Northstar Components",
-                year=2025,
+    with pytest.raises(UnverifiedAnswerError):
+        asyncio.run(
+            agent.run(
+                ChatRequest(
+                    question="What drove performance in FY25?",
+                    company="Northstar Components",
+                    year=2025,
+                )
             )
         )
-    )
-    assert result.citations == []
-    assert "abstaining" in result.answer.lower()
 
 
 def test_agent_provider_calc_answer_includes_supporting_financial_citations(
@@ -336,7 +338,7 @@ def test_agent_provider_calc_answer_includes_supporting_financial_citations(
     assert "fin-" not in result.answer
 
 
-def test_agent_falls_back_to_deterministic_on_provider_error(tmp_path: Path) -> None:
+def test_agent_propagates_provider_errors(tmp_path: Path) -> None:
     from agentic_rag.providers import ProviderResponseError
 
     csv_path = _make_demo_csv(tmp_path)
@@ -363,19 +365,15 @@ def test_agent_falls_back_to_deterministic_on_provider_error(tmp_path: Path) -> 
         finance_repo=repo,
         provider=FailingProvider(),
     )
-    result = asyncio.run(
-        agent.run(
-            ChatRequest(
-                question="What was Northstar's YoY operating margin change from FY24 to FY25?",
-                company="Northstar Components",
+    with pytest.raises(ProviderResponseError):
+        asyncio.run(
+            agent.run(
+                ChatRequest(
+                    question="What was Northstar's YoY operating margin change from FY24 to FY25?",
+                    company="Northstar Components",
+                )
             )
         )
-    )
-    assert "15.00%" in result.answer
-    assert "18.00%" in result.answer
-    assert result.answer_model is None
-    assert len(result.citations) == 3
-    assert "abstaining" not in result.answer.lower()
 
 
 def test_agent_runs_search_fallback_and_preserves_computed_draft_answer(tmp_path: Path) -> None:
@@ -678,7 +676,7 @@ def test_agent_requires_document_evidence_for_explicit_financial_scope(tmp_path:
     assert any(citation.page == 13 for citation in supported.citations)
 
 
-def test_agent_falls_back_after_validation_error_then_provider_error(tmp_path: Path) -> None:
+def test_agent_fails_closed_after_schema_error_then_provider_error(tmp_path: Path) -> None:
     from agentic_rag.providers import ProviderResponseError
 
     csv_path = _make_demo_csv(tmp_path)
@@ -715,19 +713,16 @@ def test_agent_falls_back_after_validation_error_then_provider_error(tmp_path: P
         finance_repo=repo,
         provider=SchemaThenFailProvider(),
     )
-    result = asyncio.run(
-        agent.run(
-            ChatRequest(
-                question="How did automation affect factory throughput in FY24?",
-                company="Northstar Components",
-                year=2024,
+    with pytest.raises(ProviderResponseError):
+        asyncio.run(
+            agent.run(
+                ChatRequest(
+                    question="How did automation affect factory throughput in FY24?",
+                    company="Northstar Components",
+                    year=2024,
+                )
             )
         )
-    )
-    assert "12%" in result.answer
-    assert result.answer_model is None
-    assert len(result.citations) == 1
-    assert "abstaining" not in result.answer.lower()
 
 
 def test_deterministic_fallback_computes_cash_flow_diff_and_multi_sentence_excerpts(

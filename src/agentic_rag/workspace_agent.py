@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
@@ -20,11 +19,10 @@ from agentic_rag.models import (
     Citation,
     DraftAnswer,
     EvidenceItem,
-    QuotedClaim,
     RetrievedSource,
     ToolTrace,
 )
-from agentic_rag.providers import LLMProvider, ProviderError
+from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_retrieval import (
     STOPWORDS,
@@ -214,6 +212,10 @@ _SYNTH_SYSTEM_PROMPT = (
     "In your answer text, ALWAYS place bracketed citation markers such as [doc-1], [tbl-1], or "
     "[calc-1] immediately after each supported claim (never prose like '(cited in doc-1)' or "
     "'doc-1 and doc-2').\n"
+    "Answer directly and concisely, with only inline citation markers after supported claims. "
+    "Do not append any separate Sources, References, bibliography, evidence list or quote dump "
+    "to the answer. The interface displays source details separately from the citations field. "
+    "Keep required supporting explanation and calculation details in the answer.\n"
     "Return strictly a JSON object matching:\n"
     '{"answer": string, "citations": [{"evidence_id": string, "quote": string}], "abstained": bool}\n'
     "Every citation MUST use an exact evidence_id from the provided list, and every quote MUST be "
@@ -335,6 +337,9 @@ def _retrieved_sources(hits: Sequence[WorkspaceChunkHit]) -> list[RetrievedSourc
             section=hit.heading_path,
             row_start=hit.row_start,
             row_end=hit.row_end,
+            retrieval_method=hit.metadata.get("retrieval_method"),
+            semantic_score=hit.metadata.get("semantic_score"),
+            embedding_model=hit.metadata.get("embedding_model"),
         )
         for hit in hits
     ]
@@ -1182,6 +1187,12 @@ def _validate_and_renumber(
             )
         )
 
+    # Validate before normalization: dropping an unknown raw marker would conceal
+    # hallucinated references. Numeric footnotes must point to a displayed citation.
+    if any(ref not in id_to_num for ref in _BARE_ID_RE.findall(draft.answer)):
+        errors.append("Answer references an unverified source ID")
+    if any(not 1 <= int(n) <= len(valid) for n in re.findall(r"\[(\d+)\]", draft.answer)):
+        errors.append("Answer references an out-of-range citation number")
     answer = _normalize_inline_markers(draft.answer, id_to_num)
     if valid:
         present_nums = {
@@ -1193,6 +1204,10 @@ def _validate_and_renumber(
             markers = " ".join(f"[{i}]" for i in range(1, len(valid) + 1))
             answer = f"{answer} {markers}".strip() if answer else markers
     return answer, valid, errors
+
+
+class WorkspaceInputError(ValueError):
+    """Safe, user-facing workspace precondition (no answer was generated)."""
 
 
 class WorkspaceAgent:
@@ -1643,15 +1658,12 @@ class WorkspaceAgent:
                 ],
                 "completed_tools": tool_history,
             }
-            try:
-                decision = await self.provider.generate_json(
-                    system_prompt=_PLANNER_SYSTEM_PROMPT,
-                    user_prompt=_wrap_untrusted(json.dumps(planner_payload, ensure_ascii=False)),
-                    temperature=0.0,
-                    max_tokens=512,
-                )
-            except ProviderError:
-                break
+            decision = await self.provider.generate_json(
+                system_prompt=_PLANNER_SYSTEM_PROMPT,
+                user_prompt=_wrap_untrusted(json.dumps(planner_payload, ensure_ascii=False)),
+                temperature=0.0,
+                max_tokens=512,
+            )
 
             action = str(decision.get("action") or "").strip().lower()
             if action in {"answer", "abstain"}:
@@ -1974,16 +1986,6 @@ class WorkspaceAgent:
         for idx, hit in enumerate(hits, start=1):
             evidence_items.append(self._make_doc_evidence(hit, idx))
 
-        if not evidence_items:
-            return AnswerEvent(
-                answer=(
-                    "I could not find relevant evidence in the selected workspace documents "
-                    "to answer this question."
-                ),
-                citations=[],
-                tools=traces,
-            )
-
         contradictions = _detect_contradictions(question, hits)
         evidence_payload = [
             {
@@ -2022,80 +2024,53 @@ class WorkspaceAgent:
             )
             user_prompt += f"\n\nNote: Check for possible discrepancy between: {notes}."
 
-        draft: DraftAnswer | None = None
-        for attempt in range(2):
-            try:
-                raw = await self.provider.generate_json(
-                    system_prompt=_SYNTH_SYSTEM_PROMPT,
-                    user_prompt=user_prompt,
-                    temperature=0.0,
-                    max_tokens=1024,
-                )
-            except ProviderError as exc:
-                if attempt == 0:
-                    err_lower = str(exc).lower()
-                    is_multi = hasattr(self.provider, "providers")
-                    if not is_multi and ("429" in err_lower or "rate limit" in err_lower):
-                        await asyncio.sleep(1.2)
-                    continue
-                return self._synthesize_deterministic(
-                    question=question,
-                    workspace_id=workspace_id,
-                    hits=hits,
-                    calcs=calcs,
-                    row_queries=row_queries,
-                    traces=traces,
-                )
-            try:
-                if not isinstance(raw, dict):
-                    raise TypeError("Model response is not a JSON object")
-                draft = DraftAnswer(
-                    answer=str(raw.get("answer") or "").strip(),
-                    citations=[
-                        QuotedClaim.model_validate(item)
-                        for item in (raw.get("citations") or [])
-                        if isinstance(item, dict)
-                    ],
-                    abstained=bool(raw.get("abstained", False)),
-                )
-                break
-            except (ValidationError, TypeError):
-                if attempt == 0:
-                    continue
-                return AnswerEvent(
-                    answer=(
-                        "I could not verify a grounded answer from the selected documents "
-                        "because the model returned an invalid citation payload."
-                    ),
-                    citations=[],
-                    tools=traces,
-                )
-        assert draft is not None
-
-        if draft.abstained:
-            return AnswerEvent(
-                answer=draft.answer,
-                answer_model=self.provider.model,
-                citations=[],
-                tools=traces,
-            )
-
         evidence_by_id = {item.id: item for item in evidence_items}
-        answer_text, valid_citations, errors = _validate_and_renumber(draft, evidence_by_id)
-
-        # Ensure calculation transparency (Formula + Calculation inputs table + linked [N])
-        # whenever calculate_from_table produced results.
-        has_valid_calcs = any(c.get("result") is not None for c in calcs)
-        if not valid_citations and not (has_valid_calcs and not errors):
-            reason = f" ({errors[0]})" if errors else ""
-            return AnswerEvent(
-                answer=(
-                    "I cannot provide a verified answer because the drafted citations "
-                    f"could not be confirmed verbatim against the selected source documents{reason}."
-                ),
-                citations=[],
-                tools=traces,
+        feedback = ""
+        # A bad draft gets one chance to repair its citations; transport failures are
+        # already handled by the provider chain, never by a canned answer.
+        for _ in range(2):
+            raw = await self.provider.generate_json(
+                system_prompt=_SYNTH_SYSTEM_PROMPT,
+                user_prompt=user_prompt + feedback,
+                temperature=0.0,
+                max_tokens=1024,
             )
+            provenance = {
+                "answer_provider": self.provider.name,
+                "answer_model": getattr(self.provider, "last_model", None) or self.provider.model,
+            }
+            try:
+                if (
+                    not isinstance(raw, dict)
+                    or not isinstance(raw.get("answer"), str)
+                    or not raw["answer"].strip()
+                ):
+                    raise ValueError("Missing answer text")
+                draft = DraftAnswer.model_validate(raw, strict=True)
+                if (
+                    draft.abstained
+                    and not draft.citations
+                    and not _BARE_ID_RE.search(draft.answer)
+                    and not re.search(r"\[\d+\]", draft.answer)
+                ):
+                    return AnswerEvent(
+                        answer=draft.answer, abstained=True, tools=traces, **provenance
+                    )
+                if draft.abstained or not evidence_items:
+                    raise ValueError(
+                        "An answer with no usable evidence must abstain without citations"
+                    )
+                answer_text, valid_citations, errors = _validate_and_renumber(draft, evidence_by_id)
+                if errors or not valid_citations:
+                    raise ValueError("A factual answer requires verified source citations")
+                break
+            except (ValidationError, ValueError):
+                feedback = (
+                    "\nYour last draft could not be verified. Include an answer, copy an exact "
+                    "quote from each cited evidence item, or abstain with no citations."
+                )
+        else:
+            raise UnverifiedAnswerError("The model did not produce a grounded answer.")
 
         for calc_idx, calc in enumerate(calcs, start=1):
             if calc.get("result") is None:
@@ -2162,7 +2137,8 @@ class WorkspaceAgent:
 
         return AnswerEvent(
             answer=answer_text,
-            answer_model=self.provider.model,
+            abstained=False,
+            **provenance,
             citations=valid_citations,
             tools=traces,
         )
@@ -2178,6 +2154,8 @@ class WorkspaceAgent:
         """Answer a question strictly grounded in the selected workspace scope."""
         cleaned_question = question.strip()
         if not cleaned_question:
+            if self.provider is not None:
+                raise WorkspaceInputError("Please enter a question about your selected documents.")
             return AnswerEvent(
                 answer="Please enter a question about your selected documents.",
                 citations=[],
@@ -2186,6 +2164,8 @@ class WorkspaceAgent:
 
         await self._emit(on_status, "Checking selected workspace documents...")
         if document_ids is not None and len(document_ids) == 0:
+            if self.provider is not None:
+                raise WorkspaceInputError("Select at least one indexed document to ask a question.")
             return AnswerEvent(
                 answer=(
                     "No documents are selected in this workspace. "
@@ -2197,6 +2177,10 @@ class WorkspaceAgent:
 
         ready_docs = self._ready_docs_in_scope(workspace_id, document_ids)
         if not ready_docs:
+            if self.provider is not None:
+                raise WorkspaceInputError(
+                    "No indexed documents in this selection. Wait for indexing or choose a different selection."
+                )
             return AnswerEvent(
                 answer=(
                     "There are no ready, indexed documents in the selected scope. "
@@ -2269,6 +2253,8 @@ class WorkspaceAgent:
                 traces=traces,
             )
             answer.retrieved_sources = _retrieved_sources(hits)
+            if any(t.name == "search_documents" and t.status != "error" for t in traces):
+                answer.retrieval_mode = getattr(self.searcher, "retrieval_mode", None)
             return answer
 
         # Deterministic mode (no LLM provider)

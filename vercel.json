@@ -3,10 +3,18 @@
   "framework": "fastapi",
   "functions": {
     "app.py": {
-      "includeFiles": "{data/public/**,data/evaluation/harbordesk_pack/files/**}"
+      "includeFiles": "{data/public/**,data/evaluation/harbordesk_pack/files/**,src/agentic_rag/models/potion-base-2m/**}"
     }
   },
   "headers": [
+    {
+      "source": "/",
+      "headers": [{ "key": "Cache-Control", "value": "no-store" }]
+    },
+    {
+      "source": "/api/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
+    },
     {
       "source": "/(.*)",
       "headers": [

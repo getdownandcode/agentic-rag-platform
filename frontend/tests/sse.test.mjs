@@ -11,6 +11,7 @@ import {
   summarizeTool,
 } from '../src/lib/citations.js';
 import {
+  omitDuplicateSourceList,
   parseAnswerBlocks,
   parseInlineTokens,
   splitHighlightSegments,
@@ -212,7 +213,7 @@ describe('createSseParser', () => {
       'event: status\n' +
       'data: {"message":"Checking Northstar — FY25…"}\n\n' +
       'event: answer\n' +
-      'data: {"answer":"Revenue rose 9.5% — €42M equivalent [1].","answer_model":"openai/gpt-oss-120b","citations":[{"id":1,"kind":"row","title":"Summary","excerpt":"Revenue €42M"}],"tools":[]}\n\n';
+      'data: {"answer":"Revenue rose 9.5% — €42M equivalent [1].","answer_model":"openai/gpt-oss-120b","answer_provider":"groq","citations":[{"id":1,"kind":"row","title":"Summary","excerpt":"Revenue €42M"}],"tools":[]}\n\n';
     const bytes = encoder.encode(raw);
 
     const chunks = [];
@@ -237,6 +238,7 @@ describe('createSseParser', () => {
     assert.deepEqual(statuses, ['Checking Northstar — FY25…']);
     assert.equal(answerEvent.answer, 'Revenue rose 9.5% — €42M equivalent [1].');
     assert.equal(answerEvent.answerModel, 'openai/gpt-oss-120b');
+    assert.equal(answerEvent.answerProvider, 'groq');
     assert.equal(answerEvent.citations[0].excerpt, 'Revenue €42M');
   });
 });
@@ -291,6 +293,7 @@ describe('parseChatSseEvent', () => {
     const missingAnswer = parseChatSseEvent({ event: 'answer', data: '{"citations":[]}' });
     assert.equal(missingAnswer.type, 'error');
     assert.equal(missingAnswer.code, 'INVALID_ANSWER_PAYLOAD');
+    assert.equal(parseChatSseEvent({ event: 'answer', data: '{"answer":"  "}' }).type, 'error');
   });
 });
 
@@ -339,6 +342,23 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
         }),
       (error) => error instanceof ChatRequestError && error.code === 'INVALID_CONTENT_TYPE',
     );
+  });
+
+  it('keeps exhausted-provider errors terminal and does not accept a late static answer', async () => {
+    const errors = [];
+    const answers = [];
+    const result = await streamChat({
+      question: 'What were the expenses?',
+      fetchImpl: async () => makeSseResponse([
+        'event: error\ndata: {"message":"All answer providers are unavailable. Try again later."}\n\n',
+        'event: answer\ndata: {"answer":"static excerpt"}\n\n',
+      ]),
+      onError: e => errors.push(e.message),
+      onAnswer: a => answers.push(a),
+    });
+    assert.equal(result.outcome, 'error');
+    assert.deepEqual(errors, ['All answer providers are unavailable. Try again later.']);
+    assert.deepEqual(answers, []);
   });
 
   it('emits an error if stream closes before answer or error event arrives', async () => {
@@ -567,6 +587,36 @@ describe('citation URL safety and normalization', () => {
     assert.equal(sectionCitation.kindLabel, 'Calculation');
     assert.equal(formatCitationKind('section', null), 'Document section');
     assert.equal(formatCitationLocation(sectionCitation), 'Section: Leave Policy');
+  });
+});
+
+describe('omitDuplicateSourceList', () => {
+  const citations = [
+    { id: '1', title: 'Pricing guide', filename: 'pricing.pdf', page: 1,
+      excerpt: 'The price is 180 dollars per seat.' },
+    { id: '2', title: 'Terms', filename: 'terms.md', section: 'Minimum seats',
+      excerpt: 'Teams require 100 seats.' },
+  ];
+  const body = 'The price is 180 dollars and the minimum is 100 seats [1, 2].';
+
+  it('hides a duplicate trailing source index while preserving clickable inline references', () => {
+    const raw = body + '\n\n**Sources:**\n- [1] Pricing guide (p. 1): "The price is 180 dollars per seat."\n- [2] terms.md, Section: Minimum seats';
+    assert.equal(omitDuplicateSourceList(raw, citations), body);
+    assert.equal(parseInlineTokens(body, new Set(['1', '2'])).filter(t => t.type === 'citation').length, 2);
+  });
+
+  it('retains substantive sections, unreferenced citations, and requested source details', () => {
+    for (const raw of [
+      body + '\n\n## Sources\n- [1] A new nonduplicated fact is 42 dollars.',
+      'The price is 180 dollars [1].\n\nSources:\n- [2] terms.md',
+      'The price is 180 dollars.\n\nSources:\n- [1] pricing.pdf',
+      body + '\n\n## Sources\n- [1] pricing.pdf\n\n## More details\nImportant caveat.',
+      '## Sources\n- [1] pricing.pdf',
+    ]) {
+      assert.equal(omitDuplicateSourceList(raw, citations), raw);
+    }
+    const raw = body + '\n\nSources:\n- [1] pricing.pdf';
+    assert.equal(omitDuplicateSourceList(raw, citations, 'List the sources'), raw);
   });
 });
 

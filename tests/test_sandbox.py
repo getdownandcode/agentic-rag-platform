@@ -132,6 +132,9 @@ def test_config_sandbox_mode_defaults_and_overrides(monkeypatch: pytest.MonkeyPa
     strict_cfg = Settings(_env_file=None, sandbox_mode=False)  # type: ignore[call-arg]
     assert strict_cfg.effective_sandbox_mode is False
 
+    # Non-isolated local workspaces are never exposed via a misconfigured Vercel deployment.
+    assert not Settings(_env_file=None, uploads_enabled=True).effective_uploads_enabled
+    monkeypatch.delenv("VERCEL")
     local_with_flag = Settings(_env_file=None, uploads_enabled=True)  # type: ignore[call-arg]
     assert local_with_flag.effective_uploads_enabled is True
     assert local_with_flag.effective_sandbox_mode is False

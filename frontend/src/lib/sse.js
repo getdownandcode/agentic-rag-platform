@@ -252,7 +252,7 @@ function capMessage(text, maxLength = 400) {
  * @param {{ event?: string, data?: string }} rawEvent
  * @returns
  *   | { type: 'status', message: string }
- *   | { type: 'answer', answer: string, answerModel: string | null, citations: Array<any>, tools: Array<any> }
+ *   | { type: 'answer', answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }
  *   | { type: 'error', message: string, code?: string }
  *   | null
  */
@@ -305,7 +305,7 @@ export function parseChatSseEvent(rawEvent) {
   }
 
   if (eventName === 'answer') {
-    if (typeof payload.answer !== 'string') {
+    if (typeof payload.answer !== 'string' || !payload.answer.trim()) {
       return {
         type: 'error',
         message: 'The server returned an answer event without answer text.',
@@ -317,6 +317,9 @@ export function parseChatSseEvent(rawEvent) {
       answer: payload.answer,
       answerModel: typeof payload.answer_model === 'string'
         ? capMessage(payload.answer_model, 160) || null
+        : null,
+      answerProvider: typeof payload.answer_provider === 'string'
+        ? capMessage(payload.answer_provider, 80) || null
         : null,
       citations: normalizeCitations(payload.citations),
       tools: normalizeTools(payload.tools),
@@ -477,7 +480,7 @@ function isAbortError(error, signal) {
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
  *   onStatus?: (message: string) => void,
- *   onAnswer?: (payload: { answer: string, answerModel: string | null, citations: Array<any>, tools: Array<any> }) => void,
+ *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }) => void,
  *   onError?: (payload: { message: string, code?: string }) => void,
  * }} options
  * @returns {Promise<{ outcome: 'answer' | 'error' | 'aborted' }>}
@@ -576,28 +579,26 @@ export async function streamChat({
     });
   }
 
-  let sawAnswer = false;
-  let sawError = false;
+  let outcome = null;
 
   const handleRawEvent = (rawEvent) => {
     const parsed = parseChatSseEvent(rawEvent);
-    if (!parsed) {
+    if (!parsed || outcome) {
       return;
     }
     if (parsed.type === 'status') {
-      if (!sawAnswer && !sawError) {
-        onStatus?.(parsed.message);
-      }
+      onStatus?.(parsed.message);
     } else if (parsed.type === 'answer') {
-      sawAnswer = true;
+      outcome = 'answer';
       onAnswer?.({
         answer: parsed.answer,
         answerModel: parsed.answerModel,
+        answerProvider: parsed.answerProvider,
         citations: parsed.citations,
         tools: parsed.tools,
       });
     } else if (parsed.type === 'error') {
-      sawError = true;
+      outcome = 'error';
       onError?.({ message: parsed.message, code: parsed.code });
     }
   };
@@ -686,7 +687,7 @@ export async function streamChat({
     return { outcome: 'aborted' };
   }
 
-  if (!sawAnswer && !sawError) {
+  if (!outcome) {
     onError?.({
       message: 'The response stream ended before an answer arrived. Try asking again.',
       code: 'INCOMPLETE_STREAM',
@@ -694,5 +695,5 @@ export async function streamChat({
     return { outcome: 'error' };
   }
 
-  return { outcome: sawAnswer ? 'answer' : 'error' };
+  return { outcome };
 }

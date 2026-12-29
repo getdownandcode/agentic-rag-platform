@@ -95,12 +95,20 @@ class RetrievedSource(BaseModel):
     section: str | None = None
     row_start: int | None = None
     row_end: int | None = None
+    retrieval_method: str | None = None
+    semantic_score: float | None = None
+    embedding_model: str | None = None
 
 
 class AnswerEvent(BaseModel):
     """SSE answer event payload."""
 
     answer: str
+    abstained: bool | None = None
+    retrieval_mode: str | None = None
+    answer_provider: str | None = Field(
+        default=None, description="Provider that produced the answer."
+    )
     answer_model: str | None = Field(
         default=None, description="Model used to draft or select the returned answer."
     )

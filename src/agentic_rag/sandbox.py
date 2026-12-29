@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import os
 import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING
 from fastapi import Request, Response
 
 from agentic_rag.config import Settings
+from agentic_rag.sandbox_blob import current_budget
 from agentic_rag.workspace_store import WorkspaceStore
 
 if TYPE_CHECKING:
@@ -55,6 +57,9 @@ class SandboxManager:
         Returns ``(workspace_id, is_new, cookie_value)``. ``cookie_value`` is ``None`` when
         an existing cookie verified cleanly.
         """
+        cached = getattr(request.state, "sandbox_identity", None)
+        if cached is not None:
+            return cached
         raw = request.cookies.get(SANDBOX_COOKIE_NAME)
         if raw and "." in raw:
             token, provided_sig = raw.split(".", 1)
@@ -68,11 +73,14 @@ class SandboxManager:
         token = secrets.token_urlsafe(24)
         sig = self._sign(token)
         cookie_value = f"{token}.{sig}"
-        return self._workspace_id_from_sig(sig), True, cookie_value
+        request.state.sandbox_identity = self._workspace_id_from_sig(sig), True, cookie_value
+        return request.state.sandbox_identity
 
     def client_ip_hash(self, request: Request) -> str:
         """Hash the client IP with the signing secret so raw IPs are never stored."""
         forwarded = request.headers.get("x-forwarded-for", "")
+        if os.environ.get("VERCEL") == "1":
+            forwarded = request.headers.get("x-vercel-forwarded-for", forwarded)
         if forwarded.strip():
             raw_ip = forwarded.split(",", 1)[0].strip()
         elif request.client is not None and request.client.host:
@@ -110,6 +118,16 @@ class SandboxManager:
         limit: int,
         now: float | None = None,
     ) -> tuple[bool, int]:
+        budget = current_budget.get()
+        if budget is not None:
+            return budget.consume(
+                action,
+                ip=ip_hash,
+                workspace=workspace_id,
+                limit=limit,
+                window=self.rate_window_seconds,
+                now=now,
+            )
         allowed_ip, retry_ip = self.store.consume_rate_limit(
             f"{action}:ip:{ip_hash}",
             limit=limit,

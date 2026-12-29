@@ -418,10 +418,10 @@ export function Header({
           ) : null}
         </button>
 
-        {config ? (
+        {config?.provider ? (
           <span
             className="kumo-pill kumo-pill-neutral header-provider-pill"
-            title={providerBadge.fullLabel}
+            title={`Configured provider: ${providerBadge.fullLabel}. Each answer shows the model that responded.`}
           >
             <span className="pill-dot" aria-hidden="true" />
             <span className="pill-provider">{providerBadge.providerLabel}</span>

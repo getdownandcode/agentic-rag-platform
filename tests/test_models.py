@@ -91,6 +91,9 @@ def test_answer_event_serializes_expected_shape() -> None:
     assert set(dumped.keys()) == {
         "answer",
         "answer_model",
+        "answer_provider",
+        "abstained",
+        "retrieval_mode",
         "citations",
         "tools",
         "retrieved_sources",

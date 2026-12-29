@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 
+from agentic_rag import semantic_vectors
 from agentic_rag.indexer import QdrantWorkspaceIndex
 from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
 
@@ -14,7 +16,8 @@ logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _FILE_EXT_TOKENS = frozenset({"pdf", "docx", "md", "markdown", "txt", "csv"})
 _RRF_K = 60
-_MIN_VECTOR_ONLY_SCORE = 0.28
+_MIN_QDRANT_SCORE = 0.28
+_MIN_LOCAL_SCORE = 0.34
 
 STOPWORDS = frozenset(
     {
@@ -165,22 +168,13 @@ def _term_overlap_count(query_terms: Sequence[str], text: str) -> int:
     return matched
 
 
-def _is_relevant_hit(
-    query_terms: Sequence[str],
-    hit: WorkspaceChunkHit,
-    *,
-    in_fts: bool,
-    vector_score: float | None,
-) -> bool:
+def _is_lexical_match(query_terms: Sequence[str], hit: WorkspaceChunkHit) -> bool:
     body_text = f"{hit.text} {hit.heading_path or ''}"
     haystack = f"{body_text} {hit.filename}"
     overlap = _term_overlap_count(query_terms, haystack)
     total = len(query_terms)
     if total == 0:
         return False
-
-    if not in_fts and vector_score is not None:
-        return overlap >= 1 or vector_score >= _MIN_VECTOR_ONLY_SCORE
 
     if overlap == 0:
         return False
@@ -237,28 +231,10 @@ def _diversify_hits(hits: Sequence[WorkspaceChunkHit], limit: int) -> list[Works
     return chosen
 
 
-def _with_score(hit: WorkspaceChunkHit, score: float) -> WorkspaceChunkHit:
-    return WorkspaceChunkHit(
-        chunk_id=hit.chunk_id,
-        workspace_id=hit.workspace_id,
-        document_id=hit.document_id,
-        filename=hit.filename,
-        format=hit.format,
-        text=hit.text,
-        page=hit.page,
-        section=hit.section,
-        heading_path=hit.heading_path,
-        row_start=hit.row_start,
-        row_end=hit.row_end,
-        location_label=hit.location_label,
-        metadata=hit.metadata,
-        source_url=hit.source_url,
-        score=round(score, 6),
-    )
-
-
 class WorkspaceSearcher:
-    """Strictly isolated workspace searcher combining optional Qdrant vectors with FTS5 BM25."""
+    """Hybrid search: FTS5 plus pretrained local vectors (or configured Qdrant)."""
+
+    retrieval_mode = "hybrid"
 
     def __init__(
         self,
@@ -304,9 +280,12 @@ class WorkspaceSearcher:
             fts_by_id[hit.chunk_id] = hit
             fts_rank[hit.chunk_id] = rank
 
-        qdrant_scores: dict[str, float] = {}
-        qdrant_rank: dict[str, int] = {}
-        qdrant_hydrated: dict[str, WorkspaceChunkHit] = {}
+        vector_scores: dict[str, float] = {}
+        vector_rank: dict[str, int] = {}
+        vector_hits: dict[str, WorkspaceChunkHit] = {}
+        vector_results = None
+        model = semantic_vectors.MODEL
+        min_score = _MIN_LOCAL_SCORE
         if self.qdrant_index is not None and self.qdrant_index.enabled:
             try:
                 vector_results = self.qdrant_index.search(
@@ -315,50 +294,72 @@ class WorkspaceSearcher:
                     document_ids=doc_list,
                     limit=candidate_limit,
                 )
+                if vector_results:
+                    model = getattr(self.qdrant_index, "embedding_model", "qdrant")
+                    min_score = _MIN_QDRANT_SCORE
             except Exception as exc:
-                logger.warning("Qdrant search failed; falling back to FTS5: %s", exc)
-                vector_results = []
-            if vector_results:
-                ids = [cid for cid, _ in vector_results]
-                hydrated = self.store.get_chunks_by_ids(workspace_id, ids)
-                for rank, (cid, vscore) in enumerate(vector_results, start=1):
-                    hit = hydrated.get(cid)
-                    if hit is None:
-                        continue
-                    if hit.workspace_id != workspace_id:
-                        continue
-                    if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
-                        continue
-                    qdrant_hydrated[cid] = hit
-                    qdrant_scores[cid] = float(vscore)
-                    qdrant_rank[cid] = rank
+                logger.warning(
+                    "Qdrant unavailable; using bundled semantic encoder: %s", type(exc).__name__
+                )
+        if not vector_results:
+            vector_results = self.store.search_chunks_semantic(
+                workspace_id, " ".join(query_terms), document_ids=doc_list, limit=candidate_limit
+            )
 
-        if not fts_by_id and not qdrant_hydrated:
+        matched = [(cid, score) for cid, score in vector_results if score >= min_score]
+        if matched:
+            hydrated = self.store.get_chunks_by_ids(workspace_id, [cid for cid, _ in matched])
+            topic_supported = (
+                semantic_vectors.topic_matcher(query_terms)
+                if model == semantic_vectors.MODEL
+                else None
+            )
+            for rank, (cid, score) in enumerate(matched, start=1):
+                hit = hydrated.get(cid)
+                if hit is None or hit.workspace_id != workspace_id:
+                    continue
+                if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
+                    continue
+                if topic_supported is not None and not topic_supported(
+                    extract_query_terms(hit.text)
+                ):
+                    continue
+                vector_hits[cid] = hit
+                vector_scores[cid] = float(score)
+                vector_rank[cid] = rank
+
+        if not fts_by_id and not vector_hits:
             return []
 
-        all_ids = set(fts_by_id) | set(qdrant_hydrated)
+        all_ids = set(fts_by_id) | set(vector_hits)
         scored: list[WorkspaceChunkHit] = []
-        use_rrf = bool(fts_by_id and qdrant_hydrated)
+        use_rrf = bool(fts_by_id and vector_hits)
 
         for cid in all_ids:
-            hit = fts_by_id.get(cid) or qdrant_hydrated[cid]
+            hit = fts_by_id.get(cid) or vector_hits[cid]
             in_fts = cid in fts_rank
-            vscore = qdrant_scores.get(cid)
-            if not _is_relevant_hit(query_terms, hit, in_fts=in_fts, vector_score=vscore):
+            vscore = vector_scores.get(cid)
+            if vscore is None and not _is_lexical_match(query_terms, hit):
                 continue
 
             if use_rrf:
                 rrf = 0.0
                 if in_fts:
                     rrf += 1.0 / (_RRF_K + fts_rank[cid])
-                if cid in qdrant_rank:
-                    rrf += 1.0 / (_RRF_K + qdrant_rank[cid])
+                if cid in vector_rank:
+                    rrf += 1.0 / (_RRF_K + vector_rank[cid])
                 final_score = rrf
             elif in_fts:
                 final_score = hit.score
             else:
                 final_score = vscore or 0.0
-            scored.append(_with_score(hit, final_score))
+            method = "lexical" if vscore is None else "hybrid" if in_fts else "semantic"
+            retrieval = {"retrieval_method": method}
+            if vscore is not None:
+                retrieval.update(embedding_model=model, semantic_score=round(vscore, 6))
+            scored.append(
+                replace(hit, score=round(final_score, 6), metadata={**hit.metadata, **retrieval})
+            )
 
         scored.sort(key=lambda h: (-h.score, h.document_id, h.page or 0, h.row_start or 0))
         return _diversify_hits(scored, safe_limit)

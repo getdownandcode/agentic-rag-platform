@@ -106,7 +106,7 @@ export function formatProviderBadge(config) {
   const providerLabel = rawProvider
     ? PROVIDER_DISPLAY_NAMES[providerKey] ||
       rawProvider.charAt(0).toUpperCase() + rawProvider.slice(1)
-    : 'Local';
+    : 'Not configured';
 
   const modelLabel =
     rawModel && rawModel.toLowerCase() !== providerKey && rawModel.toLowerCase() !== providerLabel.toLowerCase()

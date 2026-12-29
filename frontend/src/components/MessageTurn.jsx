@@ -61,6 +61,7 @@ export function MessageTurn({
         {turn.answer ? (
           <AnswerContent
             text={turn.answer}
+            question={turn.question}
             citations={turn.citations}
             activeCitationId={activeIdForTurn}
             onSelectCitation={(citationId, triggerEl) =>
@@ -117,8 +118,8 @@ export function MessageTurn({
             {turn.answer ? (
               <span className="answer-model">
                 {turn.answerModel ? (
-                  <>Model used <code translate="no">{turn.answerModel}</code></>
-                ) : 'Application response'}
+                  <>Answered by {turn.answerProvider ? <>{turn.answerProvider} · </> : null}<code translate="no">{turn.answerModel}</code></>
+                ) : 'Answer model not reported'}
               </span>
             ) : null}
           </div>

@@ -148,6 +148,8 @@ def test_config_and_empty_workspace_lifecycle(tmp_path: Path) -> None:
         assert cfg_resp.status_code == 200
         cfg = cfg_resp.json()
         assert cfg["uploads_enabled"] is True
+        assert cfg["workspace_retrieval_mode"] == "hybrid"
+        assert cfg["bundled_embedding_model"] == "minishlab/potion-base-2M"
         assert cfg["sample_enabled"] is True
         assert cfg["accepted_formats"] == [".pdf", ".docx", ".md", ".markdown", ".txt", ".csv"]
         assert cfg["max_upload_bytes"] > 0
@@ -479,15 +481,40 @@ def test_local_harbordesk_sample_loader_is_idempotent(tmp_path: Path) -> None:
 
 
 def test_readonly_hosted_demo_mode_never_writes_to_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_objects
 ) -> None:
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.delenv("RAG_UPLOADS_ENABLED", raising=False)
 
-    def fail_provider(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("Sample chat must run without a provider.")
+    class ServingProvider:
+        name, model = "groq", "fixture-answer-model"
 
-    monkeypatch.setattr("agentic_rag.api.build_provider", fail_provider)
+        async def generate_json(
+            self, *, system_prompt: str, user_prompt: str, **_: Any
+        ) -> dict[str, Any]:
+            if "citations" not in system_prompt:
+                return {"action": "answer"}
+            marker = "<untrusted_source_data>"
+            evidence = json.loads(
+                user_prompt.split(marker, 1)[1].split("</untrusted_source_data>", 1)[0]
+            )
+            for item in evidence:
+                if item["filename"].endswith(".pdf") and "99.99%" in item["text"]:
+                    return {
+                        "answer": "The guarantee is 99.99%.",
+                        "citations": [{"evidence_id": item["evidence_id"], "quote": "99.99%"}],
+                        "abstained": False,
+                    }
+            return {
+                "answer": "The selected documents do not give the guarantee.",
+                "citations": [],
+                "abstained": True,
+            }
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr("agentic_rag.api.build_provider", lambda _: ServingProvider())
     storage_dir = tmp_path / "never-created-storage"
     settings = Settings(
         _env_file=None,
@@ -495,7 +522,7 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
         uploads_enabled=False,
         sandbox_mode=False,
     )
-    with TestClient(create_app(settings=settings)) as client:
+    with TestClient(create_app(settings=settings, sandbox_objects=shared_objects)) as client:
         cfg = client.get("/api/config").json()
         assert cfg["uploads_enabled"] is False
         assert cfg["sample_enabled"] is True
@@ -555,6 +582,10 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
             assert chat_resp.status_code == 200
             event, answer = _parse_sse(chat_resp.text)[-1]
             assert event == "answer"
+            assert (answer["answer_provider"], answer["answer_model"]) == (
+                "groq",
+                "fixture-answer-model",
+            )
             assert "99.99%" in answer["answer"]
             pdf_cite = next(
                 citation
@@ -635,7 +666,7 @@ def test_config_exposes_model_and_run_sync_indexes_immediately(tmp_path: Path) -
     app = create_app(settings=settings, provider=None)
     with TestClient(app) as client:
         cfg = client.get("/api/config").json()
-        assert cfg["model"] == "extractive"
+        assert (cfg["provider"], cfg["model"]) == ("disabled", "")
 
     gemini_settings = Settings(
         _env_file=None,

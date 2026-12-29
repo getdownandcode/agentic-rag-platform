@@ -40,6 +40,10 @@ class QdrantWorkspaceIndex:
         self._lock = threading.Lock()
 
     @property
+    def embedding_model(self) -> str:
+        return self._settings.embedding_model
+
+    @property
     def enabled(self) -> bool:
         return bool(
             self._settings.retrieval_mode in {"dense", "hybrid"}

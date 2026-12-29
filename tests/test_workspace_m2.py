@@ -13,7 +13,7 @@ import pytest
 
 from agentic_rag.config import Settings
 from agentic_rag.parsers import FORMAT_MEDIA_TYPES, parse_document
-from agentic_rag.providers import ProviderError
+from agentic_rag.providers import ProviderError, UnverifiedAnswerError
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
@@ -571,6 +571,7 @@ def test_workspace_agent_llm_valid_quote_and_prompt_delimiter(tmp_path: Path) ->
     assert "[1]" in event.answer
     assert "[doc-1]" not in event.answer
     assert event.answer_model == "fake-model"
+    assert event.answer_provider == "fake"
     assert len(event.citations) == 1
     assert event.citations[0].excerpt == (
         "Customers may request a full refund within 30 days of purchase."
@@ -579,6 +580,7 @@ def test_workspace_agent_llm_valid_quote_and_prompt_delimiter(tmp_path: Path) ->
     assert "<untrusted_source_data>" in synth_call["user_prompt"]
     assert "</untrusted_source_data>" in synth_call["user_prompt"]
     assert "untrusted" in synth_call["system_prompt"].lower()
+    assert "Do not append any separate Sources" in synth_call["system_prompt"]
 
 
 def test_workspace_agent_llm_rejects_hallucinated_quote_and_abstains(tmp_path: Path) -> None:
@@ -607,11 +609,8 @@ def test_workspace_agent_llm_rejects_hallucinated_quote_and_abstains(tmp_path: P
         ]
     )
     agent = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider)
-    event = asyncio.run(agent.run("What is the refund policy?", workspace_id="llm-ws"))
-
-    assert event.citations == []
-    assert event.answer_model is None
-    assert "cannot provide a verified answer" in event.answer.lower()
+    with pytest.raises(UnverifiedAnswerError):
+        asyncio.run(agent.run("What is the refund policy?", workspace_id="llm-ws"))
 
 
 def _evidence_id_by_filename(user_prompt: str) -> dict[str, str]:
@@ -752,7 +751,7 @@ def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_p
     provider = FakeLLMProvider(
         [
             {"action": "search_documents", "query": "incident escalation response", "limit": 4},
-            ProviderError("transient timeout"),
+            {"action": "answer"},  # Invalid synthesis shape; issue a bounded repair.
             _cmp_draft,
         ]
     )
@@ -764,6 +763,7 @@ def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_p
         )
     )
     assert event.answer_model == "fake-model"
+    assert event.answer_provider == "fake"
     assert {c.document_id for c in event.citations} == {doc_a["id"], doc_b["id"]}
     assert [c.id for c in event.citations] == ["1", "2"]
     assert "[1]" in event.answer and "[2]" in event.answer
@@ -814,7 +814,7 @@ def test_workspace_agent_llm_appends_calculation_transparency(tmp_path: Path) ->
     )
 
 
-def test_workspace_agent_falls_back_to_deterministic_on_persistent_provider_error(
+def test_workspace_agent_propagates_exhausted_provider_error(
     tmp_path: Path,
 ) -> None:
     settings, store, searcher, table_engine = _build_env(tmp_path)
@@ -833,15 +833,100 @@ def test_workspace_agent_falls_back_to_deterministic_on_persistent_provider_erro
         ]
     )
     agent = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider)
+    with pytest.raises(ProviderError):
+        asyncio.run(
+            agent.run(
+                "How long must audit logs be retained in eu-central?", workspace_id="fallback-ws"
+            )
+        )
+    assert len(provider.calls) == 2  # Plan + failed synthesis; no duplicate quota burn.
+
+
+@pytest.mark.parametrize("marker", ["[doc-99]", "[99]"])
+def test_live_chat_rejects_dangling_markers_even_with_a_real_quote(
+    tmp_path: Path, marker: str
+) -> None:
+    settings, store, searcher, engine = _build_env(tmp_path)
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="grounded",
+        filename="policy.txt",
+        content="The support plan costs $5 each month.",
+    )
+    answer = {
+        "answer": f"It costs $5 {marker}.",
+        "citations": [{"evidence_id": "doc-1", "quote": "costs $5"}],
+        "abstained": False,
+    }
+    provider = FakeLLMProvider(
+        [{"action": "search_documents", "query": "support plan costs"}, answer, answer]
+    )
+    agent = WorkspaceAgent(settings, store, searcher, engine, provider=provider)
+    with pytest.raises(UnverifiedAnswerError):
+        asyncio.run(agent.run("What does the support plan cost?", workspace_id="grounded"))
+    assert len(provider.calls) == 3  # Plan, draft, one repair.
+
+
+def test_empty_evidence_requires_real_model_abstention(tmp_path: Path) -> None:
+    settings, store, searcher, engine = _build_env(tmp_path)
+    refusal = {
+        "answer": "The supplied evidence does not establish this charge.",
+        "citations": [],
+        "abstained": True,
+    }
+    provider = FakeLLMProvider([refusal])
+    agent = WorkspaceAgent(settings, store, searcher, engine, provider=provider)
     event = asyncio.run(
-        agent.run(
-            "How long must audit logs be retained in eu-central?",
-            workspace_id="fallback-ws",
+        agent._synthesize_with_llm(
+            question="What is the expense?",
+            workspace_id="empty",
+            hits=[],
+            calcs=[],
+            row_queries=[],
+            traces=[],
         )
     )
-    assert "36 months" in event.answer
-    assert event.answer_model is None
-    assert len(event.citations) == 1
-    assert "[1]" in event.answer
-    # Planner stopped after search_documents once hits arrived with no tables, then retried synth.
-    assert len(provider.calls) == 3
+    assert event.abstained is True
+    assert (event.answer, event.answer_model, event.answer_provider, event.citations) == (
+        refusal["answer"],
+        "fake-model",
+        "fake",
+        [],
+    )
+    assert len(provider.calls) == 1
+
+
+def test_semantic_only_hit_reaches_live_synthesis_with_full_search_provenance(
+    tmp_path: Path,
+) -> None:
+    settings, store, searcher, engine = _build_env(tmp_path)
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="synonyms",
+        filename="memo.md",
+        content="Annual expenses totaled 850 rupees per subscription.",
+    )
+    q = "How much does it cost?"
+    assert not store.search_chunks_fts("synonyms", q)
+
+    def answer(prompt: str) -> dict[str, Any]:
+        assert "Annual expenses totaled 850 rupees per subscription." in prompt
+        return {
+            "answer": "The annual charge is 850 rupees [doc-1].",
+            "citations": [{"evidence_id": "doc-1", "quote": "850 rupees per subscription"}],
+            "abstained": False,
+        }
+
+    provider = FakeLLMProvider([{"action": "search_documents", "query": q}, answer])
+    result = asyncio.run(
+        WorkspaceAgent(settings, store, searcher, engine, provider=provider).run(
+            q, workspace_id="synonyms"
+        )
+    )
+    source = result.retrieved_sources[0]
+    assert result.retrieval_mode == "hybrid"
+    assert source.retrieval_method == "semantic" and source.semantic_score > 0
+    assert source.embedding_model == "minishlab/potion-base-2M"
+    assert result.abstained is False and result.answer_provider == "fake"

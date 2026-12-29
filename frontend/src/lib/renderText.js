@@ -1,3 +1,5 @@
+import { formatCitationLocation } from './citations.js';
+
 const BLANK_LINE_RE = /^\s*$/;
 const HEADING_RE = /^#{1,4}\s+(.+?)\s*$/;
 const UNORDERED_ITEM_RE = /^\s*[-*•]\s+(.+)$/;
@@ -73,6 +75,65 @@ function normalizeRowCells(cells, columnCount) {
     return cells.slice(0, columnCount);
   }
   return [...cells, ...Array(columnCount - cells.length).fill('')];
+}
+
+// Only hide an explicitly labeled, trailing bibliography that repeats the structured
+// citations. Never remove prose, a substantive section, or the only inline reference.
+const SOURCE_HEADING_RE = /^(?:#{1,4}\s+)?(?:\*\*)?(?:sources|citations|references)\s*:?\s*(?:\*\*)?\s*:?$/i;
+const SOURCE_ITEM_RE = /^(?:[-*•]\s+)?(?:\[([\w-]{1,16})\]|(\d+)[.)])\s*(.*)$/;
+
+function sourceTextKey(value) {
+  return String(value ?? '').toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function isRepeatedSourceItem(text, citation) {
+  let rest = sourceTextKey(text);
+  const metadata = [
+    citation.title, citation.filename, citation.excerpt,
+    formatCitationLocation(citation),
+    citation.page ? `Page ${citation.page}` : '',
+    citation.page ? `p. ${citation.page}` : '',
+    citation.section,
+  ].map(sourceTextKey).filter(Boolean);
+  const labels = ['source', 'quote', 'excerpt', 'evidence', 'section'];
+  const pieces = [...metadata, ...labels].sort((a, b) => b.length - a.length);
+  let matchedMetadata = false;
+  while (rest) {
+    const piece = pieces.find((item) => rest === item || rest.startsWith(`${item} `));
+    if (!piece) return false;
+    matchedMetadata ||= metadata.includes(piece);
+    rest = rest.slice(piece.length).trimStart();
+  }
+  return matchedMetadata;
+}
+
+export function omitDuplicateSourceList(text, citations, question = '') {
+  if (typeof text !== 'string' || !citations?.length ||
+      /\b(?:sources?|references?|citations?|bibliograph\w*|quotes?|quote|excerpts?)\b/i.test(question)) {
+    return text;
+  }
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const heading = lines.findLastIndex((line) => SOURCE_HEADING_RE.test(line.trim()));
+  if (heading <= 0) return text;
+  const answer = lines.slice(0, heading).join('\n').trimEnd();
+  const sourceLines = lines.slice(heading + 1).map((line) => line.trim()).filter(Boolean);
+  if (!answer || sourceLines.length === 0) return text;
+  const lookup = new Map(citations.map((citation) => [citation.id, citation]));
+  const referenced = new Set();
+  function collect(tokens) {
+    for (const token of tokens) {
+      if (token.type === 'citation') referenced.add(token.id);
+      if (token.type === 'strong') collect(token.tokens);
+    }
+  }
+  collect(parseInlineTokens(answer, new Set(lookup.keys())));
+  const allRepeated = sourceLines.every((line) => {
+    const match = line.match(SOURCE_ITEM_RE);
+    const id = match?.[1] ?? match?.[2];
+    return referenced.has(id) && lookup.has(id) && isRepeatedSourceItem(match[3], lookup.get(id));
+  });
+  return allRepeated ? answer : text;
 }
 
 /**

@@ -278,11 +278,11 @@ function LibraryBody({
               </button>
             </div>
             <p className="upload-hint">Drop PDF, DOCX, TXT, Markdown, or CSV here.</p>
-            {isViewingSampleInSandbox ? (
-              <p className="upload-sandbox-note">
-                Uploads go to your private {sandboxTtlMinutes}-min sandbox.
-              </p>
-            ) : null}
+            <p className="upload-sandbox-note">
+              {isViewingSampleInSandbox ? `Uploads go to your ${sandboxTtlMinutes}-min sandbox. ` : ''}
+              Use non-sensitive files only. Document text and questions may be sent to AI providers.
+              {isSandboxMode ? ' Workspace access expires automatically; storage cleanup normally takes up to two days.' : ''}
+            </p>
           </div>
         ) : showStrictReadOnly ? (
           <div className="upload-disabled-strip" role="note">

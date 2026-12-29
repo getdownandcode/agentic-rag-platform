@@ -1,7 +1,7 @@
 import { Fragment, useMemo } from 'react';
 import { formatCitationLocation } from '../lib/citations.js';
 import { isNumericValue } from '../lib/format.js';
-import { parseAnswerBlocks, parseInlineTokens } from '../lib/renderText.js';
+import { omitDuplicateSourceList, parseAnswerBlocks, parseInlineTokens } from '../lib/renderText.js';
 
 function renderInline(tokens, citationMap, activeCitationId, onSelectCitation, keyPrefix) {
   return tokens.map((token, index) => {
@@ -47,7 +47,7 @@ function renderInline(tokens, citationMap, activeCitationId, onSelectCitation, k
   });
 }
 
-export function AnswerContent({ text, citations, activeCitationId, onSelectCitation }) {
+export function AnswerContent({ text, question, citations, activeCitationId, onSelectCitation }) {
   const { citationIds, citationMap } = useMemo(() => {
     const map = new Map();
     const ids = new Set();
@@ -61,7 +61,10 @@ export function AnswerContent({ text, citations, activeCitationId, onSelectCitat
     return { citationIds: ids, citationMap: map };
   }, [citations]);
 
-  const blocks = useMemo(() => parseAnswerBlocks(text), [text]);
+  const blocks = useMemo(
+    () => parseAnswerBlocks(omitDuplicateSourceList(text, citations, question)),
+    [text, citations, question],
+  );
 
   if (blocks.length === 0) {
     return null;

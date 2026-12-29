@@ -117,3 +117,41 @@ def test_settings_populate_by_field_name_and_cache() -> None:
     first = get_settings()
     second = get_settings()
     assert first is second
+
+
+@pytest.mark.parametrize("provider", ["GEMINI", "GROQ"])
+@pytest.mark.parametrize("slot", [2, 3])
+@pytest.mark.parametrize("separator", ["", "_"])
+def test_numbered_provider_key_aliases_and_serialization(
+    monkeypatch: pytest.MonkeyPatch, provider: str, slot: int, separator: str
+) -> None:
+    primary = "fixture-primary-secret"
+    alternate = "fixture-alternate-secret"
+    monkeypatch.setenv(f"{provider}_API_KEY", primary)
+    monkeypatch.setenv(f"{provider}_API_KEY{separator}{slot}", "  " + alternate + "  ")
+    assert Settings(_env_file=None).selected_provider_key(provider.lower()) == primary
+    monkeypatch.setenv(f"RAG_{provider}_KEY_SLOT", str(slot))
+    selected = Settings(_env_file=None)
+    assert selected.selected_provider_key(provider.lower()) == alternate
+    for secret in (primary, alternate):
+        assert secret not in repr(selected)
+        assert secret not in selected.model_dump_json()
+
+
+def test_explicit_key_profile_in_dotenv_has_no_implicit_rotation(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    path.write_text(
+        "RAG_GEMINI_KEY_SLOT=2\nGEMINI_API_KEY=fixture-first\n"
+        "GEMINI_API_KEY2=fixture-second\nGROQ_API_KEY3=fixture-third\n"
+        "RAG_GROQ_KEY_SLOT=2\n"
+    )
+    settings = Settings(_env_file=path)
+    assert settings.selected_provider_key("gemini") == "fixture-second"
+    assert settings.selected_provider_key("groq") is None
+
+
+@pytest.mark.parametrize("field", ["gemini_key_slot", "groq_key_slot"])
+@pytest.mark.parametrize("slot", [0, 4])
+def test_rejects_out_of_range_key_slots(field: str, slot: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: slot})

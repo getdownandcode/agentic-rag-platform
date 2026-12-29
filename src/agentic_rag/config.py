@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 RetrievalMode = Literal["demo", "dense", "hybrid"]
@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     # Hosted ephemeral sandbox settings
     sandbox_mode: bool | None = None
     sandbox_secret: str | None = Field(default=None, repr=False)
+    sandbox_blob_token: str | None = Field(
+        default=None, validation_alias="BLOB_READ_WRITE_TOKEN", repr=False
+    )
+    sandbox_chats_per_day: int = Field(default=10, ge=1, le=1000)
+    sandbox_uploads_per_day: int = Field(default=8, ge=1, le=1000)
+    sandbox_model_attempts_per_day: int = Field(default=35, ge=1, le=3000)
     sandbox_ttl_seconds: int = Field(default=900, ge=60, le=86400)
     sandbox_max_docs: int = Field(default=6, ge=1, le=50)
     sandbox_max_upload_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
@@ -73,25 +79,54 @@ class Settings(BaseSettings):
     sandbox_chats_per_window: int = Field(default=60, ge=1, le=500)
 
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
-    llm_provider: LLMProviderName = "none"
+    llm_provider: LLMProviderName = "auto"
     gemini_api_key: str | None = Field(
         default=None,
         validation_alias="GEMINI_API_KEY",
         repr=False,
+        exclude=True,
     )
+    gemini_api_key_2: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GEMINI_API_KEY_2", "GEMINI_API_KEY2"),
+        repr=False,
+        exclude=True,
+    )
+    gemini_api_key_3: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GEMINI_API_KEY_3", "GEMINI_API_KEY3"),
+        repr=False,
+        exclude=True,
+    )
+    gemini_key_slot: int = Field(default=1, ge=1, le=3)
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     groq_api_key: str | None = Field(
         default=None,
         validation_alias="GROQ_API_KEY",
         repr=False,
+        exclude=True,
     )
+    groq_api_key_2: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GROQ_API_KEY_2", "GROQ_API_KEY2"),
+        repr=False,
+        exclude=True,
+    )
+    groq_api_key_3: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GROQ_API_KEY_3", "GROQ_API_KEY3"),
+        repr=False,
+        exclude=True,
+    )
+    groq_key_slot: int = Field(default=1, ge=1, le=3)
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     openrouter_api_key: str | None = Field(
         default=None,
         validation_alias="OPENROUTER_API_KEY",
         repr=False,
+        exclude=True,
     )
     openrouter_model: str = "openrouter/free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -117,8 +152,13 @@ class Settings(BaseSettings):
         "qdrant_url",
         "qdrant_api_key",
         "sandbox_secret",
+        "sandbox_blob_token",
         "gemini_api_key",
+        "gemini_api_key_2",
+        "gemini_api_key_3",
         "groq_api_key",
+        "groq_api_key_2",
+        "groq_api_key_3",
         "openrouter_api_key",
         "database_url",
         "history_database_url",
@@ -145,12 +185,26 @@ class Settings(BaseSettings):
             return None
         return value
 
+    def selected_provider_key(self, provider: str) -> str | None:
+        """Select one explicit credential; never rotate a provider's keys on failure."""
+        if provider == "gemini":
+            return (self.gemini_api_key, self.gemini_api_key_2, self.gemini_api_key_3)[
+                self.gemini_key_slot - 1
+            ]
+        if provider == "groq":
+            return (self.groq_api_key, self.groq_api_key_2, self.groq_api_key_3)[
+                self.groq_key_slot - 1
+            ]
+        if provider == "openrouter":
+            return self.openrouter_api_key
+        return None
+
     @property
     def effective_uploads_enabled(self) -> bool:
         """Keep local uploads enabled and serverless deployments on the sample by default."""
-        if self.uploads_enabled is not None:
-            return self.uploads_enabled
-        return os.environ.get("VERCEL") != "1"
+        if os.environ.get("VERCEL") == "1":
+            return False  # Never expose the trusted-local, shared workspace API on Vercel.
+        return self.uploads_enabled if self.uploads_enabled is not None else True
 
     @property
     def effective_sandbox_mode(self) -> bool:
@@ -158,6 +212,14 @@ class Settings(BaseSettings):
         if self.sandbox_mode is not None:
             return self.sandbox_mode
         return os.environ.get("VERCEL") == "1" and not self.effective_uploads_enabled
+
+    @property
+    def sandbox_storage_available(self) -> bool:
+        return os.environ.get("VERCEL") != "1" or self.durable_sandbox_configured
+
+    @property
+    def durable_sandbox_configured(self) -> bool:
+        return bool(self.sandbox_secret and self.sandbox_blob_token)
 
     @property
     def effective_storage_dir(self) -> Path:

@@ -12,7 +12,7 @@ Open the [live demo](https://agentic-rag-platform-zeta.vercel.app/) and choose *
 
 The answer is **$180 per seat per month with at least 100 seats**. Click the citation to see page 1 of the pricing PDF. HarborDesk is a fictional software company with five readable sources, including a contract addendum that changes the cancellation terms and a CSV you can ask the app to calculate from. [Browse the five sample documents](data/evaluation/harbordesk_pack/README.md).
 
-To try your own files, choose **Use my files in the sandbox**. The public sandbox accepts up to six files of 4 MiB each, expires after 15 minutes, and offers **Wipe**. Use non-sensitive files in the public sandbox and run the workspace locally for private data.
+To try your own files, choose **Use my files in the sandbox**. The public sandbox accepts up to six files of 4 MiB each, expires for app access after 15 minutes, and offers **Wipe**. Private Blob retention and deletion details are in the [deployment guide](docs/deployment.md#sandbox-limits--safeguards). Use non-sensitive files: questions and retrieved passages may be sent to the configured AI providers, including when running locally.
 
 ## Run locally
 
@@ -24,10 +24,12 @@ cd agentic-rag-platform
 uv sync --locked
 npm ci --prefix frontend
 npm run build --prefix frontend
+cp .env.example .env
+# Set a provider key in .env before starting.
 uv run uvicorn app:app --port 8000
 ```
 
-Open [localhost:8000](http://localhost:8000). A fresh checkout uses local search and source excerpts without API keys. Uploads and the workspace index live in `data/storage/` by default.
+Open [localhost:8000](http://localhost:8000). Configure at least one provider key (Gemini, Groq, or OpenRouter) in `.env`. Uploads and the workspace index live in `data/storage/` by default. The app reports an error if no model is available; it never substitutes a source excerpt for a live answer.
 
 PDFs with embedded text work with the included pypdf parser. Poppler is used when available. For advanced PDF parsing, install Docling with `uv sync --locked --extra ingest` and set `RAG_PDF_PARSER=docling`.
 
@@ -44,9 +46,9 @@ You can also choose **Load HarborDesk sample** in an empty workspace.
 
 The app parses uploaded files, splits their text into passages, and records where each passage came from. CSV uploads also provide rows for filtering and calculations.
 
-When you ask a question, the agent searches your selected scope and calls table tools as needed. The answer uses retrieved evidence, and the API streams its progress and sends the final answer with citations. React renders those citations as links to the evidence. When a language model contributes to an answer, its name appears below the response.
+When you ask a question, the agent searches your selected files using keyword and semantic retrieval, then calls table tools as needed. The bundled [Potion embedding model](src/agentic_rag/models/potion-base-2m/README.md) represents passages by meaning, so a question about cost can find a passage about expenses. The language model drafts a grounded answer; the API validates citations and streams the result. The UI shows the model that actually answered.
 
-The public HarborDesk workspace uses the same document index and answer path as uploads, with deterministic source excerpts and table tools. This lets anyone use the sample without consuming model quota. Local and sandbox workspaces can use the configured model.
+HarborDesk and uploaded workspaces use the same model-backed path. If Gemini is unavailable, the configured Groq and OpenRouter alternatives are tried. If none can produce a verified answer, the app reports an error rather than silently returning a static answer.
 
 Follow a request from [the React app](frontend/src/App.jsx) through [the FastAPI endpoints](src/agentic_rag/api.py) to [the workspace agent](src/agentic_rag/workspace_agent.py).
 
@@ -58,10 +60,13 @@ Once the local workflow works, copy [`.env.example`](.env.example) to `.env` if 
 
 | If you want to | Configure |
 | --- | --- |
-| Draft answers with a model | Set `RAG_LLM_PROVIDER=gemini` and `GEMINI_API_KEY`, or `RAG_LLM_PROVIDER=groq` and `GROQ_API_KEY`. Optionally set `RAG_GEMINI_MODEL` or `RAG_GROQ_MODEL`. |
-| Enable hybrid search | Run `uv sync --locked --extra retrieval`. Uses [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5), [`Qdrant/bm25`](https://huggingface.co/Qdrant/bm25), and optional [`BAAI/bge-reranker-base`](https://huggingface.co/BAAI/bge-reranker-base). Set `RAG_RETRIEVAL_MODE=hybrid` and `RAG_QDRANT_URL=http://127.0.0.1:6333`, then start Qdrant. |
+| Choose a model | `RAG_LLM_PROVIDER=auto` tries Gemini, Groq, then OpenRouter as configured. Add `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` in `.env`. Choose a specific primary with `RAG_LLM_PROVIDER=groq`, for example. |
+| Choose credential slot | Set `RAG_GEMINI_KEY_SLOT=2` and/or `RAG_GROQ_KEY_SLOT=2` to use configured `*_API_KEY_2` (or `*_API_KEY2`). Slots 1–3 are supported; slot 1 uses the original unnumbered key. Each provider uses just its selected credential, switching providers rather than rotating keys on rate limits. |
+| Enable external Qdrant hybrid search | Run `uv sync --locked --extra retrieval`. Uses [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5), [`Qdrant/bm25`](https://huggingface.co/Qdrant/bm25), and optional [`BAAI/bge-reranker-base`](https://huggingface.co/BAAI/bge-reranker-base). Set `RAG_RETRIEVAL_MODE=hybrid` and `RAG_QDRANT_URL=http://127.0.0.1:6333`, then start Qdrant. |
 | Use PostgreSQL for financial tables or chat history | Run `uv sync --locked --extra postgres`. Set `RAG_DATABASE_URL` for financial tables or `RAG_HISTORY_DATABASE_URL` to save conversations. Apply [`sql/schema.sql`](sql/schema.sql). |
 | Run the annual-report agent with LangGraph | Run `uv sync --locked --extra graph` and set `RAG_ORCHESTRATOR=langgraph`. |
+
+If you keep separate Gemini or Groq credentials, select the configured slot using `RAG_GEMINI_KEY_SLOT` or `RAG_GROQ_KEY_SLOT` (`1`, `2`, or `3`). Numbered keys accept either `KEY2` or `KEY_2`. The app respects provider rate limits and falls back to a different configured provider rather than cycling keys.
 
 For local PostgreSQL and Qdrant, set `LOCAL_POSTGRES_PASSWORD` in `.env` and run `docker compose up -d`. The [deployment guide](docs/deployment.md#full-stack) covers the full stack and hosting requirements. Keep private documents in a local workspace unless the host has authenticated access and durable storage.
 
@@ -77,4 +82,4 @@ npm test --prefix frontend
 uv run --no-sync python scripts/evaluate_multi_domain.py --output /tmp/multi-domain-eval.json
 ```
 
-The local suite covers 36 questions across operations, HR, legal documents, technical specifications, and inventory. EvalGate uses a separate 10-question HarborDesk smoke run for the public app, with automated fact, citation, retrieval, tool, and abstention checks. The Microsoft filing benchmark remains available for historical comparison. [Read the results and reproduction steps](docs/evaluation.md).
+The local suite covers 36 questions across operations, HR, legal documents, technical specifications, and inventory. Its deterministic runs test retrieval, tools and citation logic without spending provider quota; they are not live LLM scores. [EvalGate](https://github.com/getdownandcode/evalgate) separately tests live responses, supports any workspace with custom questions, and measures factual accuracy only where expected evidence and answers are supplied. The Microsoft filing benchmark remains available for historical comparison. [Read the results and reproduction steps](docs/evaluation.md).

@@ -4,25 +4,28 @@
 
 The existing Vercel Hobby project serves the React UI and FastAPI from one origin. It exposes two experiences:
 
-- **HarborDesk sample (`sample`):** Read-only PDF, DOCX, Markdown, TXT, and CSV files served through the generic workspace API. Answers use deterministic excerpts and table tools and consume no model quota. Uploads, retries, and deletes are disabled for this workspace.
-- **Temporary sandbox (`sb-<id>`):** Enabled by default when `VERCEL=1` and `RAG_UPLOADS_ENABLED` is not true (`RAG_SANDBOX_MODE`). Each visitor receives an HMAC-SHA256-signed `HttpOnly`, `SameSite=Lax` cookie (`rag_sandbox_sid`, `Secure` on HTTPS) isolating their ephemeral workspace under `/tmp/agentic-rag-storage`.
+- **HarborDesk sample (`sample`):** Read-only PDF, DOCX, Markdown, TXT, and CSV files served through the generic workspace API. Answers use semantic retrieval, table tools and the configured live LLM; model or citation-verification failures surface as errors. Uploads, retries, and deletes are disabled for this workspace.
+- **Temporary sandbox (`sb-<id>`):** Enabled by default when `VERCEL=1` and `RAG_UPLOADS_ENABLED` is not true (`RAG_SANDBOX_MODE`). Each visitor receives an HMAC-SHA256-signed `HttpOnly`, `SameSite=Lax` cookie (`rag_sandbox_sid`, `Secure` on HTTPS) isolating their workspace. Hosted request-local SQLite and originals are restored from private Vercel Blob snapshots; conditional writes fence concurrent mutations.
 
 ### Sandbox limits & safeguards
 
 | Setting | Env variable | Default |
 | --- | --- | --- |
-| Sandbox TTL | `RAG_SANDBOX_TTL_SECONDS` | `900` (15 minutes, auto-purged on requests) |
+| Sandbox TTL | `RAG_SANDBOX_TTL_SECONDS` | `900` (15 minutes of application access) |
 | Max documents per session | `RAG_SANDBOX_MAX_DOCS` | `6` |
 | Max upload size | `RAG_SANDBOX_MAX_UPLOAD_BYTES` | `4194304` (4 MiB, under Vercel's request limit) |
 | Upload rate limit | `RAG_SANDBOX_UPLOADS_PER_WINDOW` | `10` per 15 min per IP hash & session |
 | Chat rate limit | `RAG_SANDBOX_CHATS_PER_WINDOW` | `60` per 15 min per IP hash & session (HTTP `429` includes `Retry-After`) |
-| Cookie signing secret | `RAG_SANDBOX_SECRET` | Random per process if unset (set a 32-byte secret in Vercel Production so cookies validate across instances) |
+| Shared demo chat allowance | `RAG_SANDBOX_CHATS_PER_DAY` | `10` per UTC day |
+| Shared model request allowance | `RAG_SANDBOX_MODEL_ATTEMPTS_PER_DAY` | `35` upstream HTTP attempts per UTC day |
+| Shared upload allowance | `RAG_SANDBOX_UPLOADS_PER_DAY` | `8` per UTC day |
+| Cookie signing secret | `RAG_SANDBOX_SECRET` | Require a stable secret in Vercel Production; use a random secret of at least 32 bytes |
 
 Because serverless background threads pause after the response finishes, sandbox uploads and retries index synchronously (`run_sync=True`). Visitors can wipe their sandbox immediately via **Wipe** in the Document Library (`POST /api/sandbox/reset`). Raw client IPs are never stored—rate-limit buckets use an HMAC-SHA256 hash keyed with `RAG_SANDBOX_SECRET`.
 
-Storage on `/tmp` is ephemeral across cold starts and serverless instances, so **do not upload confidential or sensitive files to the public demo**. To return the public deployment to strict read-only mode, set both `RAG_UPLOADS_ENABLED=false` and `RAG_SANDBOX_MODE=false`.
+Hosted storage and daily quota counters require the existing private Blob store (`BLOB_READ_WRITE_TOKEN`); chat fails closed if it cannot reserve quota. The app denies access after the 15-minute session window. Blob expiry schedules physical deletion after one full day, rounded to UTC midnight, with cleanup during the following day. Wipe immediately blocks access and replaces the snapshot with a content-free tombstone; it does not guarantee instant underlying storage reclamation. **Do not upload confidential or sensitive files to the public demo**: the configured AI providers receive questions and retrieved passages. To return the public deployment to strict read-only mode, set both `RAG_UPLOADS_ENABLED=false` and `RAG_SANDBOX_MODE=false`; live sample chat still requires the shared quota store. Daily allowances bound traffic, not provider billing: use free-only provider credentials and the hosting plan’s own usage limits.
 
-Verify the public release with `GET /health`, `GET /api/config` (`sandbox_mode: true`), and `GET /api/workspaces` (returns `sample` and `sb-...` with `Set-Cookie: rag_sandbox_sid=...`). Confirm a sample question and citation work, `POST /api/workspaces/sample/documents` returns HTTP 403, uploading a small file into your `sb-...` indexes synchronously to `ready`, a second visitor cookie jar gets HTTP 404 on that workspace, and `POST /api/sandbox/reset` wipes it cleanly. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
+Verify the public release with `GET /health`, `GET /api/config` (`sandbox_mode: true`), and `GET /api/workspaces` (returns `sample` and `sb-...` with `Set-Cookie: rag_sandbox_sid=...`). Confirm a sample question and citation work, `POST /api/workspaces/sample/documents` returns HTTP 403, uploading a small file into your `sb-...` indexes synchronously to `ready`, a second visitor cookie jar gets HTTP 404 on that workspace, and `POST /api/sandbox/reset` denies subsequent file access. Verify an answer event contains `answer_provider` and `answer_model`, rather than relying on the configured primary in `/api/config`. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
 
 Deploy to the existing Vercel project (`agentic-rag-platform`, scope `getdownandcodes-projects`) from a `git archive HEAD` with the Vercel CLI. This keeps local `.env` files and workspace uploads out of the deployment.
 
