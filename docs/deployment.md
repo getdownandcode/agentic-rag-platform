@@ -15,7 +15,7 @@ The existing Vercel Hobby project serves the React UI and FastAPI from one origi
 | Max documents per session | `RAG_SANDBOX_MAX_DOCS` | `6` |
 | Max upload size | `RAG_SANDBOX_MAX_UPLOAD_BYTES` | `4194304` (4 MiB, under Vercel's request limit) |
 | Upload rate limit | `RAG_SANDBOX_UPLOADS_PER_WINDOW` | `10` per 15 min per IP hash & session |
-| Chat rate limit | `RAG_SANDBOX_CHATS_PER_WINDOW` | `25` per 15 min per IP hash & session |
+| Chat rate limit | `RAG_SANDBOX_CHATS_PER_WINDOW` | `60` per 15 min per IP hash & session |
 | Cookie signing secret | `RAG_SANDBOX_SECRET` | Random per process if unset (set a 32-byte secret in Vercel Production so cookies validate across instances) |
 
 Because serverless background threads pause after the response finishes, sandbox uploads and retries index synchronously (`run_sync=True`). Visitors can wipe their sandbox immediately via **Wipe** in the Document Library (`POST /api/sandbox/reset`). Raw client IPs are never stored—rate-limit buckets use an HMAC-SHA256 hash keyed with `RAG_SANDBOX_SECRET`.

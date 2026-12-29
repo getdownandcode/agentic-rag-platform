@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     sandbox_max_docs: int = Field(default=6, ge=1, le=50)
     sandbox_max_upload_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
     sandbox_uploads_per_window: int = Field(default=10, ge=1, le=200)
-    sandbox_chats_per_window: int = Field(default=25, ge=1, le=500)
+    sandbox_chats_per_window: int = Field(default=60, ge=1, le=500)
 
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
     llm_provider: LLMProviderName = "none"

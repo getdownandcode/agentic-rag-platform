@@ -376,3 +376,72 @@ def test_agent_falls_back_to_deterministic_on_provider_error(tmp_path: Path) -> 
     assert result.answer_model is None
     assert len(result.citations) == 3
     assert "abstaining" not in result.answer.lower()
+
+
+def test_agent_runs_search_fallback_and_preserves_computed_draft_answer(tmp_path: Path) -> None:
+    csv_path = _make_demo_csv(tmp_path)
+    cash_hit = FakeHit(
+        company="Northstar Components",
+        year=2025,
+        page=52,
+        title="Northstar FY25 Cash Flow",
+        text=(
+            "Northstar reported $136,162 million in net operating cash flow and "
+            "$64,551 million in cash additions to property and equipment for FY25."
+        ),
+        url="/demo/fy25.pdf#page=52",
+        score=0.95,
+    )
+    searcher = FakeSearcher([cash_hit])
+    repo = CsvFinancialRepository(csv_path)
+    provider = FakeProvider(
+        [
+            # Planner mistakenly skips search_documents and only calls query_financials
+            {
+                "action": "query_financials",
+                "company": "Northstar Components",
+                "years": [2025],
+            },
+            {"action": "answer"},
+            {
+                "answer": (
+                    "Net operating cash flow minus property additions was "
+                    "$71,611 million ($136,162 - $64,551) [doc-1]."
+                ),
+                "citations": [
+                    {
+                        "evidence_id": "doc-1",
+                        "quote": (
+                            "Northstar reported $136,162 million in net operating cash flow and "
+                            "$64,551 million in cash additions to property and equipment for FY25."
+                        ),
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4, max_tool_calls=6)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=searcher,
+        finance_repo=repo,
+        provider=provider,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "Using FY25 cash flow, calculate net operating cash flow minus "
+                    "cash additions to property and equipment."
+                ),
+                company="Northstar Components",
+                year=2025,
+            )
+        )
+    )
+    assert any(t.name == "search_documents" for t in result.tools)
+    assert "$71,611 million" in result.answer
+    assert "[1]" in result.answer
+    assert len(result.citations) == 1
+    assert result.citations[0].page == 52
