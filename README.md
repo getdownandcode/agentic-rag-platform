@@ -6,10 +6,13 @@ Upload documents, ask a question, and open the citation to check the answer. The
 
 ## Try the demo
 
-Open the [live demo](https://agentic-rag-platform-zeta.vercel.app/) and try one of two modes:
+Open the [live demo](https://agentic-rag-platform-zeta.vercel.app/) and choose **Find Enterprise pricing and seat minimum**, or ask this question.
 
-- **Microsoft 10-K sample** (read-only) — ask *"How did Microsoft’s consolidated operating margin change from FY24 to FY25?"* to see **44.64% → 45.62%** with clickable citations to the underlying PDF pages. [See the source filings](docs/corpus.md).
-- **Your own files (15-min private sandbox)** — upload PDF, DOCX, Markdown, TXT, or CSV files into an isolated temporary session (up to **6 files**, **4 MB** each, rate-limited, wiped automatically after 15 minutes or anytime with **Wipe**). Do not upload confidential documents to the public demo.
+> How much does the HarborDesk Enterprise Plan cost per seat per month, and what is the minimum seat count?
+
+The answer is **$180 per seat per month with at least 100 seats**. Click the citation to see page 1 of the pricing PDF. HarborDesk is a fictional software company with five readable sources, including a contract addendum that changes the cancellation terms and a CSV you can ask the app to calculate from. [Browse the five sample documents](data/evaluation/harbordesk_pack/README.md).
+
+To try your own files, choose **Use my files in the sandbox**. The public sandbox accepts up to six files of 4 MiB each, expires after 15 minutes, and offers **Wipe**. Use non-sensitive files in the public sandbox and run the workspace locally for private data.
 
 ## Run locally
 
@@ -26,7 +29,7 @@ uv run uvicorn app:app --port 8000
 
 Open [localhost:8000](http://localhost:8000). A fresh checkout uses local search and source excerpts without API keys. Uploads and the workspace index live in `data/storage/` by default.
 
-For PDF uploads, install Poppler so `pdftotext` is on your PATH, or install Docling with `uv sync --locked --extra ingest`.
+PDFs with embedded text work with the included pypdf parser. Poppler is used when available. For advanced PDF parsing, install Docling with `uv sync --locked --extra ingest` and set `RAG_PDF_PARSER=docling`.
 
 ## Ask your own documents
 
@@ -35,13 +38,15 @@ For PDF uploads, install Poppler so `pdftotext` is on your PATH, or install Docl
 3. Ask a question you can verify, such as “What are the cancellation terms? Cite the relevant section.”
 4. Click an inline citation to see the excerpt and open the source at the referenced location.
 
-You can also choose **Load sample collection** in an empty workspace to try the Microsoft example locally.
+You can also choose **Load HarborDesk sample** in an empty workspace.
 
 ## Understand the pipeline
 
 The app parses uploaded files, splits their text into passages, and records where each passage came from. CSV uploads also provide rows for filtering and calculations.
 
 When you ask a question, the agent searches your selected scope and calls table tools as needed. The answer uses retrieved evidence, and the API streams its progress and sends the final answer with citations. React renders those citations as links to the evidence. When a language model contributes to an answer, its name appears below the response.
+
+The public HarborDesk workspace uses the same document index and answer path as uploads, with deterministic source excerpts and table tools. This lets anyone use the sample without consuming model quota. Local and sandbox workspaces can use the configured model.
 
 Follow a request from [the React app](frontend/src/App.jsx) through [the FastAPI endpoints](src/agentic_rag/api.py) to [the workspace agent](src/agentic_rag/workspace_agent.py).
 
@@ -72,4 +77,4 @@ npm test --prefix frontend
 uv run --no-sync python scripts/evaluate_multi_domain.py --output /tmp/multi-domain-eval.json
 ```
 
-The regression suite tests **9 files and 36 questions** across operations/HR, a legal contract with a conflicting amendment, an IoT technical spec, and a noisy clinic inventory CSV (`36/36` passed in deterministic mode: `29/29` source accuracy, `76/76` facts, `4/4` contradictions, `0/7` false answers, `0` prompt-injection leaks). The separate benchmark tests **22 labeled questions** from Microsoft’s real FY24/FY25 10-Ks. [Read both benchmark reports, limitations, and reproduction steps](docs/evaluation.md).
+The local suite covers 36 questions across operations, HR, legal documents, technical specifications, and inventory. EvalGate uses a separate 10-question HarborDesk smoke run for the public app, with automated fact, citation, retrieval, tool, and abstention checks. The Microsoft filing benchmark remains available for historical comparison. [Read the results and reproduction steps](docs/evaluation.md).

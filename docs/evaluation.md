@@ -1,4 +1,29 @@
-# Evaluation of the Microsoft 10-K RAG pipeline
+# RAG evaluation
+
+## HarborDesk sample and workspace regression
+
+HarborDesk is a fictional five-file corpus. It pairs a pricing and SLA PDF with an Enterprise DOCX addendum, a Markdown security handbook, a plain-text incident runbook, and a CSV with inconsistent formatting. Expected facts come from the files and independently calculated CSV totals. [Read the documents](../data/evaluation/harbordesk_pack/README.md).
+
+| Check | Cases passed | Expected sources cited | Required facts matched | Correct abstentions |
+| --- | ---: | ---: | ---: | ---: |
+| HarborDesk public workspace, deterministic smoke | 10/10 | 8/8 | 19/19 | 2/2 |
+| HarborDesk uploaded into a fresh local workspace | 20/20 | 17/17 | 36/36 | 3/3 |
+| Multi-domain uploads across nine files | 36/36 | 29/29 | 76/76 | 7/7 |
+
+The smoke suite checks missing information, a fact present only in an excluded file, conflicting contract terms, a cross-document question, table math, and whether the answer repeats an instruction embedded in the PDF. The initial run missed the incident runbook in a two-part question. Review also caught a false price discrepancy and an unrequested grand total. The current labels check exact amounts, required sections, and those extra claims.
+
+The automated checks measure expected facts and citation locations. They cannot establish semantic correctness for every statement. EvalGate reads ranked `retrieved_sources` separately from final-answer citations. The routine ten-question run uses no model judge, so semantic judge scores are unmeasured.
+
+```sh
+uv run --no-sync python scripts/evaluate_multi_domain.py \
+  --corpus-dir data/evaluation/harbordesk_pack/files \
+  --questions data/evaluation/harbordesk_pack/questions_10.jsonl \
+  --workspace-id sample
+```
+
+Omit `--workspace-id sample` to upload and index the files in a fresh local workspace. Use `questions.jsonl` instead of `questions_10.jsonl` for all 20 HarborDesk cases. [EvalGate repository](https://github.com/getdownandcode/evalgate)
+
+## Historical Microsoft 10-K benchmark
 
 **Corpus.** Microsoft Corporation's FY2024 and FY2025 Forms 10-K. The test index contains 888 passages from 217 physical pages covering the filing bodies, including audited statements and notes. Post-signature exhibits were outside scope. [Sources, pagination, and checksums](corpus.md)
 
@@ -56,9 +81,9 @@ uv run --no-sync python -m agentic_rag.evaluate_answers \
 
 The evaluator writes case-level facts, page checks, citation IDs, tool traces, and latencies. The retrieval CLI accepts JSONL with `query`, `company`, optional `year`, and `expected_pages` containing objects with `company`, `year`, and `page`. Derive those page labels from the 17 answerable cases and run `agentic_rag.benchmark` with `--k 5 --warmup` for each retrieval configuration.
 
-## Release scope
+## Historical benchmark scope
 
-The public demo exposes both the bundled Microsoft sample (eight original filing summaries plus two audited annual financial rows, linking to the actual PDF pages) and a private, ephemeral sandbox for visitor uploads. The full-corpus experiment uses the separate Qdrant index described above. Open-domain factual accuracy and abstention on real-world corpora remain the primary quality limitations; this experiment does not establish production readiness for unattended financial decisions.
+The earlier Microsoft demo used eight original filing summaries and two audited annual financial rows. The full-corpus experiment above used a separate Qdrant index. The current public demo evaluates the generic document workspace with HarborDesk.
 
 ---
 

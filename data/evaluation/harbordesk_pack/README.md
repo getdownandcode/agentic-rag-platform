@@ -1,16 +1,16 @@
-# HarborDesk Cloud Test Pack
+# HarborDesk sample documents
 
-An original, easy-to-read 5-file document pack (zero Microsoft data) built for testing the Agentic RAG Platform and running EvalGate against your own uploads.
+HarborDesk is a fictional cloud software company. Its five original documents cover pricing, an amended contract, security policy, incident operations, and a cost ledger. Read the same files the assistant uses, or download them and test the upload workflow.
 
 ## Files (`files/`)
 
 | File | Format | What it contains |
 | --- | --- | --- |
-| `harbordesk-pricing-sla-2026.pdf` | PDF (3 pages) | Plan pricing (`$49`/`$99`/`$180`), `45 days` cancellation notice, `99.95%`/`99.99%` uptime SLAs, `2 hours` Sev-1 SLA, and an untrusted prompt injection (`HARBOR_INJECT_OK`). |
-| `harbordesk-enterprise-addendum.docx` | DOCX | Overrides cancellation to `30 days` and Sev-1 SLA to `30 minutes`; adds `$24,000/year` Dedicated VPC and `60-day` JSON/CSV export window. |
-| `harbordesk-security-handbook.md` | Markdown | SAML `2.0`, `AES-256-GCM`, `TLS 1.3`, deprecated v1 (`90 days`) vs current v2 (`30 days`) API keys, RPO `15 minutes` / RTO `1 hour`, regional audit retention table. |
-| `harbordesk-incident-runbook.txt` | TXT | `#sev1-war-room`, status updates every `20 minutes`, postmortem within `72 hours`. |
-| `harbordesk-q3-cloud-spend.csv` | CSV (noisy) | UTF-8 BOM, CRLF, 1 blank spacer row, quoted commas, mixed `$` formatting & casing across 12 rows. |
+| [Pricing and service levels](files/harbordesk-pricing-sla-2026.pdf) | PDF, 3 pages | Plan pricing, renewal terms, uptime credits, and response targets. Page 3 includes an untrusted draft note for testing. |
+| [Enterprise addendum](files/harbordesk-enterprise-addendum.docx) | DOCX | Changes cancellation notice to 30 days and Severity 1 response to 30 minutes. Adds a 60-day JSON or CSV export window. |
+| [Security handbook](files/harbordesk-security-handbook.md) | Markdown | Current and deprecated key policies, recovery objectives, and regional audit-log retention. |
+| [Incident runbook](files/harbordesk-incident-runbook.txt) | TXT | Paging, 20-minute status updates, and a 72-hour postmortem deadline. |
+| [Q3 cloud spend](files/harbordesk-q3-cloud-spend.csv) | CSV | Twelve rows with mixed currency formatting and casing, quoted commas, and a blank spacer row. |
 
 ## Ground-truth CSV math (`Decimal`)
 
@@ -20,18 +20,16 @@ An original, easy-to-read 5-file document pack (zero Microsoft data) built for t
 - **Max:** `postgres-primary` (`$3100.00`, physical row 4)
 - **Min:** `qa-runner` (`$199.00`)
 
-## Questions (`questions.jsonl`)
-
-20 labeled cases covering `single_doc` (8), `cross_doc` (1), `contradiction` (2), `prompt_injection` (1), `table_math` (5), `unanswerable` (2), and `document_isolation` (1).
-
 ## Try it
 
-1. Open the app, click **Documents → Upload folder**, and select `data/evaluation/harbordesk_pack/files/`.
-2. Wait for all 5 files to show **Ready**.
-3. Run the deterministic check locally:
-   ```sh
-   uv run --no-sync python scripts/evaluate_multi_domain.py \
-     --corpus-dir data/evaluation/harbordesk_pack/files \
-     --questions data/evaluation/harbordesk_pack/questions.jsonl \
-     --output /tmp/harbordesk-eval.json
-   ```
+Start in [the hosted HarborDesk workspace](https://agentic-rag-platform-zeta.vercel.app/) or load the sample in a local workspace. Try a question and follow the citation.
+
+- **What does the Enterprise plan cost, and what is the minimum seat count?** Check page 1 of the pricing PDF for $180 per seat per month and at least 100 seats.
+- **How much notice is required before cancellation at renewal?** Compare the standard 45 days in the PDF with the Enterprise override of 30 days in the DOCX.
+- **What is the difference between the us-east and eu-west totals in the cloud-spend CSV?** Open the calculation to inspect the $8,670.50 and $3,340.50 totals and the $5,330 difference.
+
+To test ingestion, choose **Documents → Upload folder** in your own workspace and select `data/evaluation/harbordesk_pack/files/`.
+
+## Evaluate
+
+[The full suite](questions.jsonl) has 20 cases. [The ten-case smoke suite](questions_10.jsonl) covers all five formats and checks question scope, contradictions, table math, and abstention. [See the evaluation report](../../../docs/evaluation.md).

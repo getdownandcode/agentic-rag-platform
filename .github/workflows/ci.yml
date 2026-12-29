@@ -25,6 +25,12 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest
       - run: uv run --no-sync python scripts/evaluate_multi_domain.py
+      - name: Evaluate the public sample without model calls
+        run: |
+          uv run --no-sync python scripts/evaluate_multi_domain.py \
+            --corpus-dir data/evaluation/harbordesk_pack/files \
+            --questions data/evaluation/harbordesk_pack/questions_10.jsonl \
+            --workspace-id sample
   frontend:
     runs-on: ubuntu-latest
     defaults:

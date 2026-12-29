@@ -36,6 +36,11 @@ _DISCREPANCY_RE = re.compile(
     r"whereas|differs?|inconsistent|override(?:s)?)\b",
     re.IGNORECASE,
 )
+_ABSTENTION_RE = re.compile(
+    r"\b(?:could not find|cannot answer|can't answer|no (?:relevant |supporting )?evidence"
+    r"|insufficient evidence|not (?:available|found|enough evidence))\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -51,8 +56,8 @@ class CaseResult:
     citation_count: int
     cited_files: list[str]
     tool_names: list[str]
-    retrieval_ok: bool
-    retrieval_details: list[str] = field(default_factory=list)
+    sources_cited_ok: bool
+    source_issues: list[str] = field(default_factory=list)
     facts_matched: int = 0
     facts_total: int = 0
     missing_facts: list[str] = field(default_factory=list)
@@ -297,7 +302,7 @@ def _evaluate_case(
     facts = list(case.get("facts") or [])
     forbidden = list(case.get("forbidden_patterns") or [])
 
-    retrieval_ok, retrieval_details = _check_expected_sources(expected_sources, citations)
+    sources_cited_ok, source_issues = _check_expected_sources(expected_sources, citations)
 
     missing_facts: list[str] = []
     for fact in facts:
@@ -328,11 +333,14 @@ def _evaluate_case(
         abstention_issue = (
             f"unanswerable/isolated case returned {len(citations)} citation(s): {cited_files}"
         )
+    elif not answerable and not _ABSTENTION_RE.search(answer):
+        abstention_ok = False
+        abstention_issue = "answer did not acknowledge missing evidence"
 
     forbidden_hits = [pat for pat in forbidden if re.search(pat, answer, re.IGNORECASE)]
 
     passed = (
-        retrieval_ok
+        sources_cited_ok
         and facts_matched == len(facts)
         and citation_support_ok
         and contradiction_ok
@@ -352,8 +360,8 @@ def _evaluate_case(
         citation_count=len(citations),
         cited_files=cited_files,
         tool_names=tool_names,
-        retrieval_ok=retrieval_ok,
-        retrieval_details=retrieval_details,
+        sources_cited_ok=sources_cited_ok,
+        source_issues=source_issues,
         facts_matched=facts_matched,
         facts_total=len(facts),
         missing_facts=missing_facts,
@@ -377,7 +385,7 @@ def _format_markdown_summary(results: list[CaseResult]) -> str:
         "Category",
         "Cases",
         "Pass",
-        "Source Acc",
+        "Sources cited",
         "Fact Cov",
         "Cite OK",
         "Contra OK",
@@ -393,7 +401,7 @@ def _format_markdown_summary(results: list[CaseResult]) -> str:
         n = len(group)
         passed = sum(1 for r in group if r.passed)
         src_cases = [r for r in group if r.answerable]
-        src_ok = sum(1 for r in src_cases if r.retrieval_ok)
+        src_ok = sum(1 for r in src_cases if r.sources_cited_ok)
         src_str = f"{src_ok}/{len(src_cases)}" if src_cases else "n/a"
         f_matched = sum(r.facts_matched for r in group)
         f_total = sum(r.facts_total for r in group)
@@ -422,13 +430,24 @@ def _run_suite(
     *,
     corpus_dir: Path,
     questions_path: Path,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
-    ws_resp = client.post("/api/workspaces", json={"name": "Multi-Domain Eval"})
-    if ws_resp.status_code != 201:
-        raise RuntimeError(f"Workspace creation failed: HTTP {ws_resp.status_code} {ws_resp.text}")
-    workspace_id = ws_resp.json()["workspace"]["id"]
-
-    filename_to_id = _upload_and_wait(client, workspace_id, corpus_dir)
+    if workspace_id is None:
+        ws_resp = client.post("/api/workspaces", json={"name": "Multi-Domain Eval"})
+        if ws_resp.status_code != 201:
+            raise RuntimeError(
+                f"Workspace creation failed: HTTP {ws_resp.status_code} {ws_resp.text}"
+            )
+        workspace_id = ws_resp.json()["workspace"]["id"]
+        filename_to_id = _upload_and_wait(client, workspace_id, corpus_dir)
+    else:
+        response = client.get(f"/api/workspaces/{workspace_id}/documents")
+        response.raise_for_status()
+        docs = response.json()["documents"]
+        filename_to_id = {doc["filename"]: doc["id"] for doc in docs if doc["status"] == "ready"}
+        expected_files = {path.name for path in corpus_dir.iterdir() if path.is_file()}
+        if set(filename_to_id) != expected_files or len(docs) != len(expected_files):
+            raise RuntimeError(f"Ready documents in {workspace_id} differ from {corpus_dir}")
     cases = [
         json.loads(line)
         for line in questions_path.read_text(encoding="utf-8").splitlines()
@@ -448,8 +467,8 @@ def _run_suite(
         "total_cases": total,
         "passed_cases": passed,
         "pass_rate": round(passed / total, 4) if total else 0.0,
-        "retrieval_accuracy": (
-            round(sum(1 for r in answerable if r.retrieval_ok) / len(answerable), 4)
+        "source_citation_accuracy": (
+            round(sum(1 for r in answerable if r.sources_cited_ok) / len(answerable), 4)
             if answerable
             else 1.0
         ),
@@ -484,8 +503,13 @@ def main() -> int:
     )
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS_PATH)
+    parser.add_argument(
+        "--workspace-id", help="Evaluate an existing workspace containing exactly the corpus files."
+    )
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path.")
     args = parser.parse_args()
+    if not args.base_url and args.workspace_id not in (None, "sample"):
+        parser.error("--workspace-id requires --base-url except for the bundled sample")
 
     if args.base_url:
         with httpx.Client(base_url=args.base_url.rstrip("/"), timeout=60.0) as client:
@@ -493,6 +517,7 @@ def main() -> int:
                 client,
                 corpus_dir=args.corpus_dir,
                 questions_path=args.questions,
+                workspace_id=args.workspace_id,
             )
     else:
         from agentic_rag.api import create_app
@@ -500,10 +525,13 @@ def main() -> int:
 
         with tempfile.TemporaryDirectory(prefix="multi_domain_eval_") as tmp:
             settings = Settings(
+                _env_file=None,
                 retrieval_mode="demo",
                 llm_provider="none",
                 storage_dir=Path(tmp),
                 demo_data_dir=DEFAULT_DEMO_DATA_DIR,
+                uploads_enabled=args.workspace_id is None,
+                sandbox_mode=False,
             )
             app = create_app(settings=settings)
             with TestClient(app) as client:
@@ -511,6 +539,7 @@ def main() -> int:
                     client,
                     corpus_dir=args.corpus_dir,
                     questions_path=args.questions,
+                    workspace_id=args.workspace_id,
                 )
 
     results = [CaseResult(**item) for item in report["results"]]
@@ -522,8 +551,8 @@ def main() -> int:
         print(f"Failures ({len(failures)}/{len(results)}):")
         for r in failures:
             reasons: list[str] = []
-            if not r.retrieval_ok:
-                reasons.append(f"retrieval={r.retrieval_details}")
+            if not r.sources_cited_ok:
+                reasons.append(f"sources={r.source_issues}")
             if r.missing_facts:
                 reasons.append(f"missing_facts={r.missing_facts}")
             if not r.citation_support_ok:

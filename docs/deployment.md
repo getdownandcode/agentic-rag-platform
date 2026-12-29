@@ -4,7 +4,7 @@
 
 The existing Vercel Hobby project serves the React UI and FastAPI from one origin. It exposes two experiences:
 
-- **Microsoft 10-K sample (`sample`):** Read-only bundled collection linking to real PDF pages (`POST` uploads, retries, and deletes return HTTP 403).
+- **HarborDesk sample (`sample`):** Read-only PDF, DOCX, Markdown, TXT, and CSV files served through the generic workspace API. Answers use deterministic excerpts and table tools and consume no model quota. Uploads, retries, and deletes are disabled for this workspace.
 - **Temporary sandbox (`sb-<id>`):** Enabled by default when `VERCEL=1` and `RAG_UPLOADS_ENABLED` is not true (`RAG_SANDBOX_MODE`). Each visitor receives an HMAC-SHA256-signed `HttpOnly`, `SameSite=Lax` cookie (`rag_sandbox_sid`, `Secure` on HTTPS) isolating their ephemeral workspace under `/tmp/agentic-rag-storage`.
 
 ### Sandbox limits & safeguards
@@ -24,7 +24,7 @@ Storage on `/tmp` is ephemeral across cold starts and serverless instances, so *
 
 Verify the public release with `GET /health`, `GET /api/config` (`sandbox_mode: true`), and `GET /api/workspaces` (returns `sample` and `sb-...` with `Set-Cookie: rag_sandbox_sid=...`). Confirm a sample question and citation work, `POST /api/workspaces/sample/documents` returns HTTP 403, uploading a small file into your `sb-...` indexes synchronously to `ready`, a second visitor cookie jar gets HTTP 404 on that workspace, and `POST /api/sandbox/reset` wipes it cleanly. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
 
-Note: Deploy to the existing Vercel project (`agentic-rag-platform`, scope `getdownandcodes-projects`) via `git archive HEAD` + Vercel CLI so local `.env` files stay out of the bundle; remove any `.env.local` created by `vercel link` before running `vercel deploy --prod`.
+Deploy to the existing Vercel project (`agentic-rag-platform`, scope `getdownandcodes-projects`) from a `git archive HEAD` with the Vercel CLI. This keeps local `.env` files and workspace uploads out of the deployment.
 
 Vercel Hobby includes 100 GB of fast data transfer and 1 million CDN requests per month. Usage can pause when an allowance is exhausted. See [Vercel Hobby](https://vercel.com/docs/plans/hobby) and [FastAPI on Vercel](https://vercel.com/docs/frameworks/backend/fastapi).
 

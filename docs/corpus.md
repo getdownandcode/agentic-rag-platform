@@ -1,6 +1,6 @@
 # Microsoft 10-K corpus and labels
 
-The public app covers Microsoft Corporation's FY2024 and FY2025 reports. Its bundled snapshot contains eight original filing summaries and two audited income statement rows. Each note or row points to its page in a public PDF. The repository links to the PDFs and stores the derived summary data.
+The historical annual-report benchmark covers Microsoft Corporation's FY2024 and FY2025 reports. Its bundled snapshot contains eight original filing summaries and two audited income statement rows. Each note or row points to its page in a public PDF. The current public app uses the [HarborDesk document workspace](../data/evaluation/harbordesk_pack/README.md).
 
 | Filing | Issuer filing | Indexed PDF edition | Physical income statement page | Local indexed span |
 | --- | --- | --- | ---: | --- |
