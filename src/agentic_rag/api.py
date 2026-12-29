@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
@@ -351,6 +352,12 @@ def _build_document_preview(
     }
 
 
+def deployment_revision() -> str | None:
+    """Public, non-sensitive identity for automated deployment verification."""
+    candidate = os.getenv("VERCEL_GIT_COMMIT_SHA") or os.getenv("RAG_RELEASE_REVISION") or ""
+    return candidate if re.fullmatch(r"[a-f0-9]{40}", candidate) else None
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -551,6 +558,7 @@ def create_app(
         cfg: Settings = fastapi_app.state.settings
         sandbox_active = _is_sandbox_mode(cfg)
         return {
+            "deployment_revision": deployment_revision(),
             "uploads_enabled": cfg.effective_uploads_enabled,
             "sandbox_mode": sandbox_active,
             "allow_uploads": cfg.effective_uploads_enabled or sandbox_active,

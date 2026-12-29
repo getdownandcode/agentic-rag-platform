@@ -31,6 +31,58 @@ jobs:
             --corpus-dir data/evaluation/harbordesk_pack/files \
             --questions data/evaluation/harbordesk_pack/questions_10.jsonl \
             --workspace-id sample
+  evalgate-offline:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rag
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: getdownandcode/evalgate
+          ref: 5d384f5e098a1f25e3768dc73fbf433838edfc47
+          path: evalgate
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.23'
+          enable-cache: true
+          cache-dependency-glob: rag/uv.lock
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: uv sync --locked --extra retrieval --extra graph
+      - name: Run the actual current revision with LLMs disabled
+        env:
+          PYTHONPATH: ${{ github.workspace }}/evalgate/src
+          DATABASE_URL: ''
+          LANGFUSE_PUBLIC_KEY: ''
+          LANGFUSE_SECRET_KEY: ''
+        run: |
+          set -euo pipefail
+          set +e
+          uv run --no-sync python "$GITHUB_WORKSPACE/evalgate/scripts/evaluate_local_rag.py" \
+            --rag-root "$GITHUB_WORKSPACE/rag" \
+            --output "$GITHUB_WORKSPACE/evalgate-report.json"
+          result=$?
+          set -e
+          if [ "$result" -gt 1 ] || [ ! -f "$GITHUB_WORKSPACE/evalgate-report.json" ]; then
+            echo "EvalGate runner failed before producing a comparable report."
+            exit 1
+          fi
+          uv run --no-sync python scripts/check_evalgate_regression.py \
+            --baseline "$GITHUB_WORKSPACE/evalgate/web/public/data/run_20261229-234353-8842a2.json" \
+            --report "$GITHUB_WORKSPACE/evalgate-report.json" | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evalgate-offline-current-revision
+          path: evalgate-report.json
+          if-no-files-found: warn
   frontend:
     runs-on: ubuntu-latest
     defaults:

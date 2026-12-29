@@ -9,7 +9,11 @@ from agentic_rag.samples import build_harbordesk_sample_store
 from agentic_rag.semantic_vectors import MODEL
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent
-from agentic_rag.workspace_retrieval import WorkspaceSearcher, split_search_clauses
+from agentic_rag.workspace_retrieval import (
+    WorkspaceSearcher,
+    _focused_topic_query,
+    split_search_clauses,
+)
 from agentic_rag.workspace_store import StoredChunkInput, WorkspaceStore
 
 
@@ -197,3 +201,66 @@ def test_query_expansion_protects_grouped_values_and_limits_fanout():
     assert split_search_clauses(comparison) == [comparison]
     assert split_search_clauses("price and password recovery") == ["price", "password recovery"]
     assert len(split_search_clauses("a1 and b1 and c1 and d1 and e1 and f1")) == 4
+
+
+def test_conversational_entity_benefits_with_actual_harbordesk_evidence():
+    files = Path(__file__).resolve().parents[1] / "data/evaluation/harbordesk_pack/files"
+    store = build_harbordesk_sample_store(files)
+    try:
+        query = "what is the enterprise of harbordesk looks like, what do company get by it"
+        search = WorkspaceSearcher(store)
+        hits = search.search("sample", query)
+        assert {h.filename for h in hits} == {
+            "harbordesk-pricing-sla-2026.pdf",
+            "harbordesk-enterprise-addendum.docx",
+        }
+        evidence = "\n".join(h.text for h in hits)
+        assert all(
+            fact in evidence
+            for fact in ["$180", "100 seats", "99.99%", "30 minutes", "$24,000", "60-day"]
+        )
+        assert not search.search(
+            "sample", "What does photosynthesis in a tulip look like, what do plants get by it?"
+        )
+        selected = search.search("sample", query, document_ids=["harbordesk-pricing-sla-2026"])
+        assert all(h.document_id == "harbordesk-pricing-sla-2026" for h in selected)
+    finally:
+        store.close()
+
+
+def test_conversational_benefit_frames_preserve_named_subject(tmp_path):
+    store = WorkspaceStore(tmp_path / "benefits.db")
+    _add(
+        store,
+        "a",
+        "nova-packages",
+        "Nova Platinum provides priority hotline service and 20 GB storage.",
+        page=2,
+    )
+    _add(store, "a", "nova-policy", "Nova Starter has email support only.", page=1)
+    query = "what does Nova Platinum look like, what do users receive with it?"
+    hits = WorkspaceSearcher(store).search("a", query, limit=1)
+    assert hits and hits[0].page == 2 and "priority hotline" in hits[0].text
+    named_actor = "What does Acme company receive from Nova Platinum?"
+    assert _focused_topic_query(named_actor) == named_actor
+    assert (
+        _focused_topic_query("What is the company registration number?")
+        == "What is the company registration number?"
+    )
+
+
+def test_spelling_repair_scoped_vocabulary_and_unique_anchor(tmp_path):
+    store = WorkspaceStore(tmp_path / "typo.db")
+    _add(store, "a", "guarantee", "The warranty lasts twenty-four months.", page=4)
+    _add(store, "a", "noise", "The log duration is twelve hours.")
+    _add(store, "b", "private", "The private blorptastic duration is nine years.")
+    search = WorkspaceSearcher(store)
+    hits = search.search("a", "warrnaty duration")
+    assert (
+        hits
+        and hits[0].page == 4
+        and hits[0].metadata["query_corrections"] == {"warrnaty": "warranty"}
+    )
+    assert all(h.document_id == "guarantee" for h in hits)
+    assert not search.search("a", "blorptastic duration")
+    assert search._correct_query("a", "Warranty_2026 WARRNATY Q9", None)[1] == {}

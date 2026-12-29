@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import replace
+from difflib import SequenceMatcher
 
 from agentic_rag import semantic_vectors
 from agentic_rag.indexer import QdrantWorkspaceIndex
@@ -26,6 +27,26 @@ _CLAUSE_RE = re.compile(
 )
 _MAX_CLAUSES = 4
 _COMPARISON_RE = re.compile(r"^\s*compare\b|\b(?:comparison|versus|vs\.?)\b", re.IGNORECASE)
+# Dependent benefit questions refer to the named subject immediately before them;
+# the subject's identity stays in the retrieval query, while the original complete
+# request remains available to the answer model.
+_GENERIC_BENEFICIARY = (
+    r"(?:i|we|you|they|(?:a |an |the )?(?:people|users?|customers?|company|companies|"
+    r"business(?:es)?|teams?|members?|clients?))"
+)
+_BENEFIT_PREFIX_RE = re.compile(
+    rf"^\s*what\s+(?:do|does|can|will|would)\s+{_GENERIC_BENEFICIARY}"
+    r"\s+(?:get|receive|gain)\s+(?:by|with|from|in)\s+",
+    re.IGNORECASE,
+)
+_BENEFIT_FOLLOWUP_RE = re.compile(
+    rf"[,;?]\s*(?:and\s+)?what\s+(?:do|does|can|will|would)\s+{_GENERIC_BENEFICIARY}"
+    r"\s+(?:get|receive|gain)\s+(?:by|with|from|in)\s+(?:it|this|that|them)"
+    r"\s*[?!.]*\s*$",
+    re.IGNORECASE,
+)
+_LOOKS_LIKE_RE = re.compile(r"\s+looks?\s+like\s*[?!.]*\s*$", re.IGNORECASE)
+
 
 STOPWORDS = frozenset(
     {
@@ -164,6 +185,37 @@ def extract_query_terms(query: str) -> list[str]:
     return list(seen.keys())
 
 
+_SPELLING_TOKEN_RE = re.compile(r"(?<![\w-])[a-z]{5,32}(?![\w-])")
+
+
+def _near_spelling(word: str, vocabulary: set[str]) -> str | None:
+    """Only accept a distinctive near-identical candidate, not a semantic guess."""
+    threshold = 0.86 if len(word) < 8 else 0.76
+    ranked = sorted(
+        (
+            (SequenceMatcher(None, word, candidate).ratio(), candidate)
+            for candidate in vocabulary
+            if candidate[0] == word[0] and abs(len(word) - len(candidate)) <= 2
+        ),
+        reverse=True,
+    )
+    if not ranked or ranked[0][0] < threshold:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.08:
+        return None
+    return ranked[0][1]
+
+
+def _focused_topic_query(query: str) -> str:
+    """Remove generic benefit/appearance question frames, not actual subject words."""
+    focused = _BENEFIT_FOLLOWUP_RE.sub("", query).strip()
+    focused = _LOOKS_LIKE_RE.sub("", focused).strip()
+    # The actor in "what do customers get with [product]" is request framing;
+    # retain it in the original question for synthesis.
+    focused = _BENEFIT_PREFIX_RE.sub("", focused).strip()
+    return focused if extract_query_terms(focused) else query
+
+
 def split_search_clauses(query: str) -> list[str]:
     """Bounded query expansion for natural multi-part questions.
 
@@ -280,6 +332,27 @@ class WorkspaceSearcher:
         self.store = store
         self.qdrant_index = qdrant_index
 
+    def _correct_query(
+        self, workspace_id: str, query: str, document_ids: Sequence[str] | None
+    ) -> tuple[str, dict[str, str], set[str]]:
+        # Never change known words, capitals, numbers, or identifier fragments.
+        tokens = set(_SPELLING_TOKEN_RE.findall(query)) - STOPWORDS
+        unknown = tokens - semantic_vectors.encoder().vocab.keys()
+        if not unknown:
+            return query, {}, set()
+        vocabulary = self.store.scoped_vocabulary(workspace_id, document_ids)
+        unknown -= vocabulary
+        corrections = {
+            token: match
+            for token in sorted(unknown)[:4]
+            if (match := _near_spelling(token, vocabulary))
+        }
+        return (
+            _SPELLING_TOKEN_RE.sub(lambda m: corrections.get(m.group(), m.group()), query),
+            corrections,
+            unknown - corrections.keys(),
+        )
+
     def search(
         self,
         workspace_id: str,
@@ -290,6 +363,49 @@ class WorkspaceSearcher:
     ) -> list[WorkspaceChunkHit]:
         """Search full question and reserve one relevant hit for each independent clause."""
         safe_limit = max(1, min(int(limit), 50))
+        if document_ids is not None and not document_ids:
+            return []
+        corrected, corrections, unresolved = self._correct_query(workspace_id, query, document_ids)
+        if corrections:
+            # Require the corrected word in an actual passage. A generic companion
+            # word ("time", "date", etc.) must not substitute an unrelated answer.
+            hits = self._search_single(
+                workspace_id, corrected, document_ids=document_ids, limit=max(safe_limit, 24)
+            )
+            grounded = [
+                replace(h, metadata={**h.metadata, "query_corrections": corrections})
+                for h in hits
+                if _term_overlap_count(
+                    list(corrections.values()), f"{h.text} {h.heading_path or ''}"
+                )
+            ]
+            return grounded[:safe_limit]
+        if unresolved and len(extract_query_terms(query)) <= 2 and not corrections:
+            # A short query whose rare anchor can't be resolved is ambiguous;
+            # matching only a generic remainder would mislead the answer model.
+            return []
+        focused = _focused_topic_query(query)
+        if focused != query.strip() and len(split_search_clauses(focused)) == 1:
+            # A short, named-subject overview may match many citations. Prefer
+            # actual subject coverage and substantive passages over incidental
+            # shared brand names or empty headings. Existing relevance gates
+            # still govern every retrieved passage.
+            candidates = self._search_single(
+                workspace_id, focused, document_ids=document_ids, limit=max(safe_limit, 24)
+            )
+            terms = extract_query_terms(focused)
+
+            def rank(hit: WorkspaceChunkHit) -> tuple[int, bool]:
+                return (
+                    _term_overlap_count(
+                        terms, f"{hit.filename} {hit.heading_path or ''} {hit.text}"
+                    ),
+                    len(hit.text.split()) >= 6,
+                )
+
+            candidates.sort(key=rank, reverse=True)
+            if candidates:
+                return candidates[:safe_limit]
         main = self._search_single(workspace_id, query, document_ids=document_ids, limit=safe_limit)
         clauses = split_search_clauses(query)
         if len(clauses) < 2 or safe_limit < 2:

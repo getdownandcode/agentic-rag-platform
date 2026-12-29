@@ -40,3 +40,21 @@ Run `docker compose up -d` for local PostgreSQL and Qdrant, then configure the A
 For AWS, create a zero-spend budget alert first and verify the account's active allowances and hard spend controls. A budget alert reports spending and does not cap charges by itself. Amplify Basic can host the built React app with an allowance that pauses at its limits. Its backend database is accessed through Amplify's managed interface. Keep the Python model service separately hosted unless the AWS account explicitly covers its compute and storage. See [Amplify pricing](https://aws.amazon.com/amplify/pricing/) and [AWS Free Tier tracking](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/tracking-free-tier-usage.html).
 
 For a private corpus, restrict ingress with your identity provider, use HTTPS, and assign the API a PostgreSQL role with only the privileges it needs. Store credentials in the host secret manager. The public demo config assumes a public corpus, and has no tenant authorization layer.
+
+## Release plus EvalGate
+
+Every pushed main revision and PR runs the pinned public EvalGate full 15-case benchmark against **that checkout's real local RAG API**, without provider calls. CI uploads the JSON report and blocks any new failed case or required gate compared with the reviewed 14/15 offline baseline. The existing failed case remains a failed case; this is a no-new-regression rule, not a claim of 15/15. PRs never deploy to production or test the stale public alias.
+
+For a local production release, first commit the reviewed changes and push main, then run:
+
+```sh
+uv run --no-sync python scripts/release.py
+```
+
+The helper uses the existing authenticated Vercel and GitHub CLIs. It deploys a Git archive of the exact pushed commit, not local environment files or user uploads; attaches the commit SHA; confirms the immutable production deployment is READY and that the public alias points to it; then requests one three-question live EvalGate smoke run. The judge is off for this automated run. It records the deployed RAG revision and the workflow refreshes the public dashboard. A test failure is shown as a failure, not hidden. To retry the **dispatch only**, after verifying its deployment ID and before a newer release:
+
+```sh
+uv run --no-sync python scripts/release.py --notify-deployment dpl_EXACT_DEPLOYMENT_ID
+```
+
+An optional GitHub status-trigger workflow is configured for Vercel's successful production status. It verifies current main and the SHA actually served by the production alias, and deduplicates requests for that SHA. For end-to-end automatic dispatch on Git-linked Vercel deployments, configure **only** an EvalGate-repository fine-grained token with Actions: write permission as the RAG repository's `EVALGATE_DISPATCH_TOKEN` Actions secret. The standard workflow token is scoped to this RAG repository and cannot dispatch the separate EvalGate workflow. If the optional token is absent, the job explicitly skips dispatch; the local release helper remains available. Never paste or commit a broad GitHub token.

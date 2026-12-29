@@ -1,0 +1,59 @@
+name: Request EvalGate after successful production
+on:
+  status:
+permissions:
+  contents: read
+concurrency:
+  group: evalgate-production-${{ github.event.sha }}
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    # The job runs on the default branch and never checks out untrusted PR code.
+    if: github.repository == 'getdownandcode/agentic-rag-platform' && github.event.context == 'Vercel' && github.event.state == 'success'
+    runs-on: ubuntu-latest
+    env:
+      REVISION: ${{ github.event.sha }}
+      STATUS_URL: ${{ github.event.target_url }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify current main and live production revision
+        id: verify
+        run: |
+          set -euo pipefail
+          echo "confirmed=false" >> "$GITHUB_OUTPUT"
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || exit 0
+          [[ "$STATUS_URL" =~ ^https://vercel\.com/getdownandcodes-projects/agentic-rag-platform/[a-zA-Z0-9_-]+$ ]] || exit 0
+          current="$(gh api repos/getdownandcode/agentic-rag-platform/commits/main --jq .sha)"
+          if [[ "$current" != "$REVISION" ]]; then
+            echo "Ignore preview or superseded revision."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            actual="$(curl -fsS --max-time 10 https://agentic-rag-platform-zeta.vercel.app/api/config | jq -r '.deployment_revision // empty')" || actual=""
+            if [[ "$actual" == "$REVISION" ]]; then
+              echo "confirmed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Production revision does not match the successful status; no live evaluation dispatched."
+      - name: Dispatch once using the optional repository-scoped credential
+        if: steps.verify.outputs.confirmed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.EVALGATE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "Automatic cross-repo dispatch is not configured. Use scripts/release.py with local gh auth, or configure an EvalGate-only Actions token."
+            exit 0
+          fi
+          label="RAG $REVISION · production smoke"
+          existing="$(gh api 'repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/runs?per_page=100' --jq '.workflow_runs[].display_title')"
+          if grep -Fxq "$label" <<< "$existing"; then
+            echo "This exact revision has already been requested."
+            exit 0
+          fi
+          jq -nc --arg label "$label" --arg revision "$REVISION" \
+            '{ref:"main",inputs:{adapter:"http",suite:"smoke",judge_provider:"none",label:$label,rag_revision:$revision}}' |
+            gh api --method POST repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/dispatches --input -
+          echo "Requested the bounded live smoke for revision $REVISION."

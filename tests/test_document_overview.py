@@ -195,3 +195,33 @@ def test_overview_does_not_imply_complete_table_when_preview_truncated(tmp_path)
         )
     )
     assert provider.calls == 1 and result.citations[0].row_end == 26
+
+
+def test_reordered_runbook_overview_and_misspelled_followup():
+    store = build_harbordesk_sample_store(
+        Path(__file__).resolve().parents[1] / "data/evaluation/harbordesk_pack/files"
+    )
+    q = "what are the incident runbook tell abot harbordesk"
+    try:
+        offline = asyncio.run(_agent(store).run(q, workspace_id="sample"))
+        assert "72 hours" in offline.answer and "20 minutes" in offline.answer
+        provider = OverviewProvider(
+            "harbordesk-incident-runbook.txt",
+            [
+                "20 minutes",
+                "72 hours of resolution",
+            ],
+        )
+        result = asyncio.run(_agent(store, provider).run(q, workspace_id="sample"))
+        assert provider.calls == 1
+        assert "72 hours" in result.answer
+        assert result.citations[0].filename == "harbordesk-incident-runbook.txt"
+        followup = "psotmoreten time"
+        provider = OverviewProvider("harbordesk-incident-runbook.txt", ["72 hours of resolution"])
+        result = asyncio.run(
+            _agent(store, provider).run(followup, workspace_id="sample", previous_question=q)
+        )
+        assert provider.calls == 1 and "72 hours" in result.answer
+        assert "Postmortem Timeline" in result.citations[0].title
+    finally:
+        store.close()

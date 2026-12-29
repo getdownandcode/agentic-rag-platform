@@ -775,6 +775,29 @@ class WorkspaceStore:
             ).fetchall()
             return [(row["id"], row["workspace_id"], row["document_id"]) for row in rows]
 
+    def scoped_vocabulary(
+        self, workspace_id: str, document_ids: Sequence[str] | None = None
+    ) -> set[str]:
+        """Bounded spelling vocabulary from ready, selected chunks only."""
+        wid = validate_workspace_id(workspace_id)
+        if document_ids is not None and not document_ids:
+            return set()
+        params = [wid]
+        filt = ""
+        if document_ids is not None:
+            filt = " AND c.document_id IN (" + ",".join("?" for _ in document_ids) + ")"
+            params.extend(document_ids)
+        sql = (
+            "SELECT substr(c.text,1,4000) AS text FROM chunks c "
+            "JOIN documents d ON d.id=c.document_id AND d.workspace_id=c.workspace_id "
+            "WHERE c.workspace_id=? AND d.status='ready'" + filt + " LIMIT 512"
+        )
+        words: set[str] = set()
+        with self._lock, self._connect() as conn:
+            for row in conn.execute(sql, params):
+                words.update(re.findall(r"\b[a-z]{5,32}\b", row["text"].lower()))
+        return words
+
     def search_chunks_semantic(
         self, workspace_id: str, query: str, *, document_ids: Sequence[str] | None, limit: int
     ) -> list[tuple[str, float]]:
