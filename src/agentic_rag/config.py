@@ -62,6 +62,15 @@ class Settings(BaseSettings):
     max_upload_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
     pdf_parser: PdfParserMode = "auto"
 
+    # Hosted ephemeral sandbox settings
+    sandbox_mode: bool | None = None
+    sandbox_secret: str | None = Field(default=None, repr=False)
+    sandbox_ttl_seconds: int = Field(default=900, ge=60, le=86400)
+    sandbox_max_docs: int = Field(default=6, ge=1, le=50)
+    sandbox_max_upload_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
+    sandbox_uploads_per_window: int = Field(default=10, ge=1, le=200)
+    sandbox_chats_per_window: int = Field(default=25, ge=1, le=500)
+
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
     llm_provider: LLMProviderName = "none"
     gemini_api_key: str | None = Field(
@@ -99,6 +108,7 @@ class Settings(BaseSettings):
     @field_validator(
         "qdrant_url",
         "qdrant_api_key",
+        "sandbox_secret",
         "gemini_api_key",
         "groq_api_key",
         "database_url",
@@ -132,6 +142,13 @@ class Settings(BaseSettings):
         if self.uploads_enabled is not None:
             return self.uploads_enabled
         return os.environ.get("VERCEL") != "1"
+
+    @property
+    def effective_sandbox_mode(self) -> bool:
+        """Enable ephemeral per-visitor sandbox uploads on Vercel when persistent uploads are off."""
+        if self.sandbox_mode is not None:
+            return self.sandbox_mode
+        return os.environ.get("VERCEL") == "1" and not self.effective_uploads_enabled
 
     @property
     def effective_storage_dir(self) -> Path:

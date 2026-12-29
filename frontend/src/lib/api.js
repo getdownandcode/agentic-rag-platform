@@ -27,6 +27,7 @@ async function requestJson(
   try {
     response = await fetchImpl(url, {
       method,
+      credentials: 'same-origin',
       headers: {
         Accept: 'application/json',
         ...headers,
@@ -150,6 +151,14 @@ export async function deleteDocument(workspaceId, documentId, options = {}) {
   const { data } = await requestJson(`/api/workspaces/${ws}/documents/${id}`, {
     ...options,
     method: 'DELETE',
+  });
+  return data;
+}
+
+export async function resetSandbox(options = {}) {
+  const { data } = await requestJson('/api/sandbox/reset', {
+    ...options,
+    method: 'POST',
   });
   return data;
 }

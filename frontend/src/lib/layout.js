@@ -163,3 +163,22 @@ export function hasSampleCollection(activeWorkspace, documents = []) {
     documents.some((doc) => doc?.metadata?.sample_collection === 'microsoft-10k')
   );
 }
+
+export function formatTimeRemaining(expiresAtIso, nowMs = Date.now()) {
+  if (typeof expiresAtIso !== 'string' || !expiresAtIso.trim()) {
+    return '';
+  }
+  const expiresMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(expiresMs)) {
+    return '';
+  }
+  const remainingMs = expiresMs - nowMs;
+  if (remainingMs <= 0) {
+    return 'Expired';
+  }
+  if (remainingMs < 60_000) {
+    return '<1m left';
+  }
+  const minutes = Math.floor(remainingMs / 60_000);
+  return `${minutes}m left`;
+}

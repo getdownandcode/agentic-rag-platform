@@ -475,6 +475,8 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
         storage_dir=storage_dir,
         retrieval_mode="demo",
         llm_provider="none",
+        uploads_enabled=False,
+        sandbox_mode=False,
     )
     app = create_app(settings=settings, provider=None)
     with TestClient(app) as client:

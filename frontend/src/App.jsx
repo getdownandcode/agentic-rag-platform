@@ -12,6 +12,7 @@ import {
   listDocuments,
   listWorkspaces,
   loadMicrosoftSample,
+  resetSandbox,
   retryDocument,
   uploadDocument,
 } from './lib/api.js';
@@ -92,6 +93,8 @@ export default function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState(null);
   const [isLoadingSample, setIsLoadingSample] = useState(false);
+  const [isResettingSandbox, setIsResettingSandbox] = useState(false);
+  const [sandboxNowMs, setSandboxNowMs] = useState(() => Date.now());
 
   const [turnsByWorkspace, setTurnsByWorkspace] = useState({});
   const [question, setQuestion] = useState('');
@@ -164,6 +167,7 @@ export default function App() {
   const libraryTriggerRef = useRef(null);
   const mountedRef = useRef(true);
   const activeWorkspaceRef = useRef('');
+  const preserveUploadMessageRef = useRef(false);
 
   activeWorkspaceRef.current = activeWorkspaceId;
 
@@ -180,6 +184,21 @@ export default function App() {
   const activeWorkspace = useMemo(
     () => workspaces.find((ws) => ws.id === activeWorkspaceId) ?? null,
     [workspaces, activeWorkspaceId],
+  );
+
+  const isSandboxMode = Boolean(config?.sandbox_mode);
+
+  const sandboxWorkspace = useMemo(
+    () => workspaces.find((ws) => ws.is_sandbox) ?? null,
+    [workspaces],
+  );
+
+  const canUpload = Boolean(
+    config?.uploads_enabled !== false || (isSandboxMode && sandboxWorkspace),
+  );
+
+  const isReadOnlyActive = Boolean(
+    !config?.uploads_enabled && (!isSandboxMode || activeWorkspace?.is_sample),
   );
 
   const showSampleAction = useMemo(
@@ -320,13 +339,29 @@ export default function App() {
       return;
     }
     setSelectedDocIds([]);
-    setUploadMessage(null);
+    if (preserveUploadMessageRef.current) {
+      preserveUploadMessageRef.current = false;
+    } else {
+      setUploadMessage(null);
+    }
     setConfirmingClearThread(false);
     setSelectedTurnId(null);
     setActiveCitationId(null);
     setHasJumpBackTarget(false);
     void refreshDocuments(activeWorkspaceId);
   }, [activeWorkspaceId, refreshDocuments]);
+
+  // Refresh sandbox remaining time every 30 seconds while active.
+  useEffect(() => {
+    if (!isSandboxMode || !sandboxWorkspace?.expires_at) {
+      return undefined;
+    }
+    setSandboxNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setSandboxNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isSandboxMode, sandboxWorkspace?.expires_at]);
 
   // Auto-poll while any document is queued or indexing.
   useEffect(() => {
@@ -427,7 +462,11 @@ export default function App() {
 
   const handleUploadFiles = useCallback(
     async (files, { skippedCount = 0 } = {}) => {
-      if (!activeWorkspaceId) {
+      const targetWorkspaceId =
+        isSandboxMode && activeWorkspace?.is_sample && sandboxWorkspace?.id
+          ? sandboxWorkspace.id
+          : activeWorkspaceId;
+      if (!targetWorkspaceId) {
         return;
       }
       if (!files || files.length === 0) {
@@ -439,6 +478,16 @@ export default function App() {
         }
         return;
       }
+
+      if (targetWorkspaceId !== activeWorkspaceId) {
+        handleStop();
+        setIsStreaming(false);
+        setInputError('');
+        preserveUploadMessageRef.current = true;
+        activeWorkspaceRef.current = targetWorkspaceId;
+        setActiveWorkspaceId(targetWorkspaceId);
+      }
+
       setIsUploading(true);
       setUploadMessage(null);
       let uploaded = 0;
@@ -447,7 +496,7 @@ export default function App() {
 
       for (const file of files) {
         try {
-          const result = await uploadDocument(activeWorkspaceId, file);
+          const result = await uploadDocument(targetWorkspaceId, file);
           if (result.duplicate) {
             duplicates += 1;
           } else {
@@ -458,7 +507,7 @@ export default function App() {
         }
       }
 
-      await refreshDocuments(activeWorkspaceId, { silent: true });
+      await refreshDocuments(targetWorkspaceId, { silent: true });
 
       if (!mountedRef.current) return;
       setIsUploading(false);
@@ -498,8 +547,58 @@ export default function App() {
       }
       setAnnouncement('Document upload complete.');
     },
-    [activeWorkspaceId, refreshDocuments],
+    [
+      activeWorkspace?.is_sample,
+      activeWorkspaceId,
+      handleStop,
+      isSandboxMode,
+      refreshDocuments,
+      sandboxWorkspace?.id,
+    ],
   );
+
+  const handleResetSandbox = useCallback(async () => {
+    setIsResettingSandbox(true);
+    try {
+      const result = await resetSandbox();
+      const targetId = result?.workspace_id || sandboxWorkspace?.id || '';
+      if (targetId && activeWorkspaceRef.current === targetId) {
+        handleStop();
+        setIsStreaming(false);
+        setSelectedDocIds([]);
+        setSelectedTurnId(null);
+        setActiveCitationId(null);
+        setHasJumpBackTarget(false);
+        setSourcesOpen(false);
+        setConfirmingClearThread(false);
+      }
+      if (targetId) {
+        setTurnsByWorkspace((prev) => ({
+          ...prev,
+          [targetId]: [],
+        }));
+      }
+      await refreshWorkspaces(activeWorkspaceRef.current || targetId);
+      if (activeWorkspaceRef.current) {
+        await refreshDocuments(activeWorkspaceRef.current, { silent: true });
+      }
+      setSandboxNowMs(Date.now());
+      setUploadMessage({
+        tone: 'neutral',
+        text: 'Temporary sandbox wiped.',
+      });
+      setAnnouncement('Temporary sandbox wiped.');
+    } catch (error) {
+      setUploadMessage({
+        tone: 'error',
+        text: error?.message || 'Unable to wipe temporary sandbox.',
+      });
+    } finally {
+      if (mountedRef.current) {
+        setIsResettingSandbox(false);
+      }
+    }
+  }, [handleStop, refreshDocuments, refreshWorkspaces, sandboxWorkspace?.id]);
 
   const handleRetryDoc = useCallback(
     async (docId) => {
@@ -900,6 +999,14 @@ export default function App() {
           sampleEnabled={showSampleAction && (!isDesktop || documents.length > 0)}
           isLoadingSample={isLoadingSample}
           config={config}
+          canUpload={canUpload}
+          isSandboxMode={isSandboxMode}
+          isReadOnlyActive={isReadOnlyActive}
+          activeWorkspace={activeWorkspace}
+          sandboxWorkspace={sandboxWorkspace}
+          sandboxNowMs={sandboxNowMs}
+          isResettingSandbox={isResettingSandbox}
+          onResetSandbox={handleResetSandbox}
           isLoadingDocs={isLoadingDocs}
           docsError={docsError}
         />
@@ -975,7 +1082,7 @@ export default function App() {
               {turns.length === 0 ? (
                 <EmptyState
                   documents={documents}
-                  uploadsEnabled={config?.uploads_enabled !== false}
+                  uploadsEnabled={canUpload}
                   sampleEnabled={showSampleAction}
                   isLoadingSample={isLoadingSample}
                   onSelectExample={handleSelectExample}

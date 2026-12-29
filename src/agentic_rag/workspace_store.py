@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -259,6 +261,22 @@ class WorkspaceStore:
 
                 CREATE INDEX IF NOT EXISTS idx_jobs_status
                     ON indexing_jobs (status, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS sandbox_sessions (
+                    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sandbox_sessions_expires
+                    ON sandbox_sessions (expires_at ASC);
+
+                CREATE TABLE IF NOT EXISTS rate_limits (
+                    bucket_key TEXT PRIMARY KEY,
+                    window_start REAL NOT NULL,
+                    count INTEGER NOT NULL
+                );
                 """
             )
 
@@ -949,3 +967,150 @@ class WorkspaceStore:
         return [
             {"row_number": int(r["row_number"]), "data": json.loads(r["data_json"])} for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Ephemeral sandbox sessions & rate limits
+    # ------------------------------------------------------------------
+
+    def upsert_sandbox_session(
+        self,
+        workspace_id: str,
+        name: str,
+        ttl_seconds: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Create or touch a non-sample sandbox workspace and refresh its expiry timestamp."""
+        wid = validate_workspace_id(workspace_id)
+        display_name = (name or "Temporary Sandbox").strip()[:120]
+        current = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        now_iso = current.isoformat()
+        expires_iso = (current + timedelta(seconds=ttl_seconds)).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workspaces (id, name, is_sample, created_at)
+                VALUES (?, ?, 0, ?)
+                """,
+                (wid, display_name, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO sandbox_sessions (workspace_id, created_at, last_seen_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(workspace_id) DO UPDATE SET
+                    last_seen_at = excluded.last_seen_at,
+                    expires_at = excluded.expires_at
+                """,
+                (wid, now_iso, now_iso, expires_iso),
+            )
+            row = conn.execute(
+                "SELECT workspace_id, created_at, last_seen_at, expires_at "
+                "FROM sandbox_sessions WHERE workspace_id = ?",
+                (wid,),
+            ).fetchone()
+            assert row is not None
+            return {
+                "workspace_id": row["workspace_id"],
+                "created_at": row["created_at"],
+                "last_seen_at": row["last_seen_at"],
+                "expires_at": row["expires_at"],
+            }
+
+    def get_sandbox_session(self, workspace_id: str) -> dict[str, Any] | None:
+        """Fetch sandbox session metadata for a workspace, or None if not registered."""
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT workspace_id, created_at, last_seen_at, expires_at "
+                "FROM sandbox_sessions WHERE workspace_id = ?",
+                (wid,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "workspace_id": row["workspace_id"],
+                "created_at": row["created_at"],
+                "last_seen_at": row["last_seen_at"],
+                "expires_at": row["expires_at"],
+            }
+
+    def list_expired_sandbox_ids(self, now_iso: str | None = None) -> list[str]:
+        """Return workspace IDs whose sandbox session has expired at or before now_iso."""
+        if now_iso is not None:
+            cutoff = datetime.fromisoformat(now_iso).astimezone(timezone.utc).isoformat()
+        else:
+            cutoff = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT workspace_id
+                FROM sandbox_sessions
+                WHERE expires_at <= ?
+                ORDER BY expires_at ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [str(row["workspace_id"]) for row in rows]
+
+    def delete_sandbox_workspace(self, workspace_id: str) -> list[str]:
+        """Delete a sandbox workspace, its FTS rows, and cascaded data; return file paths."""
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            path_rows = conn.execute(
+                "SELECT storage_path FROM documents WHERE workspace_id = ? AND storage_path IS NOT NULL",
+                (wid,),
+            ).fetchall()
+            storage_paths = [str(row["storage_path"]) for row in path_rows if row["storage_path"]]
+            # FTS5 virtual tables do not honor ON DELETE CASCADE.
+            conn.execute("DELETE FROM chunks_fts WHERE workspace_id = ?", (wid,))
+            conn.execute("DELETE FROM workspaces WHERE id = ?", (wid,))
+            return storage_paths
+
+    def consume_rate_limit(
+        self,
+        bucket_key: str,
+        *,
+        limit: int,
+        window_seconds: int,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically consume one token from a fixed-window bucket.
+
+        Returns ``(allowed, retry_after_seconds)``.
+        """
+        current = float(now) if now is not None else time.time()
+        prune_before = current - max(window_seconds, 3600)
+        with self._lock, self._connect() as conn:
+            # Prune expired buckets opportunistically and acquire the write lock first.
+            conn.execute("DELETE FROM rate_limits WHERE window_start <= ?", (prune_before,))
+            row = conn.execute(
+                "SELECT window_start, count FROM rate_limits WHERE bucket_key = ?",
+                (bucket_key,),
+            ).fetchone()
+            if row is None or (current - float(row["window_start"])) >= window_seconds:
+                if limit <= 0:
+                    return False, max(1, int(window_seconds))
+                conn.execute(
+                    """
+                    INSERT INTO rate_limits (bucket_key, window_start, count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(bucket_key) DO UPDATE SET
+                        window_start = excluded.window_start,
+                        count = 1
+                    """,
+                    (bucket_key, current),
+                )
+                return True, 0
+
+            window_start = float(row["window_start"])
+            count = int(row["count"])
+            if count >= limit:
+                retry_after = max(1, int(math.ceil((window_start + window_seconds) - current)))
+                return False, retry_after
+
+            conn.execute(
+                "UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?",
+                (bucket_key,),
+            )
+            return True, 0

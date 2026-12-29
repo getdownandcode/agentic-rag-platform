@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -38,6 +39,7 @@ from agentic_rag.samples import (
     get_readonly_sample_markdown,
     load_microsoft_sample_into_workspace,
 )
+from agentic_rag.sandbox import SANDBOX_WORKSPACE_NAME, SandboxManager
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
@@ -82,6 +84,10 @@ def _parse_workspace_id(raw_workspace_id: str) -> str:
         return validate_workspace_id(raw_workspace_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _is_sandbox_mode(cfg: Settings) -> bool:
+    return not cfg.effective_uploads_enabled and cfg.effective_sandbox_mode
 
 
 def _require_uploads_enabled(cfg: Settings) -> None:
@@ -326,6 +332,7 @@ def create_app(
     workspace_searcher: WorkspaceSearcher | None = None,
     table_engine: WorkspaceTableEngine | None = None,
     workspace_agent: WorkspaceAgent | None = None,
+    sandbox_manager: SandboxManager | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     active_settings = settings if settings is not None else get_settings()
@@ -356,6 +363,7 @@ def create_app(
     fastapi_app.state.workspace_searcher = workspace_searcher
     fastapi_app.state.table_engine = table_engine
     fastapi_app.state.workspace_agent = workspace_agent
+    fastapi_app.state.sandbox_manager = sandbox_manager
 
     def get_workspace_store() -> WorkspaceStore:
         store: WorkspaceStore | None = fastapi_app.state.workspace_store
@@ -401,6 +409,16 @@ def create_app(
             fastapi_app.state.table_engine = engine
         return engine
 
+    def get_sandbox_manager() -> SandboxManager:
+        manager: SandboxManager | None = fastapi_app.state.sandbox_manager
+        if manager is None:
+            manager = SandboxManager(
+                settings=fastapi_app.state.settings,
+                store=get_workspace_store(),
+            )
+            fastapi_app.state.sandbox_manager = manager
+        return manager
+
     fastapi_app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origins,
@@ -422,19 +440,67 @@ def create_app(
     @fastapi_app.get("/api/config")
     async def get_config() -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        sandbox_active = _is_sandbox_mode(cfg)
         return {
             "uploads_enabled": cfg.effective_uploads_enabled,
+            "sandbox_mode": sandbox_active,
+            "allow_uploads": cfg.effective_uploads_enabled or sandbox_active,
             "sample_enabled": _sample_available(cfg),
             "retrieval_mode": cfg.retrieval_mode,
             "provider": describe_active_provider(cfg),
             "model": describe_active_model(cfg),
-            "max_upload_bytes": cfg.max_upload_bytes,
+            "max_upload_bytes": (
+                cfg.sandbox_max_upload_bytes if sandbox_active else cfg.max_upload_bytes
+            ),
+            "sandbox_ttl_seconds": cfg.sandbox_ttl_seconds,
+            "sandbox_max_docs": cfg.sandbox_max_docs,
+            "sandbox_max_upload_bytes": cfg.sandbox_max_upload_bytes,
             "accepted_formats": list(_ACCEPTED_FORMATS),
         }
 
     @fastapi_app.get("/api/workspaces")
-    async def list_workspaces() -> dict[str, Any]:
+    async def list_workspaces(http_request: Request) -> Any:
         cfg: Settings = fastapi_app.state.settings
+        if _is_sandbox_mode(cfg):
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+            session = manager.store.upsert_sandbox_session(
+                visitor_sb_id,
+                SANDBOX_WORKSPACE_NAME,
+                cfg.sandbox_ttl_seconds,
+            )
+            sb_docs = manager.store.list_documents(visitor_sb_id)
+            sample_docs = describe_readonly_sample_documents(cfg.demo_data_dir)
+            response = JSONResponse(
+                content={
+                    "workspaces": [
+                        {
+                            "id": READONLY_SAMPLE_WORKSPACE_ID,
+                            "name": "Microsoft 10-K Sample",
+                            "is_sample": True,
+                            "is_sandbox": False,
+                            "document_count": len(sample_docs),
+                            "created_at": "",
+                        },
+                        {
+                            "id": visitor_sb_id,
+                            "name": SANDBOX_WORKSPACE_NAME,
+                            "is_sample": False,
+                            "is_sandbox": True,
+                            "document_count": len(sb_docs),
+                            "created_at": session["created_at"],
+                            "expires_at": session["expires_at"],
+                            "max_docs": cfg.sandbox_max_docs,
+                        },
+                    ],
+                    "default_workspace_id": READONLY_SAMPLE_WORKSPACE_ID,
+                }
+            )
+            if cookie_value is not None:
+                manager.attach_cookie(response, cookie_value, http_request, cfg.sandbox_ttl_seconds)
+            return response
+
         if not cfg.effective_uploads_enabled:
             sample_docs = describe_readonly_sample_documents(cfg.demo_data_dir)
             return {
@@ -475,6 +541,11 @@ def create_app(
     @fastapi_app.post("/api/workspaces")
     async def create_workspace(body: CreateWorkspaceRequest) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
+        if _is_sandbox_mode(cfg):
+            raise HTTPException(
+                status_code=403,
+                detail="Additional workspaces are disabled in sandbox mode; use your temporary sandbox.",
+            )
         _require_uploads_enabled(cfg)
         store = get_workspace_store()
         try:
@@ -486,9 +557,31 @@ def create_app(
             content={"workspace": {**ws, "document_count": 0}},
         )
 
+    @fastapi_app.post("/api/sandbox/reset")
+    async def reset_sandbox(http_request: Request) -> JSONResponse:
+        cfg: Settings = fastapi_app.state.settings
+        if not _is_sandbox_mode(cfg):
+            raise HTTPException(
+                status_code=403,
+                detail="Sandbox reset is only available in sandbox mode.",
+            )
+        manager = get_sandbox_manager()
+        await asyncio.to_thread(manager.purge_expired, get_indexer())
+        visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+        await asyncio.to_thread(manager.wipe_session, visitor_sb_id, get_indexer())
+        response = JSONResponse(content={"reset": True, "workspace_id": visitor_sb_id})
+        if cookie_value is not None:
+            manager.attach_cookie(response, cookie_value, http_request, cfg.sandbox_ttl_seconds)
+        return response
+
     @fastapi_app.post("/api/workspaces/{workspace_id}/samples/microsoft")
     async def load_microsoft_sample(workspace_id: str) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        if _is_sandbox_mode(cfg):
+            raise HTTPException(
+                status_code=403,
+                detail="Sample workspace is already available in sandbox mode.",
+            )
         _require_uploads_enabled(cfg)
         wid = _parse_workspace_id(workspace_id)
         store = get_workspace_store()
@@ -506,9 +599,19 @@ def create_app(
         }
 
     @fastapi_app.get("/api/workspaces/{workspace_id}/documents")
-    async def list_documents(workspace_id: str) -> dict[str, Any]:
+    async def list_documents(workspace_id: str, http_request: Request) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
         wid = _parse_workspace_id(workspace_id)
+        if _is_sandbox_mode(cfg):
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid == READONLY_SAMPLE_WORKSPACE_ID:
+                return {"documents": describe_readonly_sample_documents(cfg.demo_data_dir)}
+            visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
+            if wid != visitor_sb_id:
+                raise HTTPException(status_code=404, detail="Workspace not found.")
+            return {"documents": [_public_doc(d) for d in manager.store.list_documents(wid)]}
+
         if not cfg.effective_uploads_enabled:
             if wid == READONLY_SAMPLE_WORKSPACE_ID:
                 return {"documents": describe_readonly_sample_documents(cfg.demo_data_dir)}
@@ -520,12 +623,41 @@ def create_app(
     @fastapi_app.post("/api/workspaces/{workspace_id}/documents")
     async def upload_document(
         workspace_id: str,
+        http_request: Request,
         file: UploadFile = File(...),
         metadata: str | None = Form(None),
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        _require_uploads_enabled(cfg)
+        sandbox_active = _is_sandbox_mode(cfg)
         wid = _parse_workspace_id(workspace_id)
+        cookie_value: str | None = None
+        manager: SandboxManager | None = None
+        visitor_sb_id: str | None = None
+
+        if sandbox_active:
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+            if wid == READONLY_SAMPLE_WORKSPACE_ID:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Sample workspace is read-only; upload into your temporary sandbox.",
+                )
+            if wid != visitor_sb_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only upload documents into your own temporary sandbox.",
+                )
+            ip_hash = manager.client_ip_hash(http_request)
+            allowed, retry_after = manager.check_upload_rate(ip_hash, visitor_sb_id)
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Upload rate limit exceeded. Please try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+        else:
+            _require_uploads_enabled(cfg)
 
         parsed_metadata: dict[str, Any] | None = None
         if metadata is not None and metadata.strip():
@@ -537,15 +669,34 @@ def create_app(
                 raise HTTPException(status_code=400, detail="metadata must be a JSON object.")
             parsed_metadata = loaded_meta
 
+        max_bytes = cfg.sandbox_max_upload_bytes if sandbox_active else cfg.max_upload_bytes
         try:
-            content = await file.read(cfg.max_upload_bytes + 1)
+            content = await file.read(max_bytes + 1)
         finally:
             await file.close()
 
-        if len(content) > cfg.max_upload_bytes:
+        if len(content) > max_bytes:
             raise HTTPException(
                 status_code=413,
-                detail=f"File exceeds maximum size of {cfg.max_upload_bytes} bytes.",
+                detail=f"File exceeds maximum size of {max_bytes} bytes.",
+            )
+
+        if sandbox_active and manager is not None and visitor_sb_id is not None:
+            digest = hashlib.sha256(content).hexdigest()
+            existing_dup = manager.store.find_document_by_hash(visitor_sb_id, digest)
+            if existing_dup is None:
+                if len(manager.store.list_documents(visitor_sb_id)) >= cfg.sandbox_max_docs:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Sandbox limit reached ({cfg.sandbox_max_docs} documents max). "
+                            "Delete a document or reset your sandbox."
+                        ),
+                    )
+            manager.store.upsert_sandbox_session(
+                visitor_sb_id,
+                SANDBOX_WORKSPACE_NAME,
+                cfg.sandbox_ttl_seconds,
             )
 
         worker = get_indexer()
@@ -556,7 +707,7 @@ def create_app(
                 filename=file.filename or "document.txt",
                 content=content,
                 metadata=parsed_metadata,
-                run_sync=(os.environ.get("VERCEL") == "1"),
+                run_sync=sandbox_active or (os.environ.get("VERCEL") == "1"),
             )
         except UnsupportedFormatError as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
@@ -564,15 +715,39 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         status_code = 200 if is_duplicate else 202
-        return JSONResponse(
+        response = JSONResponse(
             status_code=status_code,
             content={"document": _public_doc(doc), "duplicate": is_duplicate},
         )
+        if sandbox_active and manager is not None and cookie_value is not None:
+            manager.attach_cookie(response, cookie_value, http_request, cfg.sandbox_ttl_seconds)
+        return response
 
     @fastapi_app.get("/api/workspaces/{workspace_id}/documents/{document_id}")
-    async def get_document(workspace_id: str, document_id: str) -> dict[str, Any]:
+    async def get_document(
+        workspace_id: str,
+        document_id: str,
+        http_request: Request,
+    ) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
         wid = _parse_workspace_id(workspace_id)
+        if _is_sandbox_mode(cfg):
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid == READONLY_SAMPLE_WORKSPACE_ID:
+                sample_docs = describe_readonly_sample_documents(cfg.demo_data_dir)
+                doc = next((d for d in sample_docs if d["id"] == document_id), None)
+                if doc is None:
+                    raise HTTPException(status_code=404, detail="Document not found.")
+                return {"document": doc}
+            visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
+            if wid != visitor_sb_id:
+                raise HTTPException(status_code=404, detail="Document not found.")
+            doc = manager.store.get_document(wid, document_id)
+            if doc is None:
+                raise HTTPException(status_code=404, detail="Document not found.")
+            return {"document": _public_doc(doc)}
+
         if not cfg.effective_uploads_enabled:
             if wid != READONLY_SAMPLE_WORKSPACE_ID:
                 raise HTTPException(status_code=404, detail="Document not found.")
@@ -589,26 +764,80 @@ def create_app(
         return {"document": _public_doc(doc)}
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/documents/{document_id}/retry")
-    async def retry_document(workspace_id: str, document_id: str) -> JSONResponse:
+    async def retry_document(
+        workspace_id: str,
+        document_id: str,
+        http_request: Request,
+    ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        _require_uploads_enabled(cfg)
+        sandbox_active = _is_sandbox_mode(cfg)
         wid = _parse_workspace_id(workspace_id)
+        cookie_value: str | None = None
+        manager: SandboxManager | None = None
+
+        if sandbox_active:
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid == READONLY_SAMPLE_WORKSPACE_ID:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Sample workspace is read-only.",
+                )
+            visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+            if wid != visitor_sb_id:
+                raise HTTPException(status_code=404, detail="Document not found.")
+            ip_hash = manager.client_ip_hash(http_request)
+            allowed, retry_after = manager.check_upload_rate(ip_hash, visitor_sb_id)
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Upload rate limit exceeded. Please try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            manager.store.upsert_sandbox_session(
+                visitor_sb_id,
+                SANDBOX_WORKSPACE_NAME,
+                cfg.sandbox_ttl_seconds,
+            )
+        else:
+            _require_uploads_enabled(cfg)
+
         worker = get_indexer()
         doc = await asyncio.to_thread(
             worker.enqueue_retry,
             wid,
             document_id,
-            run_sync=(os.environ.get("VERCEL") == "1"),
+            run_sync=sandbox_active or (os.environ.get("VERCEL") == "1"),
         )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
-        return JSONResponse(status_code=202, content={"document": _public_doc(doc)})
+        response = JSONResponse(status_code=202, content={"document": _public_doc(doc)})
+        if sandbox_active and manager is not None and cookie_value is not None:
+            manager.attach_cookie(response, cookie_value, http_request, cfg.sandbox_ttl_seconds)
+        return response
 
     @fastapi_app.delete("/api/workspaces/{workspace_id}/documents/{document_id}")
-    async def delete_document(workspace_id: str, document_id: str) -> dict[str, Any]:
+    async def delete_document(
+        workspace_id: str,
+        document_id: str,
+        http_request: Request,
+    ) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
-        _require_uploads_enabled(cfg)
         wid = _parse_workspace_id(workspace_id)
+        if _is_sandbox_mode(cfg):
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid == READONLY_SAMPLE_WORKSPACE_ID:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Sample workspace is read-only.",
+                )
+            visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
+            if wid != visitor_sb_id:
+                raise HTTPException(status_code=404, detail="Document not found.")
+        else:
+            _require_uploads_enabled(cfg)
+
         worker = get_indexer()
         deleted = await asyncio.to_thread(worker.delete_document, wid, document_id)
         if deleted is None:
@@ -616,12 +845,27 @@ def create_app(
         return {"deleted": True, "document_id": document_id}
 
     @fastapi_app.get("/api/workspaces/{workspace_id}/documents/{document_id}/content")
-    async def get_document_content(workspace_id: str, document_id: str) -> Any:
+    async def get_document_content(
+        workspace_id: str,
+        document_id: str,
+        http_request: Request,
+    ) -> Any:
         cfg: Settings = fastapi_app.state.settings
         wid = _parse_workspace_id(workspace_id)
         sec_headers = {"X-Content-Type-Options": "nosniff"}
+        sandbox_active = _is_sandbox_mode(cfg)
 
-        if not cfg.effective_uploads_enabled:
+        if sandbox_active:
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid != READONLY_SAMPLE_WORKSPACE_ID:
+                visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
+                if wid != visitor_sb_id:
+                    raise HTTPException(status_code=404, detail="Document not found.")
+
+        if (not cfg.effective_uploads_enabled) and (
+            not sandbox_active or wid == READONLY_SAMPLE_WORKSPACE_ID
+        ):
             if wid != READONLY_SAMPLE_WORKSPACE_ID:
                 raise HTTPException(status_code=404, detail="Document not found.")
             if document_id == "sample-msft-financials":
@@ -699,6 +943,7 @@ def create_app(
     async def get_document_preview(
         workspace_id: str,
         document_id: str,
+        http_request: Request,
         page: int | None = Query(default=None, ge=1),
         section: str | None = Query(default=None, max_length=300),
         row: int | None = Query(default=None, ge=1),
@@ -707,7 +952,19 @@ def create_app(
     ) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
         wid = _parse_workspace_id(workspace_id)
-        if not cfg.effective_uploads_enabled:
+        sandbox_active = _is_sandbox_mode(cfg)
+
+        if sandbox_active:
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            if wid != READONLY_SAMPLE_WORKSPACE_ID:
+                visitor_sb_id, _, _ = manager.resolve_or_mint_session(http_request)
+                if wid != visitor_sb_id:
+                    raise HTTPException(status_code=404, detail="Document not found.")
+
+        if (not cfg.effective_uploads_enabled) and (
+            not sandbox_active or wid == READONLY_SAMPLE_WORKSPACE_ID
+        ):
             if wid != READONLY_SAMPLE_WORKSPACE_ID:
                 raise HTTPException(status_code=404, detail="Document not found.")
             preview = build_readonly_sample_preview(
@@ -771,24 +1028,60 @@ def create_app(
         )
 
     @fastapi_app.post("/api/chat")
-    async def chat(request: ChatRequest) -> StreamingResponse:
+    async def chat(request: ChatRequest, http_request: Request) -> StreamingResponse:
         cfg_check: Settings = fastapi_app.state.settings
-        if not cfg_check.effective_uploads_enabled and request.workspace_id is not None:
-            checked_wid = _parse_workspace_id(request.workspace_id)
-            if checked_wid != READONLY_SAMPLE_WORKSPACE_ID:
-                raise HTTPException(status_code=404, detail="Workspace not found.")
-        use_workspace = bool(
-            request.workspace_id is not None
-            and (
-                cfg_check.effective_uploads_enabled
-                or request.workspace_id.strip().lower() != READONLY_SAMPLE_WORKSPACE_ID
+        sandbox_active = _is_sandbox_mode(cfg_check)
+        cookie_value: str | None = None
+        manager: SandboxManager | None = None
+        use_workspace = False
+        validated_workspace_id: str | None = None
+
+        if sandbox_active:
+            manager = get_sandbox_manager()
+            await asyncio.to_thread(manager.purge_expired, get_indexer())
+            visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+            if request.workspace_id is None:
+                use_workspace = False
+            else:
+                checked_wid = _parse_workspace_id(request.workspace_id)
+                if checked_wid == READONLY_SAMPLE_WORKSPACE_ID:
+                    use_workspace = False
+                elif checked_wid == visitor_sb_id:
+                    use_workspace = True
+                    validated_workspace_id = visitor_sb_id
+                    manager.store.upsert_sandbox_session(
+                        visitor_sb_id,
+                        SANDBOX_WORKSPACE_NAME,
+                        cfg_check.sandbox_ttl_seconds,
+                    )
+                else:
+                    raise HTTPException(status_code=404, detail="Workspace not found.")
+
+            ip_hash = manager.client_ip_hash(http_request)
+            allowed, retry_after = manager.check_chat_rate(ip_hash, visitor_sb_id)
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Chat rate limit exceeded. Please try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+        else:
+            if not cfg_check.effective_uploads_enabled and request.workspace_id is not None:
+                checked_wid = _parse_workspace_id(request.workspace_id)
+                if checked_wid != READONLY_SAMPLE_WORKSPACE_ID:
+                    raise HTTPException(status_code=404, detail="Workspace not found.")
+            use_workspace = bool(
+                request.workspace_id is not None
+                and (
+                    cfg_check.effective_uploads_enabled
+                    or request.workspace_id.strip().lower() != READONLY_SAMPLE_WORKSPACE_ID
+                )
             )
-        )
-        validated_workspace_id = (
-            _parse_workspace_id(request.workspace_id)
-            if use_workspace and request.workspace_id is not None
-            else None
-        )
+            validated_workspace_id = (
+                _parse_workspace_id(request.workspace_id)
+                if use_workspace and request.workspace_id is not None
+                else None
+            )
 
         async def event_stream() -> AsyncIterator[str]:
             queue: asyncio.Queue[tuple[str | object, Any]] = asyncio.Queue()
@@ -896,7 +1189,7 @@ def create_app(
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
 
-        return StreamingResponse(
+        response = StreamingResponse(
             event_stream(),
             media_type="text/event-stream",
             headers={
@@ -905,6 +1198,11 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+        if sandbox_active and manager is not None and cookie_value is not None:
+            manager.attach_cookie(
+                response, cookie_value, http_request, cfg_check.sandbox_ttl_seconds
+            )
+        return response
 
     return fastapi_app
 

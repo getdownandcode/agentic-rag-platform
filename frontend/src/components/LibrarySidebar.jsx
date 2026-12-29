@@ -10,6 +10,7 @@ import {
   MAX_LIBRARY_WIDTH,
   MIN_LIBRARY_WIDTH,
   filterSupportedUploadFiles,
+  formatTimeRemaining,
 } from '../lib/layout.js';
 import { ResizeHandle } from './ResizeHandle.jsx';
 
@@ -67,6 +68,14 @@ function LibraryBody({
   sampleEnabled,
   isLoadingSample,
   config,
+  canUpload,
+  isSandboxMode = false,
+  isReadOnlyActive,
+  activeWorkspace = null,
+  sandboxWorkspace = null,
+  sandboxNowMs,
+  isResettingSandbox = false,
+  onResetSandbox,
   isLoadingDocs,
   docsError,
   showCloseButton,
@@ -78,11 +87,36 @@ function LibraryBody({
   const [searchQuery, setSearchQuery] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [confirmWipeSandbox, setConfirmWipeSandbox] = useState(false);
   const [busyDocId, setBusyDocId] = useState(null);
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
 
-  const uploadsEnabled = config?.uploads_enabled !== false;
+  const uploadsEnabled = typeof canUpload === 'boolean'
+    ? canUpload
+    : config?.uploads_enabled !== false;
+  const allowMutations = typeof isReadOnlyActive === 'boolean'
+    ? !isReadOnlyActive
+    : config?.uploads_enabled !== false;
+  const showStrictReadOnly = config?.uploads_enabled === false && !isSandboxMode;
+  const isViewingSampleInSandbox = Boolean(isSandboxMode && activeWorkspace?.is_sample);
+  const sandboxTtlMinutes = Math.max(1, Math.round((config?.sandbox_ttl_seconds ?? 900) / 60));
+  const sandboxMaxDocs = sandboxWorkspace?.max_docs ?? config?.sandbox_max_docs ?? 6;
+  const sandboxDocCount = typeof sandboxWorkspace?.document_count === 'number'
+    ? sandboxWorkspace.document_count
+    : activeWorkspace?.is_sandbox
+      ? documents.length
+      : 0;
+  const sandboxMaxMb = Math.max(
+    1,
+    Math.round((config?.sandbox_max_upload_bytes ?? 4 * 1024 * 1024) / (1024 * 1024)),
+  );
+  const sandboxTimeLeft = formatTimeRemaining(sandboxWorkspace?.expires_at, sandboxNowMs);
+  const sandboxMetaParts = ['Temporary sandbox'];
+  if (sandboxTimeLeft) {
+    sandboxMetaParts.push(sandboxTimeLeft);
+  }
+  sandboxMetaParts.push(`${sandboxDocCount}/${sandboxMaxDocs} files (${sandboxMaxMb} MB max)`);
   const acceptedFormats = Array.isArray(config?.accepted_formats) && config.accepted_formats.length > 0
     ? config.accepted_formats.join(',')
     : ACCEPTED_INPUT_ATTR;
@@ -150,6 +184,12 @@ function LibraryBody({
     } finally {
       setBusyDocId((current) => (current === docId ? null : current));
     }
+  };
+
+  const handleConfirmWipeSandbox = async () => {
+    if (!onResetSandbox) return;
+    await onResetSandbox();
+    setConfirmWipeSandbox(false);
   };
 
   return (
@@ -238,13 +278,56 @@ function LibraryBody({
               </button>
             </div>
             <p className="upload-hint">Drop PDF, DOCX, TXT, Markdown, or CSV here.</p>
+            {isViewingSampleInSandbox ? (
+              <p className="upload-sandbox-note">
+                Uploads go to your private {sandboxTtlMinutes}-min sandbox.
+              </p>
+            ) : null}
           </div>
-        ) : (
+        ) : showStrictReadOnly ? (
           <div className="upload-disabled-strip" role="note">
             <LockIcon />
             <span>Use a local workspace to upload files.</span>
           </div>
-        )}
+        ) : null}
+
+        {isSandboxMode ? (
+          <div className="sandbox-info-strip" role="status" aria-live="polite">
+            <span className="sandbox-info-text">{sandboxMetaParts.join(' · ')}</span>
+            {onResetSandbox ? (
+              confirmWipeSandbox ? (
+                <span className="sandbox-wipe-confirm">
+                  <span className="sandbox-wipe-prompt">Wipe?</span>
+                  <button
+                    type="button"
+                    className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
+                    disabled={isResettingSandbox}
+                    onClick={handleConfirmWipeSandbox}
+                  >
+                    {isResettingSandbox ? 'Wiping…' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                    disabled={isResettingSandbox}
+                    onClick={() => setConfirmWipeSandbox(false)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="inline-link-btn inline-link-btn-danger"
+                  disabled={isResettingSandbox}
+                  onClick={() => setConfirmWipeSandbox(true)}
+                >
+                  Wipe
+                </button>
+              )
+            ) : null}
+          </div>
+        ) : null}
 
         {uploadMessage ? (
           <div
@@ -388,7 +471,7 @@ function LibraryBody({
                     </div>
                   </div>
 
-                  {uploadsEnabled ? (
+                  {allowMutations ? (
                     <div className="doc-actions-row">
                       {isConfirming ? (
                         <div className="doc-delete-confirm">
@@ -473,7 +556,9 @@ export function LibrarySidebar({
 }) {
   const closeButtonRef = useRef(null);
   const drawerRef = useRef(null);
-  const uploadsEnabled = props.config?.uploads_enabled !== false;
+  const uploadsEnabled = typeof props.canUpload === 'boolean'
+    ? props.canUpload
+    : props.config?.uploads_enabled !== false;
   const docCount = props.documents?.length ?? 0;
 
   useEffect(() => {

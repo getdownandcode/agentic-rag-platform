@@ -11,6 +11,7 @@ import {
   clampPaneWidth,
   filterSupportedUploadFiles,
   formatProviderBadge,
+  formatTimeRemaining,
   getNextOptionIndex,
   hasSampleCollection,
   readStoredBoolean,
@@ -155,5 +156,19 @@ describe('hasSampleCollection', () => {
       false,
     );
     assert.equal(hasSampleCollection(null, []), false);
+  });
+});
+
+describe('formatTimeRemaining', () => {
+  it('formats remaining minutes, under one minute, expired, and invalid values', () => {
+    const baseMs = Date.parse('2026-12-29T21:00:00.000Z');
+    assert.equal(formatTimeRemaining('2026-12-29T21:14:30.000Z', baseMs), '14m left');
+    assert.equal(formatTimeRemaining('2026-12-29T21:01:00.000Z', baseMs), '1m left');
+    assert.equal(formatTimeRemaining('2026-12-29T21:00:59.000Z', baseMs), '<1m left');
+    assert.equal(formatTimeRemaining('2026-12-29T21:00:00.000Z', baseMs), 'Expired');
+    assert.equal(formatTimeRemaining('2026-12-29T20:55:00.000Z', baseMs), 'Expired');
+    assert.equal(formatTimeRemaining('', baseMs), '');
+    assert.equal(formatTimeRemaining('not-a-date', baseMs), '');
+    assert.equal(formatTimeRemaining(null, baseMs), '');
   });
 });

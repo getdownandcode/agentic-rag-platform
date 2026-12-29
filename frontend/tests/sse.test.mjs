@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { resetSandbox } from '../src/lib/api.js';
 import {
   formatCitationKind,
   formatCitationLocation,
@@ -411,6 +412,7 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
     assert.equal(result.outcome, 'answer');
     assert.equal(capturedUrl, 'https://api.example.com/api/chat');
     assert.equal(capturedInit.method, 'POST');
+    assert.equal(capturedInit.credentials, 'same-origin');
     assert.equal(capturedInit.headers['Content-Type'], 'application/json');
     assert.equal(capturedInit.headers.Accept, 'text/event-stream');
     assert.deepEqual(JSON.parse(capturedInit.body), {
@@ -437,6 +439,31 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
 
     assert.equal(result.outcome, 'aborted');
     assert.equal(fetchCalled, false);
+  });
+
+  it('calls POST /api/sandbox/reset with same-origin credentials', async () => {
+    let capturedUrl = '';
+    let capturedInit = null;
+
+    const data = await resetSandbox({
+      apiBase: '',
+      fetchImpl: async (url, init) => {
+        capturedUrl = url;
+        capturedInit = init;
+        return new Response(
+          JSON.stringify({ reset: true, workspace_id: 'sb-123' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      },
+    });
+
+    assert.equal(capturedUrl, '/api/sandbox/reset');
+    assert.equal(capturedInit.method, 'POST');
+    assert.equal(capturedInit.credentials, 'same-origin');
+    assert.deepEqual(data, { reset: true, workspace_id: 'sb-123' });
   });
 });
 

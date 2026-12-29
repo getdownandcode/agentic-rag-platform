@@ -512,6 +512,7 @@ export async function streamChat({
   try {
     response = await fetchImpl(endpoint, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',

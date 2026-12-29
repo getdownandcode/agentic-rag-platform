@@ -320,7 +320,7 @@ export function Header({
             onSelectWorkspace={onSelectWorkspace}
           />
 
-          {config?.uploads_enabled === false ? null : showNewForm ? (
+          {config?.uploads_enabled === false || config?.sandbox_mode ? null : showNewForm ? (
             <form className="new-workspace-form" onSubmit={handleSubmitNew}>
               <label htmlFor="new-workspace-input" className="sr-only">
                 New workspace name

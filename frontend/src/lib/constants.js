@@ -8,6 +8,10 @@ export const ACCEPTED_INPUT_ATTR = ACCEPTED_FORMATS.join(',');
 
 export const DEFAULT_CONFIG = {
   uploads_enabled: true,
+  sandbox_mode: false,
+  sandbox_ttl_seconds: 900,
+  sandbox_max_docs: 6,
+  sandbox_max_upload_bytes: 4 * 1024 * 1024,
   sample_enabled: true,
   retrieval_mode: 'hybrid',
   provider: 'local',

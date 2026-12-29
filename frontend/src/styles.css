@@ -951,6 +951,46 @@ label[for] {
   color: var(--cf-text-subtle);
 }
 
+.upload-sandbox-note {
+  margin: 0;
+  font-size: 0.78125rem; /* 12.5px */
+  color: var(--cf-link);
+  line-height: 1.35;
+}
+
+.sandbox-info-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  background-color: var(--cf-recessed);
+  border: 1px solid var(--cf-line);
+  border-radius: var(--radius-md);
+  font-size: 0.78125rem; /* 12.5px */
+  line-height: 1.35;
+  color: var(--cf-text);
+}
+
+.sandbox-info-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.sandbox-wipe-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sandbox-wipe-prompt {
+  font-weight: 600;
+  color: var(--status-danger-text);
+}
+
 .library-notice {
   display: flex;
   align-items: flex-start;
