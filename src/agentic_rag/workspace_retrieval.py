@@ -12,6 +12,7 @@ from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
 logger = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_FILE_EXT_TOKENS = frozenset({"pdf", "docx", "md", "markdown", "txt", "csv"})
 _RRF_K = 60
 _MIN_VECTOR_ONLY_SCORE = 0.28
 
@@ -171,7 +172,8 @@ def _is_relevant_hit(
     in_fts: bool,
     vector_score: float | None,
 ) -> bool:
-    haystack = f"{hit.text} {hit.heading_path or ''} {hit.filename}"
+    body_text = f"{hit.text} {hit.heading_path or ''}"
+    haystack = f"{body_text} {hit.filename}"
     overlap = _term_overlap_count(query_terms, haystack)
     total = len(query_terms)
     if total == 0:
@@ -182,17 +184,32 @@ def _is_relevant_hit(
 
     if overlap == 0:
         return False
-    if total <= 2:
-        return overlap >= 1
-    if total == 3:
-        return overlap >= 2
-    # Longer queries (4+ terms): guard against accidental matches on a lone
-    # generic word plus a year/number or filename token.
-    non_digit_terms = [t for t in query_terms if not t.isdigit()]
-    body_non_digit = _term_overlap_count(non_digit_terms, f"{hit.text} {hit.heading_path or ''}")
-    if non_digit_terms and body_non_digit < 2:
+
+    # Prevent filename extensions and exact filename tokens from inflating relevance.
+    fn_tokens = set(_TOKEN_RE.findall(hit.filename.lower()))
+    non_ext_terms = [t for t in query_terms if t not in _FILE_EXT_TOKENS]
+    effective_terms = non_ext_terms or list(query_terms)
+    eff_total = len(effective_terms)
+    eff_overlap = _term_overlap_count(effective_terms, haystack)
+    body_terms = [t for t in effective_terms if t not in fn_tokens]
+    check_terms = body_terms or effective_terms
+    body_overlap = _term_overlap_count(check_terms, body_text)
+
+    if body_overlap == 0:
         return False
-    return overlap >= 3 or (overlap / total) >= 0.5
+    if eff_total <= 2:
+        return eff_overlap >= 1
+    if eff_total == 3:
+        return eff_overlap >= 2
+    # Longer queries (4+ terms): guard against accidental matches on a lone
+    # generic word plus a year/number or filename tokens, while still allowing
+    # cross-doc questions whose topic words coincide with a short filename stem.
+    non_digit_terms = [t for t in check_terms if not t.isdigit()]
+    body_non_digit = _term_overlap_count(non_digit_terms, body_text)
+    min_body = 2 if len(non_digit_terms) >= 2 else len(non_digit_terms)
+    if body_non_digit < min_body:
+        return False
+    return eff_overlap >= 3 or (eff_overlap / eff_total) >= 0.5
 
 
 def _diversify_hits(hits: Sequence[WorkspaceChunkHit], limit: int) -> list[WorkspaceChunkHit]:

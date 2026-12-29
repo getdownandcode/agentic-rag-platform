@@ -1,0 +1,19 @@
+﻿item_name,category,warehouse,units,unit_cost_usd,line_total_usd,notes
+Insulin Vial Pack (10mL),Cold Chain,North Clinic,20,$62.00,"$1,240.00","Refrigerated, 2-8C storage required"
+Vaccine Carrier Tote, Cold Chain ,South Annex,10,85.00,850.00,"Insulated hard shell, gel packs included"
+Thermal Data Logger,Cold Chain,  north clinic ,15,$45.50,$682.50,"USB export, NIST traceable"
+Cryo Storage Boxes,Cold Chain ,South Annex  ,25,24.00,$600.00,"81-cell polycarbonate, freezer safe"
+
+Rapid Strep Test Kit,Diagnostics,North Clinic,40,$18.50,$740.00,"Box of 25 swabs, CLIA waived"
+Point-of-Care Glucose Meter, Diagnostics ,SOUTH ANNEX,12,110.00,"$1,320.00","Includes test strips, control solution"
+Digital Pulse Oximeter,Diagnostics,South Annex,30,$32.00,960.00,"Fingertip sensor, AAA batteries"
+Blood Pressure Cuff Set,Diagnostics ,North Clinic  ,18,$55.00,$990.00,"Adult and pediatric, latex-free"
+
+Sterile Saline 500mL,Consumables,North Clinic,100,4.50,$450.00,"IV grade, sealed case"
+Disposable Syringes 5mL, Consumables,South Annex,200,$1.25,250.00,"Luer-lock, sterile individually wrapped"
+Alcohol Prep Pads (200ct),Consumables ,north clinic,80,$3.00,$240.00,"70% isopropyl, medium size"
+Adhesive Bandage Roll,Consumables,South Annex,50,$6.20,310.00,"2-inch width, hypoallergenic"
+Nitrile Exam Gloves (Box),PPE,North Clinic,60,$14.00,$840.00,"Powder-free, medium and large mix"
+N95 Respirator Masks (Case), PPE ,South Annex,20,$82.50,"$1,650.00","NIOSH approved, individually sealed"
+Isolation Gowns (Pack),PPE,North Clinic,35,22.00,$770.00,"Level 2 fluid resistant, blue"
+Face Shield Visors,PPE  ,south annex ,45,$5.50,247.50,"Anti-fog, elastic headband"

@@ -38,7 +38,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
 _BULLET_LINE_RE = re.compile(r"^[ \t]*[-*•][ \t]+")
 _HEADING_LINE_RE = re.compile(
-    r"^(?:#{1,6}\s+.+|={2,}\s*.+\s*={2,}|\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,80}|"
+    r"^(?:#{1,6}\s+.+|={2,}\s*.+\s*={2,}|\d+(?:\.\d+)*\.?\s+[A-Z][^.\n]{2,80}|"
     r"Version\s+\d+(?:\.\d+)*\s*[-–—]\s*Page\s+\d+.*)$"
 )
 _CLAUSE_SPLIT_RE = re.compile(
@@ -437,6 +437,13 @@ def _split_text_units_with_spans(text: str) -> list[tuple[int, int, str]]:
                 sent_start = 0
                 for sm in re.finditer(r"(?<=[.!?])[ \t\n]+(?=[A-Z0-9])", sub):
                     part_end = sm.start()
+                    prefix_piece = sub[sent_start:part_end].strip()
+                    # Keep short numbered clause labels (e.g. "9.2 Venue.") attached to their body sentence.
+                    if re.fullmatch(
+                        r"\d+(?:\.\d+)*(?:\([a-z0-9]+\))?\s+[A-Za-z0-9 ,/'&-]{1,48}\.",
+                        prefix_piece,
+                    ):
+                        continue
                     abs_s = block_offset + ss + sent_start
                     abs_e = block_offset + ss + part_end
                     piece = text[abs_s:abs_e].strip()
@@ -473,7 +480,7 @@ def _split_claim_sentences(text: str) -> list[str]:
     return sentences
 
 
-def _select_best_excerpt(question: str, text: str, max_len: int = 480) -> str:
+def _select_best_excerpt(question: str, text: str, max_len: int = 760) -> str:
     stripped = text.strip()
     if not stripped:
         return ""
@@ -484,6 +491,11 @@ def _select_best_excerpt(question: str, text: str, max_len: int = 480) -> str:
     safe_units = [u for u in raw_units if not _is_injection_sentence(u[2])]
     if not safe_units:
         safe_units = raw_units
+
+    # Keep short, clean sections (especially compact Markdown tables) intact rather than
+    # clipping trailing rows or context that the question references indirectly.
+    if len(safe_units) == len(raw_units) and len(stripped) <= min(max_len, 640):
+        return stripped
 
     body_units = [u for u in safe_units if not _is_heading_only_unit(u[2])]
     candidates = body_units or safe_units
@@ -592,6 +604,31 @@ def _extract_claims_from_hit(hit: WorkspaceChunkHit, evidence_index: int) -> lis
     return claims
 
 
+_GENERIC_CONFLICT_TOKENS = frozenset(
+    {
+        "section",
+        "clause",
+        "shall",
+        "party",
+        "parties",
+        "either",
+        "under",
+        "event",
+        "period",
+        "term",
+        "terms",
+        "written",
+        "prior",
+        "following",
+        "required",
+        "end",
+        "date",
+        "current",
+        "then",
+    }
+)
+
+
 def _detect_contradictions(
     question: str,
     hits: Sequence[WorkspaceChunkHit],
@@ -617,8 +654,16 @@ def _detect_contradictions(
             pair_key = (frozenset({ca.doc_id, cb.doc_id}), ca.unit_family)
             if pair_key in seen_pairs:
                 continue
-            shared = sorted(ca.topic_tokens & cb.topic_tokens)
-            shared_with_q = sorted(set(shared) & q_norms)
+            fn_norms = {
+                normalize_token(w)
+                for w in _WORD_RE.findall(f"{ca.filename} {cb.filename}".lower())
+                if len(w) >= 2
+            }
+            shared_all = sorted(ca.topic_tokens & cb.topic_tokens)
+            shared = [t for t in shared_all if t not in fn_norms]
+            shared_with_q = [
+                t for t in shared if t in q_norms and t not in _GENERIC_CONFLICT_TOKENS
+            ]
             if len(shared) < 2:
                 continue
             if q_norms and len(shared_with_q) == 0:
@@ -1283,20 +1328,42 @@ class WorkspaceAgent:
         )
         mentioned_docs = _find_mentioned_docs(match_text, ready_docs)
 
+        # Strip explicit filename literals (with extensions) so they don't inflate
+        # BM25/overlap scores for unrelated chunks or trigger cross-file extension leaks.
+        explicit_files = [
+            doc
+            for doc in mentioned_docs
+            if str(doc.get("filename") or "").strip().lower() in match_text.lower()
+        ]
+        search_query = query
+        for doc in explicit_files:
+            fn = str(doc.get("filename") or "").strip()
+            if fn:
+                search_query = re.sub(re.escape(fn), " ", search_query, flags=re.IGNORECASE)
+        search_query = re.sub(r"\s+", " ", search_query).strip() or query
+
         if len(mentioned_docs) >= 2:
             per_doc_limit = max(2, limit // len(mentioned_docs))
             per_doc_hits: list[list[WorkspaceChunkHit]] = []
             for doc in mentioned_docs:
                 doc_hits = self.searcher.search(
                     workspace_id,
-                    query,
+                    search_query,
                     document_ids=[doc["id"]],
                     limit=per_doc_limit,
                 )
                 if not doc_hits and original_question and original_question.strip() != query:
+                    fallback_q = original_question.strip()
+                    for mdoc in explicit_files:
+                        fn = str(mdoc.get("filename") or "").strip()
+                        if fn:
+                            fallback_q = re.sub(re.escape(fn), " ", fallback_q, flags=re.IGNORECASE)
+                    fallback_q = (
+                        re.sub(r"\s+", " ", fallback_q).strip() or original_question.strip()
+                    )
                     doc_hits = self.searcher.search(
                         workspace_id,
-                        original_question.strip(),
+                        fallback_q,
                         document_ids=[doc["id"]],
                         limit=per_doc_limit,
                     )
@@ -1311,10 +1378,14 @@ class WorkspaceAgent:
                         seen_ids.add(dh[i].chunk_id)
             return hits
 
+        effective_doc_ids = document_ids
+        if len(explicit_files) == 1 and not _COMPARISON_TERMS_RE.search(match_text):
+            effective_doc_ids = [explicit_files[0]["id"]]
+
         hits = self.searcher.search(
             workspace_id,
-            query,
-            document_ids=document_ids,
+            search_query,
+            document_ids=effective_doc_ids,
             limit=limit,
         )
         if _COMPARISON_TERMS_RE.search(match_text) and len(ready_docs) >= 2:
@@ -1729,10 +1800,13 @@ class WorkspaceAgent:
                     and len(matched) >= 2
                     and (
                         bool(novel)
-                        and (len(matched) / best_match_count) >= 0.5
-                        or (len(matched) / best_match_count) >= 0.85
+                        and (len(matched) / best_match_count) >= 0.45
+                        or (
+                            (len(matched) / best_match_count) >= 0.85
+                            and hits[idx].document_id
+                            not in {hits[i].document_id for i in selected_indices}
+                        )
                     )
-                    and hits[idx].document_id not in {hits[i].document_id for i in selected_indices}
                 )
                 if len(novel) >= 2 or is_strong_relative:
                     cand = (len(novel), len(matched), -idx)

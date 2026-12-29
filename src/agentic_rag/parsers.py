@@ -37,6 +37,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _EQUALS_HEADING_RE = re.compile(r"^={2,}\s*(.+?)\s*={2,}$")
 _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,80}$")
+_TOP_LEVEL_PDF_HEADING_RE = re.compile(r"^\d+\.\s+[A-Z][^\n]{2,78}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _NUMERIC_CLEAN_RE = re.compile(r"^[+-]?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
 _CHUNK_NAMESPACE = uuid.UUID("72b4e5a1-3c9f-51d0-9b48-11f90c2e6a42")
@@ -445,6 +446,37 @@ def _parse_docx(
     return chunks
 
 
+def _split_pdf_page_sections(
+    cleaned_lines: list[str],
+    default_section: str | None,
+) -> list[tuple[str | None, str]]:
+    """Split a PDF page on blank-line-preceded top-level numbered headings when multiple exist."""
+    heading_indices: list[int] = []
+    for idx, raw_line in enumerate(cleaned_lines):
+        stripped = raw_line.strip()
+        if not stripped or stripped.endswith("."):
+            continue
+        prev_blank = idx == 0 or not cleaned_lines[idx - 1].strip()
+        if prev_blank and _TOP_LEVEL_PDF_HEADING_RE.match(stripped):
+            heading_indices.append(idx)
+
+    if len(heading_indices) < 2:
+        page_text = "\n".join(cleaned_lines).strip()
+        return [(default_section, page_text)] if page_text else []
+
+    sections: list[tuple[str | None, str]] = []
+    preamble = "\n".join(cleaned_lines[: heading_indices[0]]).strip()
+    if preamble:
+        sections.append((default_section, preamble))
+    for pos, start_idx in enumerate(heading_indices):
+        end_idx = heading_indices[pos + 1] if pos + 1 < len(heading_indices) else len(cleaned_lines)
+        heading_text = cleaned_lines[start_idx].strip()[:90]
+        body = "\n".join(cleaned_lines[start_idx:end_idx]).strip()
+        if body:
+            sections.append((heading_text, body))
+    return sections
+
+
 def _parse_pdf_pdftotext(
     path: Path,
     *,
@@ -473,33 +505,34 @@ def _parse_pdf_pdftotext(
         if not page_text:
             continue
         nonempty_lines = [ln.strip() for ln in cleaned_lines if ln.strip()]
-        section: str | None = None
+        default_section: str | None = None
         for candidate in nonempty_lines[:10]:
             if _NUMBERED_HEADING_RE.match(candidate):
-                section = candidate[:90]
+                default_section = candidate[:90]
                 break
             atx_match = _ATX_HEADING_RE.match(candidate)
             if atx_match:
-                section = atx_match.group(2).strip()[:90]
+                default_section = atx_match.group(2).strip()[:90]
                 break
             eq_match = _EQUALS_HEADING_RE.match(candidate)
             if eq_match:
-                section = eq_match.group(1).strip()[:90]
+                default_section = eq_match.group(1).strip()[:90]
                 break
-        if section is None and nonempty_lines and _looks_like_heading(nonempty_lines[0]):
-            section = nonempty_lines[0][:90]
-        for piece in _split_long_block(page_text, max_chars=max_chars):
-            loc = f"Page {page_no}" + (f" · {section}" if section else "")
-            chunks.append(
-                StoredChunkInput(
-                    id=make_workspace_chunk_id(workspace_id, document_id, len(chunks), piece),
-                    text=piece,
-                    page=page_no,
-                    section=section,
-                    heading_path=section,
-                    location_label=loc,
+        if default_section is None and nonempty_lines and _looks_like_heading(nonempty_lines[0]):
+            default_section = nonempty_lines[0][:90]
+        for section, section_text in _split_pdf_page_sections(cleaned_lines, default_section):
+            for piece in _split_long_block(section_text, max_chars=max_chars):
+                loc = f"Page {page_no}" + (f" · {section}" if section else "")
+                chunks.append(
+                    StoredChunkInput(
+                        id=make_workspace_chunk_id(workspace_id, document_id, len(chunks), piece),
+                        text=piece,
+                        page=page_no,
+                        section=section,
+                        heading_path=section,
+                        location_label=loc,
+                    )
                 )
-            )
     return chunks
 
 
