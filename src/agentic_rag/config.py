@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     rerank_model: str = "BAAI/bge-reranker-base"
 
     # Local workspace library & ingestion settings
+    sample_data_dir: Path = Path("data/evaluation/harbordesk_pack/files")
     uploads_enabled: bool | None = None
     storage_dir: Path = Path("data/storage")
     workspace_db_path: Path | None = None

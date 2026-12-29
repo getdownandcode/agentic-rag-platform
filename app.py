@@ -10,6 +10,8 @@ cfg = app.state.settings
 updates: dict[str, Path] = {}
 if not cfg.demo_data_dir.is_absolute():
     updates["demo_data_dir"] = (root / cfg.demo_data_dir).resolve()
+if not cfg.sample_data_dir.is_absolute():
+    updates["sample_data_dir"] = (root / cfg.sample_data_dir).resolve()
 effective_storage = cfg.effective_storage_dir
 if not effective_storage.is_absolute():
     updates["storage_dir"] = (root / effective_storage).resolve()

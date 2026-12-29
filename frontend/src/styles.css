@@ -1351,6 +1351,10 @@ label[for] {
   gap: 10px;
 }
 
+.empty-actions-followup {
+  margin-top: 20px;
+}
+
 .suggestion-card {
   display: flex;
   align-items: center;

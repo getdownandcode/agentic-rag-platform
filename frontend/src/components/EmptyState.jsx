@@ -2,11 +2,15 @@ import { buildPromptSuggestions } from '../lib/constants.js';
 
 export function EmptyState({
   documents,
+  scopedDocuments,
+  hasHarborDeskSample,
+  isSandboxWorkspace,
   uploadsEnabled,
-  sampleEnabled,
+  sampleActionLabel,
   isLoadingSample,
   onSelectExample,
   onLoadSample,
+  onOpenSandbox,
   onOpenLibrary,
   libraryOpen,
   isLoading,
@@ -24,7 +28,9 @@ export function EmptyState({
           ? 'Indexing documents…'
           : documents.length > 0
             ? 'Check your documents'
-            : 'Start with a document';
+            : isSandboxWorkspace
+              ? 'Ask about your own files'
+              : 'Start with a document';
     const description = isLoading
       ? null
       : loadError
@@ -33,7 +39,11 @@ export function EmptyState({
           ? 'You can ask a question as soon as a document is ready.'
           : documents.length > 0
             ? 'Open the library to see what failed and retry indexing.'
-            : 'Add files to this workspace, then ask questions and open citations to check the evidence.';
+            : isSandboxWorkspace
+              ? 'Upload files to your temporary sandbox. Once they’re ready, ask a question and open the citations to check the answer.'
+              : sampleActionLabel && uploadsEnabled
+                ? 'Try the five HarborDesk sample files or upload your own from the document library.'
+                : 'Once documents are ready, you can ask questions and open the citations to check the answers.';
 
     return (
       <section className="empty-state" aria-labelledby="empty-state-heading">
@@ -45,19 +55,23 @@ export function EmptyState({
               <button type="button" className="kumo-btn kumo-btn-primary" onClick={() => window.location.reload()}>
                 Reload workspace
               </button>
+            ) : onOpenSandbox ? (
+              <button type="button" className="kumo-btn kumo-btn-secondary" onClick={onOpenSandbox}>
+                Use my files in the sandbox
+              </button>
             ) : !libraryOpen && uploadsEnabled ? (
               <button type="button" className="kumo-btn kumo-btn-primary" onClick={onOpenLibrary}>
-                Open library
+                Open document library
               </button>
             ) : null}
-            {!loadError && sampleEnabled ? (
+            {!loadError && sampleActionLabel ? (
               <button
                 type="button"
                 className="kumo-btn kumo-btn-secondary"
                 disabled={isLoadingSample}
                 onClick={onLoadSample}
               >
-                {isLoadingSample ? 'Loading sample…' : 'Load sample collection'}
+                {isLoadingSample ? 'Loading HarborDesk sample…' : sampleActionLabel}
               </button>
             ) : null}
           </div>
@@ -68,10 +82,16 @@ export function EmptyState({
 
   return (
     <section className="empty-state" aria-labelledby="empty-state-heading">
-      <h2 id="empty-state-heading" className="empty-heading">Ask your documents</h2>
-      <p className="empty-description">Get answers with sources you can open and check.</p>
+      <h2 id="empty-state-heading" className="empty-heading">
+        {hasHarborDeskSample ? 'Explore the HarborDesk sample' : 'Ask your documents'}
+      </h2>
+      <p className="empty-description">
+        {hasHarborDeskSample
+          ? 'Ask about a fictional cloud provider’s pricing, service agreements, security policies, or cloud spend. Open a citation to check the answer.'
+          : 'Get answers with sources you can open and check.'}
+      </p>
       <ul className="suggestions-list" aria-label="Suggested questions">
-        {buildPromptSuggestions(documents).map((example) => (
+        {buildPromptSuggestions(scopedDocuments).map((example) => (
           <li key={example.id}>
             <button
               type="button"
@@ -84,6 +104,13 @@ export function EmptyState({
           </li>
         ))}
       </ul>
+      {onOpenSandbox ? (
+        <div className="empty-actions empty-actions-followup">
+          <button type="button" className="kumo-btn kumo-btn-secondary" onClick={onOpenSandbox}>
+            Use my files in the sandbox
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }

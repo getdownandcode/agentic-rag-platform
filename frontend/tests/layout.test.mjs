@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { buildPromptSuggestions } from '../src/lib/constants.js';
 import {
   DEFAULT_LIBRARY_WIDTH,
   DEFAULT_VIEWER_WIDTH,
@@ -143,11 +144,12 @@ describe('filterSupportedUploadFiles', () => {
 });
 
 describe('hasSampleCollection', () => {
-  it('returns true when workspace is marked is_sample or contains microsoft-10k metadata', () => {
-    assert.equal(hasSampleCollection({ id: '1', is_sample: true }, []), true);
+  it('returns true when the workspace is marked is_sample or contains HarborDesk metadata', () => {
+    assert.equal(hasSampleCollection({ id: 'sample', is_sample: true }, []), true);
+    assert.equal(hasSampleCollection({ id: 'legacy-sample', is_sample: true }, []), false);
     assert.equal(
       hasSampleCollection({ id: '2', is_sample: false }, [
-        { id: 'd1', metadata: { sample_collection: 'microsoft-10k' } },
+        { id: 'd1', metadata: { sample_collection: 'harbordesk' } },
       ]),
       true,
     );
@@ -156,6 +158,23 @@ describe('hasSampleCollection', () => {
       false,
     );
     assert.equal(hasSampleCollection(null, []), false);
+  });
+});
+
+describe('buildPromptSuggestions', () => {
+  it('offers cross-document sample questions only when both files are in scope and ready', () => {
+    const pricing = { filename: 'harbordesk-pricing-sla-2026.pdf', status: 'ready' };
+    const addendum = { filename: 'harbordesk-enterprise-addendum.docx', status: 'ready' };
+
+    assert.deepEqual(buildPromptSuggestions([pricing, addendum]).map(({ id }) => id), [
+      'harbordesk-enterprise-pricing',
+      'harbordesk-cancellation',
+    ]);
+    assert.deepEqual(buildPromptSuggestions([pricing, { ...addendum, status: 'queued' }]).map(({ id }) => id), [
+      'harbordesk-enterprise-pricing',
+    ]);
+    assert.deepEqual(buildPromptSuggestions([pricing]).map(({ id }) => id), ['harbordesk-enterprise-pricing']);
+    assert.equal(buildPromptSuggestions([{ filename: 'team-policy.md', status: 'ready' }])[0].id, 'summarize-primary');
   });
 });
 

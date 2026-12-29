@@ -6,6 +6,36 @@ export const ACCEPTED_FORMATS = ['.pdf', '.docx', '.txt', '.md', '.markdown', '.
 
 export const ACCEPTED_INPUT_ATTR = ACCEPTED_FORMATS.join(',');
 
+export const HARBORDESK_SAMPLE_COLLECTION = 'harbordesk';
+export const HARBORDESK_SAMPLE_WORKSPACE_ID = 'sample';
+
+const HARBORDESK_PROMPTS = [
+  {
+    id: 'harbordesk-enterprise-pricing',
+    label: 'Find Enterprise pricing and seat minimum',
+    prompt: 'How much does the HarborDesk Enterprise Plan cost per seat per month, and what is the minimum seat count?',
+    filenames: ['harbordesk-pricing-sla-2026.pdf'],
+  },
+  {
+    id: 'harbordesk-cancellation',
+    label: 'Compare the two cancellation policies',
+    prompt: 'How many days of written cancellation notice are required before renewal?',
+    filenames: ['harbordesk-pricing-sla-2026.pdf', 'harbordesk-enterprise-addendum.docx'],
+  },
+  {
+    id: 'harbordesk-outage',
+    label: 'Check the requirements for an EU outage',
+    prompt: 'For an EU Enterprise outage, how long are audit logs retained and how quickly must the postmortem be published?',
+    filenames: ['harbordesk-security-handbook.md', 'harbordesk-incident-runbook.txt'],
+  },
+  {
+    id: 'harbordesk-cloud-spend',
+    label: 'Compare cloud spend in us-east and eu-west',
+    prompt: 'In harbordesk-q3-cloud-spend.csv, compare the total monthly_cost_usd for us-east versus eu-west and give the difference.',
+    filenames: ['harbordesk-q3-cloud-spend.csv'],
+  },
+];
+
 export const DEFAULT_CONFIG = {
   uploads_enabled: true,
   sandbox_mode: false,
@@ -62,6 +92,14 @@ export function buildPromptSuggestions(documents = []) {
   const ready = documents.filter((doc) => doc && doc.status === 'ready');
   if (ready.length === 0) {
     return [];
+  }
+
+  const readyFilenames = new Set(ready.map((doc) => doc.filename));
+  const sampleSuggestions = HARBORDESK_PROMPTS.filter(({ filenames }) =>
+    filenames.every((filename) => readyFilenames.has(filename)),
+  );
+  if (sampleSuggestions.length > 0) {
+    return sampleSuggestions;
   }
 
   const first = ready[0];

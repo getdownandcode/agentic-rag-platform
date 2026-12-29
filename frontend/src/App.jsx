@@ -11,13 +11,14 @@ import {
   getConfig,
   listDocuments,
   listWorkspaces,
-  loadMicrosoftSample,
+  loadHarborDeskSample,
   resetSandbox,
   retryDocument,
   uploadDocument,
 } from './lib/api.js';
 import {
   DEFAULT_CONFIG,
+  HARBORDESK_SAMPLE_WORKSPACE_ID,
   MAX_QUESTION_LENGTH,
   POLL_INTERVAL_MS,
 } from './lib/constants.js';
@@ -40,6 +41,7 @@ import {
 import { ChatRequestError, streamChat } from './lib/sse.js';
 
 const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
+const NO_DOCUMENTS = [];
 
 function getBrowserStorage() {
   if (typeof window === 'undefined') {
@@ -85,7 +87,7 @@ export default function App() {
   const [activeWorkspaceId, setActiveWorkspaceId] = useState('');
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
 
-  const [documents, setDocuments] = useState([]);
+  const [documentList, setDocumentList] = useState({ workspaceId: '', documents: NO_DOCUMENTS });
   const [isLoadingDocs, setIsLoadingDocs] = useState(false);
   const [docsError, setDocsError] = useState('');
   const [selectedDocIds, setSelectedDocIds] = useState([]);
@@ -171,6 +173,8 @@ export default function App() {
 
   activeWorkspaceRef.current = activeWorkspaceId;
 
+  const documents = documentList.workspaceId === activeWorkspaceId ? documentList.documents : NO_DOCUMENTS;
+
   const turns = useMemo(
     () => (activeWorkspaceId ? turnsByWorkspace[activeWorkspaceId] || [] : []),
     [turnsByWorkspace, activeWorkspaceId],
@@ -194,17 +198,30 @@ export default function App() {
   );
 
   const canUpload = Boolean(
-    config?.uploads_enabled !== false || (isSandboxMode && sandboxWorkspace),
+    (config?.uploads_enabled !== false && !activeWorkspace?.is_sample) ||
+      (isSandboxMode && sandboxWorkspace),
   );
 
   const isReadOnlyActive = Boolean(
-    !config?.uploads_enabled && (!isSandboxMode || activeWorkspace?.is_sample),
+    activeWorkspace?.is_sample || (!config?.uploads_enabled && !isSandboxMode),
   );
 
-  const showSampleAction = useMemo(
-    () => config?.sample_enabled !== false && !hasSampleCollection(activeWorkspace, documents),
-    [config?.sample_enabled, activeWorkspace, documents],
+  const sampleWorkspace = workspaces.find((ws) => ws.id === HARBORDESK_SAMPLE_WORKSPACE_ID && ws.is_sample);
+  const activeProviderConfig = config && sampleWorkspace?.id === activeWorkspaceId
+    ? { ...config, provider: 'extractive', model: 'extractive' }
+    : config;
+  const hasHarborDeskSample = hasSampleCollection(activeWorkspace, documents);
+  const canOpenSample = Boolean(sampleWorkspace && sampleWorkspace.id !== activeWorkspaceId);
+  const canLoadSample = Boolean(
+    activeWorkspace && documentList.workspaceId === activeWorkspaceId &&
+      !isSandboxMode && !isReadOnlyActive && !isLoadingDocs &&
+      config?.sample_enabled !== false && !hasHarborDeskSample,
   );
+  const sampleActionLabel = canOpenSample
+    ? 'Open HarborDesk sample'
+    : canLoadSample
+      ? 'Load HarborDesk sample'
+      : '';
 
   const selectedReadyDocs = useMemo(() => {
     const selectedSet = new Set(selectedDocIds);
@@ -257,7 +274,7 @@ export default function App() {
 
   const refreshDocuments = useCallback(async (workspaceId, { silent = false } = {}) => {
     if (!workspaceId) {
-      setDocuments([]);
+      setDocumentList({ workspaceId: '', documents: NO_DOCUMENTS });
       setDocsError('');
       return [];
     }
@@ -270,7 +287,7 @@ export default function App() {
         return [];
       }
       const nextDocs = Array.isArray(data?.documents) ? data.documents : [];
-      setDocuments(nextDocs);
+      setDocumentList({ workspaceId, documents: nextDocs });
       setDocsError('');
       // Drop selected IDs that no longer exist or are no longer ready.
       const readySet = new Set(
@@ -637,36 +654,42 @@ export default function App() {
   );
 
   const handleLoadSample = useCallback(async () => {
-    if (!activeWorkspaceId) return;
+    if (canOpenSample) {
+      handleSelectWorkspace(sampleWorkspace.id);
+      return;
+    }
+    if (!canLoadSample) return;
     setIsLoadingSample(true);
     setUploadMessage(null);
     try {
-      const result = await loadMicrosoftSample(activeWorkspaceId);
+      const result = await loadHarborDeskSample(activeWorkspaceId);
       await refreshDocuments(activeWorkspaceId, { silent: true });
+      if (activeWorkspaceRef.current !== activeWorkspaceId) return;
       const loadedCount = Array.isArray(result?.documents)
         ? result.documents.length
-        : result?.loaded
-          ? 2
-          : 0;
+        : Number(result?.loaded) || 0;
+      const text = loadedCount > 0
+        ? `HarborDesk sample loaded (${loadedCount} ${loadedCount === 1 ? 'document' : 'documents'}).`
+        : 'HarborDesk sample already loaded.';
       setUploadMessage({
         tone: 'neutral',
-        text:
-          loadedCount > 0
-            ? `Sample collection ready (${loadedCount} documents).`
-            : 'Sample collection already loaded.',
+        text,
       });
-      setAnnouncement('Loaded Microsoft 10-K sample collection.');
+      setAnnouncement(text);
     } catch (error) {
+      if (activeWorkspaceRef.current !== activeWorkspaceId) return;
+      const text = error?.message || 'Unable to load the HarborDesk sample.';
       setUploadMessage({
         tone: 'error',
-        text: error?.message || 'Unable to load sample collection.',
+        text,
       });
+      setAnnouncement(text);
     } finally {
       if (mountedRef.current) {
         setIsLoadingSample(false);
       }
     }
-  }, [activeWorkspaceId, refreshDocuments]);
+  }, [activeWorkspaceId, canLoadSample, canOpenSample, handleSelectWorkspace, refreshDocuments, sampleWorkspace]);
 
   const handleToggleDoc = useCallback((docId) => {
     setSelectedDocIds((prev) =>
@@ -935,6 +958,12 @@ export default function App() {
     setLibraryOpenState(false);
     if (!isDesktop) requestAnimationFrame(() => libraryTriggerRef.current?.focus());
   };
+  const openSandbox = isSandboxMode && activeWorkspace?.is_sample && sandboxWorkspace
+    ? () => {
+        handleSelectWorkspace(sandboxWorkspace.id);
+        openLibrary();
+      }
+    : null;
   const canJumpBack = Boolean(
     hasJumpBackTarget &&
       selectedTurn &&
@@ -959,7 +988,7 @@ export default function App() {
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
         isCreatingWorkspace={isCreatingWorkspace}
-        config={config}
+        config={activeProviderConfig}
         totalDocCount={documents.length}
         selectedDocCount={selectedReadyDocs.length}
         libraryOpen={libraryOpen}
@@ -996,7 +1025,7 @@ export default function App() {
           onRetryDoc={handleRetryDoc}
           onDeleteDoc={handleDeleteDoc}
           onLoadSample={handleLoadSample}
-          sampleEnabled={showSampleAction && (!isDesktop || documents.length > 0)}
+          sampleActionLabel={(!isDesktop || documents.length > 0 || turns.length > 0) ? sampleActionLabel : ''}
           isLoadingSample={isLoadingSample}
           config={config}
           canUpload={canUpload}
@@ -1082,11 +1111,15 @@ export default function App() {
               {turns.length === 0 ? (
                 <EmptyState
                   documents={documents}
+                  scopedDocuments={selectedReadyDocs.length > 0 ? selectedReadyDocs : documents}
+                  hasHarborDeskSample={hasHarborDeskSample}
+                  isSandboxWorkspace={Boolean(activeWorkspace?.is_sandbox)}
                   uploadsEnabled={canUpload}
-                  sampleEnabled={showSampleAction}
+                  sampleActionLabel={sampleActionLabel}
                   isLoadingSample={isLoadingSample}
                   onSelectExample={handleSelectExample}
                   onLoadSample={handleLoadSample}
+                  onOpenSandbox={openSandbox}
                   onOpenLibrary={openLibrary}
                   libraryOpen={libraryOpen}
                   isLoading={isLoadingDocs}

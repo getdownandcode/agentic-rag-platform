@@ -1,4 +1,4 @@
-"""Optional Microsoft 10-K sample loader and read-only demo descriptors."""
+"""Bundled HarborDesk documents and the historical Microsoft sample loader."""
 
 from __future__ import annotations
 
@@ -8,7 +8,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from agentic_rag.parsers import FORMAT_MEDIA_TYPES, make_workspace_chunk_id, parse_document
+from agentic_rag.parsers import (
+    FORMAT_MEDIA_TYPES,
+    detect_format,
+    make_workspace_chunk_id,
+    parse_document,
+)
 from agentic_rag.workspace_store import (
     StoredChunkInput,
     StoredTableInput,
@@ -18,6 +23,15 @@ from agentic_rag.workspace_store import (
 
 SAMPLE_COLLECTION = "microsoft-10k"
 READONLY_SAMPLE_WORKSPACE_ID = "sample"
+HARBORDESK_SAMPLE_COLLECTION = "harbordesk"
+HARBORDESK_SAMPLE_NAME = "HarborDesk Sample"
+_HARBORDESK_FILENAMES = (
+    "harbordesk-pricing-sla-2026.pdf",
+    "harbordesk-enterprise-addendum.docx",
+    "harbordesk-security-handbook.md",
+    "harbordesk-incident-runbook.txt",
+    "harbordesk-q3-cloud-spend.csv",
+)
 
 
 def _strip_fragment(url: str | None) -> str | None:
@@ -242,210 +256,43 @@ def load_microsoft_sample_into_workspace(
     return loaded
 
 
-def describe_readonly_sample_documents(demo_data_dir: Path) -> list[dict[str, Any]]:
-    """Return read-only sample document descriptors without writing anything to disk."""
-    base_dir = demo_data_dir.resolve()
-    docs: list[dict[str, Any]] = []
-
-    by_year = _load_chunks_by_year(base_dir)
-    for year, entries in by_year.items():
-        if not entries:
-            continue
-        short_yr = str(year)[-2:]
-        filename = f"microsoft-fy{short_yr}-10k-summary.md"
-        md_bytes = _render_year_markdown(year, entries).encode("utf-8")
-        base_url = _strip_fragment(
-            next((e.get("url") for e in entries if isinstance(e.get("url"), str)), None)
-        )
-        doc_meta: dict[str, Any] = {
-            "sample_collection": SAMPLE_COLLECTION,
-            "company": entries[0].get("company") or "Microsoft Corporation",
-            "year": year,
-        }
-        if base_url:
-            doc_meta["source_url"] = base_url
-        docs.append(
-            {
-                "id": f"sample-msft-fy{short_yr}",
-                "workspace_id": READONLY_SAMPLE_WORKSPACE_ID,
-                "filename": filename,
-                "format": "md",
-                "media_type": FORMAT_MEDIA_TYPES["md"],
-                "sha256": hashlib.sha256(md_bytes).hexdigest(),
-                "size_bytes": len(md_bytes),
-                "status": "ready",
-                "error_message": None,
-                "chunk_count": sum(1 for e in entries if str(e.get("text") or "").strip()),
-                "table_row_count": 0,
-                "metadata": doc_meta,
-                "created_at": "",
-                "updated_at": "",
-                "indexed_at": "",
-            }
-        )
-
-    csv_path = base_dir / "financials.csv"
-    if csv_path.is_file():
-        csv_bytes = csv_path.read_bytes()
-        parsed = parse_document(
-            csv_path,
-            workspace_id=READONLY_SAMPLE_WORKSPACE_ID,
-            document_id="sample-msft-financials",
-            filename="microsoft-financials.csv",
-            file_format="csv",
-        )
-        row_count = len(parsed.table.rows) if parsed.table is not None else 0
-        docs.append(
-            {
-                "id": "sample-msft-financials",
-                "workspace_id": READONLY_SAMPLE_WORKSPACE_ID,
-                "filename": "microsoft-financials.csv",
-                "format": "csv",
-                "media_type": FORMAT_MEDIA_TYPES["csv"],
-                "sha256": hashlib.sha256(csv_bytes).hexdigest(),
-                "size_bytes": len(csv_bytes),
-                "status": "ready",
-                "error_message": None,
-                "chunk_count": len(parsed.chunks),
-                "table_row_count": row_count,
-                "metadata": {
-                    "sample_collection": SAMPLE_COLLECTION,
-                    "source_url": "/demo/financials.csv",
-                },
-                "created_at": "",
-                "updated_at": "",
-                "indexed_at": "",
-            }
-        )
-
-    return docs
+def harbordesk_sample_files(sample_data_dir: Path) -> list[Path]:
+    """Return the bundled source files in display order."""
+    base_dir = sample_data_dir.resolve()
+    return [path for name in _HARBORDESK_FILENAMES if (path := base_dir / name).is_file()]
 
 
-def build_readonly_sample_preview(
-    demo_data_dir: Path,
-    document_id: str,
-    *,
-    page: int | None = None,
-    section: str | None = None,
-    row: int | None = None,
-    excerpt: str | None = None,
-) -> dict[str, Any] | None:
-    """Build a citation preview payload for read-only sample documents without disk writes."""
-    docs = describe_readonly_sample_documents(demo_data_dir)
-    doc = next((d for d in docs if d["id"] == document_id), None)
-    if doc is None:
-        return None
-
-    base_dir = demo_data_dir.resolve()
-    if document_id == "sample-msft-financials":
-        csv_path = base_dir / "financials.csv"
-        if not csv_path.is_file():
-            return None
-        parsed = parse_document(
-            csv_path,
-            workspace_id=READONLY_SAMPLE_WORKSPACE_ID,
-            document_id=document_id,
-            filename=doc["filename"],
-            file_format="csv",
-        )
-        if parsed.table is None:
-            return None
-        columns = parsed.table.columns
-        rows = parsed.table.rows
-        table_rows = [
-            {
-                "row_number": rn,
-                "values": [data.get(col, "") for col in columns],
-                "data": data,
-                "highlighted": row is not None and rn == row,
-            }
-            for rn, data in rows[:60]
-        ]
-        location_label = f"Row {row}" if row is not None else f"{len(rows)} rows"
-        return {
-            "document": doc,
-            "location_label": location_label,
-            "format": "csv",
-            "page": None,
-            "section": None,
-            "row_start": row,
-            "row_end": row,
-            "highlight_excerpt": excerpt,
-            "blocks": [],
-            "table": {
-                "columns": columns,
-                "numeric_columns": parsed.table.numeric_columns,
-                "total_rows": len(rows),
-                "rows": table_rows,
-            },
-            "content_url": "/demo/financials.csv",
-        }
-
-    by_year = _load_chunks_by_year(base_dir)
-    target_year = doc["metadata"].get("year")
-    entries = by_year.get(target_year, []) if isinstance(target_year, int) else []
-    chunks = _build_year_chunks(
-        workspace_id=READONLY_SAMPLE_WORKSPACE_ID,
-        document_id=document_id,
-        year=target_year if isinstance(target_year, int) else 0,
-        entries=entries,
-    )
-    excerpt_norm = (excerpt or "").strip().lower()
-    section_norm = (section or "").strip().lower()
-    blocks: list[dict[str, Any]] = []
-    first_match: StoredChunkInput | None = None
-    for chunk in chunks:
-        sec_val = (chunk.section or "").lower()
-        hp_val = (chunk.heading_path or "").lower()
-        matched = bool(
-            (page is not None and chunk.page == page)
-            or (section_norm and (section_norm == sec_val or section_norm in hp_val))
-            or (excerpt_norm and excerpt_norm in chunk.text.lower())
-        )
-        if matched and first_match is None:
-            first_match = chunk
-        blocks.append(
-            {
-                "id": chunk.id,
-                "text": chunk.text,
-                "page": chunk.page,
-                "section": chunk.section,
-                "heading": chunk.heading_path or chunk.section,
-                "line_start": None,
-                "line_end": None,
-                "location_label": chunk.location_label,
-                "highlighted": matched,
-            }
-        )
-
-    matched_url = (
-        first_match.metadata.get("source_url")
-        if first_match and first_match.metadata
-        else doc["metadata"].get("source_url")
-    )
-    return {
-        "document": doc,
-        "location_label": first_match.location_label if first_match else doc["filename"],
-        "format": "md",
-        "page": first_match.page if first_match else page,
-        "section": first_match.section if first_match else section,
-        "row_start": None,
-        "row_end": None,
-        "highlight_excerpt": excerpt,
-        "blocks": blocks,
-        "table": None,
-        "content_url": matched_url,
-    }
-
-
-def get_readonly_sample_markdown(demo_data_dir: Path, document_id: str) -> tuple[str, str] | None:
-    """Return (filename, markdown_text) for a read-only sample summary document."""
-    by_year = _load_chunks_by_year(demo_data_dir.resolve())
-    for year, entries in by_year.items():
-        short_yr = str(year)[-2:]
-        if document_id == f"sample-msft-fy{short_yr}":
-            return (
-                f"microsoft-fy{short_yr}-10k-summary.md",
-                _render_year_markdown(year, entries),
+def build_harbordesk_sample_store(sample_data_dir: Path) -> WorkspaceStore:
+    """Index the bundled sample once in a dedicated in-memory FTS5 store."""
+    wid = READONLY_SAMPLE_WORKSPACE_ID
+    store = WorkspaceStore(":memory:")
+    try:
+        store.ensure_workspace(wid, HARBORDESK_SAMPLE_NAME, is_sample=True)
+        for path in reversed(harbordesk_sample_files(sample_data_dir)):
+            doc_id = path.stem
+            file_format = detect_format(path.name)
+            content = path.read_bytes()
+            parsed = parse_document(
+                path,
+                workspace_id=wid,
+                document_id=doc_id,
+                filename=path.name,
+                file_format=file_format,
             )
-    return None
+            store.create_document(
+                workspace_id=wid,
+                filename=path.name,
+                file_format=file_format,
+                media_type=FORMAT_MEDIA_TYPES[file_format],
+                sha256=hashlib.sha256(content).hexdigest(),
+                size_bytes=len(content),
+                storage_path=str(path),
+                metadata={"sample_collection": HARBORDESK_SAMPLE_COLLECTION},
+                status="indexing",
+                document_id=doc_id,
+            )
+            store.replace_document_content(wid, doc_id, parsed.chunks, parsed.table)
+    except Exception:
+        store.close()
+        raise
+    return store

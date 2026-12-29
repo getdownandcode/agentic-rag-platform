@@ -101,9 +101,9 @@ export async function createWorkspace(name, options = {}) {
   return data;
 }
 
-export async function loadMicrosoftSample(workspaceId, options = {}) {
+export async function loadHarborDeskSample(workspaceId, options = {}) {
   const ws = encodeURIComponent(workspaceId);
-  const { data } = await requestJson(`/api/workspaces/${ws}/samples/microsoft`, {
+  const { data } = await requestJson(`/api/workspaces/${ws}/samples/harbordesk`, {
     ...options,
     method: 'POST',
   });

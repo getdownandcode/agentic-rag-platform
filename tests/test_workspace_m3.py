@@ -462,24 +462,40 @@ def test_microsoft_sample_loader_is_idempotent(tmp_path: Path) -> None:
         assert any("#page=49" in (c.get("url") or "") for c in ans["citations"])
 
 
+def test_local_harbordesk_sample_loader_is_idempotent(tmp_path: Path) -> None:
+    settings = _make_local_settings(tmp_path, _seed_sample_dir(tmp_path))
+    with TestClient(create_app(settings=settings, provider=None)) as client:
+        url = "/api/workspaces/default/samples/harbordesk"
+        first = client.post(url)
+        assert first.status_code == 200
+        docs = first.json()["documents"]
+        assert first.json()["loaded"] == 5
+        assert {doc["format"] for doc in docs} == {"csv", "docx", "md", "pdf", "txt"}
+        assert all(doc["status"] == "ready" for doc in docs)
+        assert all(doc["metadata"]["sample_collection"] == "harbordesk" for doc in docs)
+        second = client.post(url)
+        assert second.status_code == 200
+        assert second.json() == first.json()
+
+
 def test_readonly_hosted_demo_mode_never_writes_to_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.delenv("RAG_UPLOADS_ENABLED", raising=False)
-    demo_dir = _seed_sample_dir(tmp_path)
+
+    def fail_provider(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Sample chat must run without a provider.")
+
+    monkeypatch.setattr("agentic_rag.api.build_provider", fail_provider)
     storage_dir = tmp_path / "never-created-storage"
     settings = Settings(
         _env_file=None,
-        demo_data_dir=demo_dir,
         storage_dir=storage_dir,
-        retrieval_mode="demo",
-        llm_provider="none",
         uploads_enabled=False,
         sandbox_mode=False,
     )
-    app = create_app(settings=settings, provider=None)
-    with TestClient(app) as client:
+    with TestClient(create_app(settings=settings)) as client:
         cfg = client.get("/api/config").json()
         assert cfg["uploads_enabled"] is False
         assert cfg["sample_enabled"] is True
@@ -488,63 +504,79 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
         assert ws_resp.status_code == 200
         ws_data = ws_resp.json()
         assert ws_data["default_workspace_id"] == "sample"
-        assert ws_data["workspaces"][0]["id"] == "sample"
-        assert ws_data["workspaces"][0]["is_sample"] is True
-        assert ws_data["workspaces"][0]["document_count"] == 3
+        sample = ws_data["workspaces"][0]
+        assert sample["id"] == "sample"
+        assert sample["is_sample"] is True
+        assert sample["name"] == "HarborDesk Sample"
+        assert sample["document_count"] == 5
 
-        docs_resp = client.get("/api/workspaces/sample/documents")
+        docs_url = "/api/workspaces/sample/documents"
+        docs_resp = client.get(docs_url)
         assert docs_resp.status_code == 200
         sample_docs = docs_resp.json()["documents"]
-        assert len(sample_docs) == 3
-        assert all("storage_path" not in d for d in sample_docs)
+        assert {d["format"] for d in sample_docs} == {"csv", "docx", "md", "pdf", "txt"}
+        for doc in sample_docs:
+            assert doc["id"] == Path(doc["filename"]).stem
+            assert "storage_path" not in doc
+            assert doc["status"] == "ready"
+            url = f"{docs_url}/{doc['id']}"
+            assert client.get(url).json()["document"] == doc
+            content = client.get(f"{url}/content")
+            assert content.status_code == 200
+            assert content.content == (settings.sample_data_dir / doc["filename"]).read_bytes()
 
-        # Preview works in read-only sample mode without disk writes
-        prev = client.get(
-            "/api/workspaces/sample/documents/sample-msft-fy25/preview",
-            params={"page": 49},
-        )
-        assert prev.status_code == 200
-        assert (
-            prev.json()["content_url"]
-            == "https://annualreports.ai/wp-content/uploads/10k-form-microsoft-2025.pdf#page=49"
-        )
+        pdf_url = f"{docs_url}/harbordesk-pricing-sla-2026"
+        pdf_preview = client.get(f"{pdf_url}/preview", params={"page": 3})
+        assert pdf_preview.status_code == 200
+        assert pdf_preview.json()["content_url"] == f"{pdf_url}/content#page=3"
+        assert any(block["highlighted"] for block in pdf_preview.json()["blocks"])
 
-        # Mutations all return 403
+        csv_preview = client.get(
+            f"{docs_url}/harbordesk-q3-cloud-spend/preview", params={"row": 2, "row_end": 3}
+        )
+        assert csv_preview.status_code == 200
+        assert [
+            row["row_number"] for row in csv_preview.json()["table"]["rows"] if row["highlighted"]
+        ] == [2, 3]
+
         assert client.post("/api/workspaces", json={"name": "Nope"}).status_code == 403
+        assert client.post("/api/workspaces/sample/samples/harbordesk").status_code == 403
         assert client.post("/api/workspaces/sample/samples/microsoft").status_code == 403
         assert (
-            client.post(
-                "/api/workspaces/sample/documents",
-                files={"file": ("a.txt", b"hello", "text/plain")},
-            ).status_code
+            client.post(docs_url, files={"file": ("a.txt", b"hello", "text/plain")}).status_code
             == 403
         )
-        assert (
-            client.post("/api/workspaces/sample/documents/sample-msft-fy25/retry").status_code
-            == 403
-        )
-        assert client.delete("/api/workspaces/sample/documents/sample-msft-fy25").status_code == 403
+        assert client.post(f"{pdf_url}/retry").status_code == 403
+        assert client.delete(pdf_url).status_code == 403
 
-        # Chat on virtual sample workspace routes to legacy FinancialAgent safely
-        chat_resp = client.post(
+        question = "What is the Enterprise Plan monthly uptime guarantee?"
+        for body in ({"question": question}, {"question": question, "workspace_id": "sample"}):
+            chat_resp = client.post("/api/chat", json=body)
+            assert chat_resp.status_code == 200
+            event, answer = _parse_sse(chat_resp.text)[-1]
+            assert event == "answer"
+            assert "99.99%" in answer["answer"]
+            pdf_cite = next(
+                citation
+                for citation in answer["citations"]
+                if citation["document_id"] == "harbordesk-pricing-sla-2026"
+            )
+            assert client.get(pdf_cite["url"]).status_code == 200
+
+        scoped = client.post(
             "/api/chat",
             json={
-                "question": "How did Microsoft's operating margin change from FY24 to FY25?",
+                "question": question,
                 "workspace_id": "sample",
+                "document_ids": ["harbordesk-incident-runbook"],
             },
         )
-        assert chat_resp.status_code == 200
-        events = _parse_sse(chat_resp.text)
-        assert events[-1][0] == "answer"
-        assert "44.64%" in events[-1][1]["answer"]
-        assert "45.62%" in events[-1][1]["answer"]
-
-        # Unknown workspace returns 404 without creating storage dir
+        assert scoped.status_code == 200
+        scoped_answer = _parse_sse(scoped.text)[-1][1]
+        assert "99.99%" not in scoped_answer["answer"]
+        assert scoped_answer["citations"] == []
         assert (
-            client.post(
-                "/api/chat",
-                json={"question": "Test", "workspace_id": "other"},
-            ).status_code
+            client.post("/api/chat", json={"question": "Test", "workspace_id": "other"}).status_code
             == 404
         )
         assert not storage_dir.exists()

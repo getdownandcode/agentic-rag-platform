@@ -494,22 +494,24 @@ def test_sandbox_end_to_end_upload_chat_delete_and_sample_readonly(tmp_path: Pat
         sample_chat = client.post(
             "/api/chat",
             json={
-                "question": "How did Microsoft's operating margin change from FY24 to FY25?",
+                "question": "What is the Enterprise Plan monthly uptime guarantee?",
                 "workspace_id": "sample",
             },
         )
         assert sample_chat.status_code == 200
         assert f"{SANDBOX_COOKIE_NAME}=" in sample_chat.headers.get("set-cookie", "")
         sample_ans = _parse_sse(sample_chat.text)[-1][1]
-        assert "44.64%" in sample_ans["answer"]
-        assert "45.62%" in sample_ans["answer"]
+        assert "99.99%" in sample_ans["answer"]
+        assert any(
+            c["document_id"] == "harbordesk-pricing-sla-2026" for c in sample_ans["citations"]
+        )
 
         # Sample workspace remains readable and rejects mutations (403).
-        assert len(client.get("/api/workspaces/sample/documents").json()["documents"]) == 3
+        assert len(client.get("/api/workspaces/sample/documents").json()["documents"]) == 5
         assert (
             client.get(
-                "/api/workspaces/sample/documents/sample-msft-fy25/preview",
-                params={"page": 49},
+                "/api/workspaces/sample/documents/harbordesk-pricing-sla-2026/preview",
+                params={"page": 1},
             ).status_code
             == 200
         )
@@ -521,10 +523,17 @@ def test_sandbox_end_to_end_upload_chat_delete_and_sample_readonly(tmp_path: Pat
             == 403
         )
         assert (
-            client.post("/api/workspaces/sample/documents/sample-msft-fy25/retry").status_code
+            client.post(
+                "/api/workspaces/sample/documents/harbordesk-pricing-sla-2026/retry"
+            ).status_code
             == 403
         )
-        assert client.delete("/api/workspaces/sample/documents/sample-msft-fy25").status_code == 403
+        assert (
+            client.delete(
+                "/api/workspaces/sample/documents/harbordesk-pricing-sla-2026"
+            ).status_code
+            == 403
+        )
 
         # Upload synchronously into sandbox -> ready -> chat with citations -> delete -> abstention.
         ws_id = _get_sandbox_ws_id(client)

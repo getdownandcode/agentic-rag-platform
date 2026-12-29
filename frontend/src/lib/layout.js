@@ -1,3 +1,5 @@
+import { HARBORDESK_SAMPLE_COLLECTION, HARBORDESK_SAMPLE_WORKSPACE_ID } from './constants.js';
+
 export const LIBRARY_OPEN_KEY = 'rag-library-open';
 export const LIBRARY_WIDTH_KEY = 'rag-library-width';
 export const VIEWER_WIDTH_KEY = 'rag-viewer-width';
@@ -155,12 +157,12 @@ export function filterSupportedUploadFiles(fileList, acceptedFormats) {
 }
 
 export function hasSampleCollection(activeWorkspace, documents = []) {
-  if (activeWorkspace?.is_sample === true) {
+  if (activeWorkspace?.is_sample === true && activeWorkspace.id === HARBORDESK_SAMPLE_WORKSPACE_ID) {
     return true;
   }
   return (
     Array.isArray(documents) &&
-    documents.some((doc) => doc?.metadata?.sample_collection === 'microsoft-10k')
+    documents.some((doc) => doc?.metadata?.sample_collection === HARBORDESK_SAMPLE_COLLECTION)
   );
 }
 

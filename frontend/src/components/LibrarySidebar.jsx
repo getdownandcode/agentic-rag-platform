@@ -65,7 +65,7 @@ function LibraryBody({
   onRetryDoc,
   onDeleteDoc,
   onLoadSample,
-  sampleEnabled,
+  sampleActionLabel,
   isLoadingSample,
   config,
   canUpload,
@@ -528,7 +528,7 @@ function LibraryBody({
         )}
       </div>
 
-      {sampleEnabled ? (
+      {sampleActionLabel ? (
         <div className="library-footer">
           <p className="library-footer-label">Sample collection</p>
           <button
@@ -537,7 +537,7 @@ function LibraryBody({
             disabled={isLoadingSample}
             onClick={onLoadSample}
           >
-            {isLoadingSample ? 'Loading sample…' : 'Load Microsoft 10-K sample'}
+            {isLoadingSample ? 'Loading HarborDesk sample…' : sampleActionLabel}
           </button>
         </div>
       ) : null}

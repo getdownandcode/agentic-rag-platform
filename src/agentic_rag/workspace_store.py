@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -152,11 +152,29 @@ class WorkspaceStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
+        self._memory_uri = (
+            f"file:workspace-{uuid.uuid4().hex}?mode=memory&cache=shared"
+            if self.db_path == Path(":memory:")
+            else None
+        )
+        self._memory_connection = self._connect() if self._memory_uri else None
         self.init_schema()
 
+    def close(self) -> None:
+        """Release the connection keeping an in-memory workspace alive."""
+        with self._lock:
+            if self._memory_connection is not None:
+                self._memory_connection.close()
+                self._memory_connection = None
+
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        if self._memory_uri is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        else:
+            conn = sqlite3.connect(
+                self._memory_uri, uri=True, timeout=15.0, check_same_thread=False
+            )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
@@ -331,7 +349,13 @@ class WorkspaceStore:
             assert row is not None
             return self._row_to_workspace(row)
 
-    def create_workspace(self, name: str, *, workspace_id: str | None = None) -> dict[str, Any]:
+    def create_workspace(
+        self,
+        name: str,
+        *,
+        workspace_id: str | None = None,
+        reserved_ids: Collection[str] = (),
+    ) -> dict[str, Any]:
         display_name = name.strip()[:120]
         if not display_name:
             raise ValueError("Workspace name must not be empty.")
@@ -340,7 +364,10 @@ class WorkspaceStore:
         with self._lock, self._connect() as conn:
             candidate = base_id
             suffix = 2
-            while conn.execute("SELECT 1 FROM workspaces WHERE id = ?", (candidate,)).fetchone():
+            while (
+                candidate in reserved_ids
+                or conn.execute("SELECT 1 FROM workspaces WHERE id = ?", (candidate,)).fetchone()
+            ):
                 candidate = f"{base_id[:58]}-{suffix}"
                 suffix += 1
             conn.execute(

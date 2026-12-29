@@ -3,7 +3,7 @@
   "framework": "fastapi",
   "functions": {
     "app.py": {
-      "includeFiles": "data/public/**"
+      "includeFiles": "{data/public/**,data/evaluation/harbordesk_pack/files/**}"
     }
   },
   "headers": [
