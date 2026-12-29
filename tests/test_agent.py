@@ -627,6 +627,57 @@ def test_agent_gross_margin_does_not_substitute_operating_margin(tmp_path: Path)
     assert [c.page for c in result.citations] == [37]
 
 
+def test_agent_requires_document_evidence_for_explicit_financial_scope(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, llm_provider="none")
+    repo = CsvFinancialRepository(_make_demo_csv(tmp_path))
+    searcher = FakeSearcher(
+        [
+            FakeHit(
+                company="Northstar Components",
+                year=2025,
+                page=12,
+                title="FY25 operations",
+                text=(
+                    "Company-wide capital expenditures were $20 million. "
+                    "Consolidated gross margin was 35%. Product Atlas shipped in October."
+                ),
+                url="/demo/northstar-fy25.md",
+                score=1.0,
+            )
+        ]
+    )
+    agent = FinancialAgent(settings=settings, searcher=searcher, finance_repo=repo)
+    for question in (
+        "What were capital expenditures specifically in Lake County in FY25?",
+        "What was the FY25 gross margin of Product Atlas as a standalone product?",
+    ):
+        answer = asyncio.run(agent.run(ChatRequest(question=question, year=2025)))
+        assert "specific scope requested" in answer.answer
+        assert not answer.citations
+
+    searcher.hits.append(
+        FakeHit(
+            company="Northstar Components",
+            year=2025,
+            page=13,
+            title="FY25 product results",
+            text="Product Atlas gross margin was 28%.",
+            url="/demo/northstar-fy25.md",
+            score=2.0,
+        )
+    )
+    supported = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What was the FY25 gross margin of Product Atlas as a standalone product?",
+                year=2025,
+            )
+        )
+    )
+    assert "28%" in supported.answer
+    assert any(citation.page == 13 for citation in supported.citations)
+
+
 def test_agent_falls_back_after_validation_error_then_provider_error(tmp_path: Path) -> None:
     from agentic_rag.providers import ProviderResponseError
 

@@ -88,7 +88,13 @@ def test_answer_event_serializes_expected_shape() -> None:
         ],
     )
     dumped = event.model_dump(mode="json")
-    assert set(dumped.keys()) == {"answer", "answer_model", "citations", "tools"}
+    assert set(dumped.keys()) == {
+        "answer",
+        "answer_model",
+        "citations",
+        "tools",
+        "retrieved_sources",
+    }
     assert dumped["answer_model"] == "report-model"
     assert dumped["citations"][0]["id"] == "calc-1"
     assert dumped["citations"][0]["page"] is None

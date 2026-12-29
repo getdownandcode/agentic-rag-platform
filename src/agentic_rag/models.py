@@ -86,6 +86,17 @@ class StatusEvent(BaseModel):
     message: str
 
 
+class RetrievedSource(BaseModel):
+    """Location of a ranked passage delivered to the answer stage."""
+
+    document_id: str
+    filename: str
+    page: int | None = None
+    section: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+
+
 class AnswerEvent(BaseModel):
     """SSE answer event payload."""
 
@@ -95,6 +106,7 @@ class AnswerEvent(BaseModel):
     )
     citations: list[Citation] = Field(default_factory=list)
     tools: list[ToolTrace] = Field(default_factory=list)
+    retrieved_sources: list[RetrievedSource] | None = None
 
 
 class ErrorEvent(BaseModel):

@@ -55,6 +55,15 @@ _CAUSE_EVIDENCE = re.compile(r"\b(?:attribut\w*|due to|driven by|because)\b", re
 _NON_OPERATING_MARGIN_RE = re.compile(
     r"\b(?:gross|net|ebitda|contribution|product|segment|cloud)\s+margin\b", re.I
 )
+_EXPLICIT_LOCATION_SCOPE_RE = re.compile(
+    r"\bspecifically\s+in\s+([^?;,]+?)(?=\s+(?:in|during|for)\s+(?:fy\s*)?\d|\s*[?;,]|$)",
+    re.I,
+)
+_STANDALONE_MARGIN_SCOPE_RE = re.compile(
+    r"\b((?:gross|net|operating|ebitda|contribution)\s+margin)(?:\s+percentage)?\s+"
+    r"(?:of|for)\s+(.+?)\s+as\s+a\s+standalone\b",
+    re.I,
+)
 _NON_TABLE_DOC_RE = re.compile(
     r"\b(?:eps|earnings\s+per\s+share|diluted|net\s+income|service\s+and\s+other|"
     r"cash\s+flow|property\s+and\s+equipment|capex|capital\s+expenditure\w*|"
@@ -284,6 +293,29 @@ def _is_margin_question(question: str) -> bool:
     if _NON_OPERATING_MARGIN_RE.search(lowered) or "standalone" in lowered:
         return False
     return any(term in lowered for term in _MARGIN_KEYWORDS)
+
+
+def _missing_explicit_scope(question: str, evidence: Sequence[EvidenceItem]) -> bool:
+    """Require document support for explicit geographic or standalone margin scope."""
+    location = _EXPLICIT_LOCATION_SCOPE_RE.search(question)
+    standalone = _STANDALONE_MARGIN_SCOPE_RE.search(question)
+    if location is None and standalone is None:
+        return False
+
+    def contains(text: str, phrase: str) -> bool:
+        return bool(re.search(rf"\b{re.escape(phrase.strip())}\b", text, re.I))
+
+    documents = [item.text for item in evidence if item.kind == "document"]
+    if location is not None and not any(contains(text, location[1]) for text in documents):
+        return True
+    if standalone is not None:
+        metric, subject = standalone.groups()
+        return not any(
+            contains(sentence, subject) and contains(sentence, metric)
+            for text in documents
+            for sentence in _SENTENCE_SPLIT_RE.split(text)
+        )
+    return False
 
 
 def _needs_document_evidence(question: str) -> bool:
@@ -1357,6 +1389,13 @@ class FinancialAgent:
         if not ctx.evidence:
             return AnswerEvent(
                 answer="I could not find supporting evidence to answer this question.",
+                citations=[],
+                tools=ctx.tools,
+            )
+
+        if _missing_explicit_scope(ctx.request.question, ctx.evidence):
+            return AnswerEvent(
+                answer="I could not find supporting evidence for the specific scope requested.",
                 citations=[],
                 tools=ctx.tools,
             )

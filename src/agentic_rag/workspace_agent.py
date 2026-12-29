@@ -21,6 +21,7 @@ from agentic_rag.models import (
     DraftAnswer,
     EvidenceItem,
     QuotedClaim,
+    RetrievedSource,
     ToolTrace,
 )
 from agentic_rag.providers import LLMProvider, ProviderError
@@ -43,7 +44,8 @@ _HEADING_LINE_RE = re.compile(
     r"Version\s+\d+(?:\.\d+)*\s*[-–—]\s*Page\s+\d+.*)$"
 )
 _CLAUSE_SPLIT_RE = re.compile(
-    r"\s*;\s+|\s*,\s+(?:and|while|whereas)\s+|\s+and\s+(?=(?:what|which|how|find|compute|calculate|show|list)\b)",
+    r"\s*;\s+|\s*,\s+(?:and|while|whereas)\s+|"
+    r"\s+and\s+(?=(?:what|which|how|when|where|who|why|find|compute|calculate|show|list)\b)",
     re.IGNORECASE,
 )
 _UNIT_SUFFIX_TOKENS = frozenset(
@@ -322,6 +324,20 @@ def _format_hit_location(hit: WorkspaceChunkHit) -> str:
     if hit.section:
         return f"Section: {hit.section}"
     return hit.filename
+
+
+def _retrieved_sources(hits: Sequence[WorkspaceChunkHit]) -> list[RetrievedSource]:
+    return [
+        RetrievedSource(
+            document_id=hit.document_id,
+            filename=hit.filename,
+            page=hit.page,
+            section=hit.heading_path,
+            row_start=hit.row_start,
+            row_end=hit.row_end,
+        )
+        for hit in hits
+    ]
 
 
 def _is_injection_sentence(sentence: str) -> bool:
@@ -676,7 +692,7 @@ def _detect_contradictions(
             ]
             if len(shared) < 2:
                 continue
-            if q_norms and len(shared_with_q) == 0:
+            if len(shared_with_q) < 2:
                 continue
             score = len(shared_with_q) * 3 + len(shared)
             candidates.append(
@@ -953,6 +969,15 @@ def _detect_clause_table_intents(
                         "filters": single_filters,
                     }
                 )
+
+    grouped_columns = {intent["column"] for intent in intents if "group_column" in intent}
+    if grouped_columns and not re.search(r"\b(?:overall|grand total|across all)\b", clause, re.I):
+        # A grouped comparison already returns each group's total.
+        intents = [
+            intent
+            for intent in intents
+            if intent["operation"] != "sum" or intent["column"] not in grouped_columns
+        ]
 
     if not intents and wants_rows and (col_matches or single_filters or file_hit):
         intents.append(
@@ -1411,6 +1436,21 @@ class WorkspaceAgent:
             document_ids=effective_doc_ids,
             limit=limit,
         )
+        clauses = _CLAUSE_SPLIT_RE.split(search_query, maxsplit=2)
+        if len(clauses) > 1 and limit > 1:
+            # Each clause may ask for an independent fact whose source has too
+            # little overlap with the combined query to survive relevance filtering.
+            ranked_hits = {hit.chunk_id: hit for hit in hits[:1]}
+            for clause in clauses:
+                if len(extract_query_terms(clause)) < 2:
+                    continue
+                for hit in self.searcher.search(
+                    workspace_id, clause, document_ids=effective_doc_ids, limit=1
+                ):
+                    ranked_hits.setdefault(hit.chunk_id, hit)
+            for hit in hits:
+                ranked_hits.setdefault(hit.chunk_id, hit)
+            hits = list(ranked_hits.values())[:limit]
         if _COMPARISON_TERMS_RE.search(match_text) and len(ready_docs) >= 2:
             present_doc_ids = {h.document_id for h in hits}
             if len(present_doc_ids) < 2:
@@ -1815,24 +1855,35 @@ class WorkspaceAgent:
             selected_indices.append(0)
             covered_norms |= hit_matches[0]
 
+        clauses = _CLAUSE_SPLIT_RE.split(question, maxsplit=2)
+        if len(clauses) > 1:
+            for clause in clauses:
+                clause_terms = {normalize_token(term) for term in extract_query_terms(clause)}
+                if len(clause_terms) < 2 or clause_terms & covered_norms:
+                    continue
+                best_idx = max(
+                    range(len(hits)), key=lambda idx: len(hit_matches[idx] & clause_terms)
+                )
+                if hit_matches[best_idx] & clause_terms and len(selected_indices) < 4:
+                    selected_indices.append(best_idx)
+                    covered_norms |= hit_matches[best_idx]
+
         while len(selected_indices) < 4:
             best_next: tuple[int, int, int] | None = None
+            selected_doc_ids = {hits[i].document_id for i in selected_indices}
             for idx in range(len(hits)):
                 if idx in selected_indices:
                     continue
                 matched = hit_matches[idx]
                 novel = matched - covered_norms
+                is_new_document = hits[idx].document_id not in selected_doc_ids
                 is_strong_relative = (
                     best_match_count > 0
                     and len(matched) >= 2
                     and (
                         bool(novel)
-                        and (len(matched) / best_match_count) >= 0.45
-                        or (
-                            (len(matched) / best_match_count) >= 0.85
-                            and hits[idx].document_id
-                            not in {hits[i].document_id for i in selected_indices}
-                        )
+                        and (len(matched) / best_match_count) >= (0.65 if is_new_document else 0.45)
+                        or ((len(matched) / best_match_count) >= 0.85 and is_new_document)
                     )
                 )
                 if len(novel) >= 2 or is_strong_relative:
@@ -1880,7 +1931,7 @@ class WorkspaceAgent:
 
         distinct_files = list(dict.fromkeys(c.filename for c in citations if c.filename))
         intro = (
-            f"Based on {len(distinct_files)} selected document(s):"
+            f"Based on evidence from {len(distinct_files)} documents:"
             if len(distinct_files) > 1
             else f"Based on **{distinct_files[0]}**:"
         )
@@ -2209,7 +2260,7 @@ class WorkspaceAgent:
                     hits.extend(res or [])
 
             await self._emit(on_status, "Verifying grounded citations...")
-            return await self._synthesize_with_llm(
+            answer = await self._synthesize_with_llm(
                 question=cleaned_question,
                 workspace_id=workspace_id,
                 hits=hits,
@@ -2217,6 +2268,8 @@ class WorkspaceAgent:
                 row_queries=row_queries,
                 traces=traces,
             )
+            answer.retrieved_sources = _retrieved_sources(hits)
+            return answer
 
         # Deterministic mode (no LLM provider)
         intents = _detect_table_intents(cleaned_question, tables, self.store, workspace_id)
@@ -2250,7 +2303,7 @@ class WorkspaceAgent:
             hits.extend(res or [])
 
         await self._emit(on_status, "Synthesizing grounded answer...")
-        return self._synthesize_deterministic(
+        answer = self._synthesize_deterministic(
             question=cleaned_question,
             workspace_id=workspace_id,
             hits=hits,
@@ -2258,3 +2311,5 @@ class WorkspaceAgent:
             row_queries=row_queries,
             traces=traces,
         )
+        answer.retrieved_sources = _retrieved_sources(hits)
+        return answer
