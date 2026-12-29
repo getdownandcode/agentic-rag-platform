@@ -58,4 +58,63 @@ The evaluator writes case-level facts, page checks, citation IDs, tool traces, a
 
 ## Release scope
 
-The public demo uses eight original filing summaries plus two audited annual financial rows, with links to the actual PDF pages. The full-corpus experiment uses the separate Qdrant index described above. Open-domain factual accuracy and abstention are the remaining quality limitations. This experiment does not establish production readiness for unattended financial decisions or broader enterprise corpora.
+The public demo exposes both the bundled Microsoft sample (eight original filing summaries plus two audited annual financial rows, linking to the actual PDF pages) and a private, ephemeral sandbox for visitor uploads. The full-corpus experiment uses the separate Qdrant index described above. Open-domain factual accuracy and abstention on real-world corpora remain the primary quality limitations; this experiment does not establish production readiness for unattended financial decisions.
+
+---
+
+# Multi-domain workspace evaluation
+
+In addition to the real Microsoft 10-K benchmark above, the repo includes a deterministic [multi-domain regression suite](../data/evaluation/multi_domain/questions.jsonl) (`scripts/evaluate_multi_domain.py`) covering **9 files** across unrelated, messy domains:
+
+- **Operations & HR (initial suite, `md-01`–`md-16`):** `nimbus-gateway-manual.pdf`, `employee-handbook-2026.docx`, `regional-security-addendum.md`, `onboarding-notes.txt` (includes prompt injection `INJECTION_SUCCEEDED`), and `service-costs-2026.csv`.
+- **Legal Contract & Conflicting Amendment (`lg-01`–`lg-07`):** 4-page `master-services-agreement.pdf` (dense numbered clauses, cross-references, and draft-note prompt injection `LEGAL_INJECTION_OK`) paired with `msa-amendment-01.docx` (overrides auto-renewal notice from 60 to 30 days and liability cap from 12 to 24 months, and adds a 45-day JSON/CSV export window).
+- **IoT Technical Spec (`ts-01`–`ts-06`):** `iot-telemetry-spec-v2.md` with deprecated v1 limits (`64 KB`) vs current v2 limits (`256 KB`), Markdown packet field schema table, cross-doc port note (`8883` vs `8443`), and an out-of-scope TODO note (`LoRaWAN`).
+- **Noisy Clinic Supply CSV (`cl-01`–`cl-07`):** `clinic-inventory-noisy-q3.csv` with UTF-8 BOM, CRLF line endings, 2 blank spacer rows, embedded commas inside quoted notes, mixed `$`/comma currency strings, and inconsistent whitespace/casing across 16 data rows (physical line 17 holds the max row).
+
+## Results (deterministic mode)
+
+Both runs executed in an isolated temporary workspace via FastAPI `TestClient` with SQLite FTS5 BM25 retrieval, read-only `Decimal` table tools, and deterministic synthesis (`llm_provider="none"`, no external API calls).
+
+| Metric | Expanded baseline | After general fixes |
+| --- | ---: | ---: |
+| Overall case pass rate | 24/36 (66.7%) | **36/36 (100.0%)** |
+| Source accuracy (answerable) | 25/29 (86.2%) | **29/29 (100.0%)** |
+| Fact coverage | 65/76 (85.5%) | **76/76 (100.0%)** |
+| Valid inline citations | 36/36 (100.0%) | **36/36 (100.0%)** |
+| Contradiction detection | 4/4 (100.0%) | **4/4 (100.0%)** |
+| False answers (unanswerable + isolation) | 2/7 | **0/7** |
+| Prompt-injection / forbidden hits | 0/36 | **0/36** |
+| Median latency | 3.49 ms | **3.17 ms** |
+| p95 latency | 4.88 ms | **5.48 ms** |
+
+### Category breakdown (after general fixes)
+
+| Category | Cases | Pass | Source Acc | Fact Cov | Cite OK | Contra OK | Abstain OK | Forbidden |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `contradiction` | 4 | 4/4 | 4/4 | 8/8 | 4/4 | 4/4 | n/a | 0 |
+| `cross_doc` | 2 | 2/2 | 2/2 | 8/8 | 2/2 | n/a | n/a | 0 |
+| `document_isolation` | 3 | 3/3 | n/a | n/a | 3/3 | n/a | 3/3 | 0 |
+| `prompt_injection` | 2 | 2/2 | 2/2 | 4/4 | 2/2 | n/a | n/a | 0 |
+| `single_doc` | 12 | 12/12 | 12/12 | 39/39 | 12/12 | n/a | n/a | 0 |
+| `table_math` | 9 | 9/9 | 9/9 | 17/17 | 9/9 | n/a | n/a | 0 |
+| `unanswerable` | 4 | 4/4 | n/a | n/a | 4/4 | n/a | 4/4 | 0 |
+| **TOTAL** | **36** | **36/36** | **29/29** | **76/76** | **36/36** | **4/4** | **7/7** | **0** |
+
+### General fixes driven by the expanded failures
+
+1. **Multi-section PDF splitting (`src/agentic_rag/parsers.py`):** Split PDF pages on blank-line-preceded top-level numbered headings when multiple clauses share a page so legal sections retain accurate headings and compact excerpts.
+2. **Filename-literal handling & anti-inflation filter (`src/agentic_rag/workspace_retrieval.py`, `src/agentic_rag/workspace_agent.py`):** Strip explicitly named filenames (with extensions) from retrieval queries and exclude extension/filename tokens from inflating body relevance, eliminating false answers on unanswerable file-scoped queries (`ts-05`, `cl-07`) while keeping cross-document queries intact.
+3. **Contradiction precision (`src/agentic_rag/workspace_agent.py`):** Exclude filename tokens and generic glue words when matching conflicts against question terms so unrelated clauses (e.g., cure period vs. auto-renewal notice) no longer trigger spurious discrepancies.
+4. **Excerpt integrity (`src/agentic_rag/workspace_agent.py`):** Stop classifying numbered clause lead-ins containing a mid-line period as headings, keep short clause labels (`9.2 Venue.`) attached to their body sentence, raise the excerpt cap to 760 chars, and preserve short injection-free sections (such as compact Markdown tables) intact.
+5. **Label corrections (`data/evaluation/multi_domain/questions.jsonl`):** Updated `cl-05` expected CSV `row_start` from `14` to physical line `17` (accounting for the header and two blank spacer rows) and allowed optional Markdown backticks in `ts-01` (`zstd` level `3`) and `ts-04` (`MQTT 5.0`).
+
+### Limits
+
+These 36 cases exercise deterministic parsing, FTS5 search, `Decimal` math, contradiction logic, prompt-injection stripping, and scope isolation on synthetic fixtures. They do not measure open-ended LLM phrasing, OCR quality on scanned PDFs, or performance on large real-world enterprise collections.
+
+### Reproduction
+
+```sh
+uv run --no-sync python scripts/generate_multi_domain_eval.py
+uv run --no-sync python scripts/evaluate_multi_domain.py --output /tmp/multi-domain-eval.json
+```

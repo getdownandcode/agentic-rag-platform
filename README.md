@@ -6,11 +6,10 @@ Upload documents, ask a question, and open the citation to check the answer. The
 
 ## Try the demo
 
-Ask this question in the [live demo](https://agentic-rag-platform-zeta.vercel.app/).
+Open the [live demo](https://agentic-rag-platform-zeta.vercel.app/) and try one of two modes:
 
-> How did Microsoft’s consolidated operating margin change from FY24 to FY25?
-
-The sample answer shows an increase from **44.64% to 45.62%**. Click a citation to inspect the calculation and the underlying income statements. The hosted demo is read-only and uses a small collection derived from Microsoft’s FY24 and FY25 10-Ks. [See the source filings and exact PDF editions](docs/corpus.md).
+- **Microsoft 10-K sample** (read-only) — ask *"How did Microsoft’s consolidated operating margin change from FY24 to FY25?"* to see **44.64% → 45.62%** with clickable citations to the underlying PDF pages. [See the source filings](docs/corpus.md).
+- **Your own files (15-min private sandbox)** — upload PDF, DOCX, Markdown, TXT, or CSV files into an isolated temporary session (up to **6 files**, **4 MB** each, rate-limited, wiped automatically after 15 minutes or anytime with **Wipe**). Do not upload confidential documents to the public demo.
 
 ## Run locally
 
@@ -55,7 +54,7 @@ Once the local workflow works, copy [`.env.example`](.env.example) to `.env` if 
 | If you want to | Configure |
 | --- | --- |
 | Draft answers with a model | Set `RAG_LLM_PROVIDER=gemini` and `GEMINI_API_KEY`, or `RAG_LLM_PROVIDER=groq` and `GROQ_API_KEY`. Optionally set `RAG_GEMINI_MODEL` or `RAG_GROQ_MODEL`. |
-| Enable hybrid search | Run `uv sync --locked --extra retrieval`. Set `RAG_RETRIEVAL_MODE=hybrid` and `RAG_QDRANT_URL=http://127.0.0.1:6333`, then start Qdrant. |
+| Enable hybrid search | Run `uv sync --locked --extra retrieval`. Uses [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5), [`Qdrant/bm25`](https://huggingface.co/Qdrant/bm25), and optional [`BAAI/bge-reranker-base`](https://huggingface.co/BAAI/bge-reranker-base). Set `RAG_RETRIEVAL_MODE=hybrid` and `RAG_QDRANT_URL=http://127.0.0.1:6333`, then start Qdrant. |
 | Use PostgreSQL for financial tables or chat history | Run `uv sync --locked --extra postgres`. Set `RAG_DATABASE_URL` for financial tables or `RAG_HISTORY_DATABASE_URL` to save conversations. Apply [`sql/schema.sql`](sql/schema.sql). |
 | Run the annual-report agent with LangGraph | Run `uv sync --locked --extra graph` and set `RAG_ORCHESTRATOR=langgraph`. |
 
@@ -73,4 +72,4 @@ npm test --prefix frontend
 uv run --no-sync python scripts/evaluate_multi_domain.py --output /tmp/multi-domain-eval.json
 ```
 
-The regression suite exercises uploads, retrieval, table calculations, citations, and abstentions across several domains. The separate benchmark uses 22 labeled questions from the real Microsoft filings. [Read the benchmark results, limitations, and reproduction steps](docs/evaluation.md).
+The regression suite tests **9 files and 36 questions** across operations/HR, a legal contract with a conflicting amendment, an IoT technical spec, and a noisy clinic inventory CSV (`36/36` passed in deterministic mode: `29/29` source accuracy, `76/76` facts, `4/4` contradictions, `0/7` false answers, `0` prompt-injection leaks). The separate benchmark tests **22 labeled questions** from Microsoft’s real FY24/FY25 10-Ks. [Read both benchmark reports, limitations, and reproduction steps](docs/evaluation.md).

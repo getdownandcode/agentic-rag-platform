@@ -2,9 +2,29 @@
 
 ## Public demo
 
-The existing Vercel Hobby project serves the React UI and FastAPI from one origin. It exposes the bundled Microsoft 10-K sample. Local workspaces provide uploads and persist files and indexes under `data/storage` by default. Serverless instances use temporary storage, so the public release keeps workspace mutations disabled with `RAG_UPLOADS_ENABLED=false`. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
+The existing Vercel Hobby project serves the React UI and FastAPI from one origin. It exposes two experiences:
 
-Verify the public release with `GET /health`, `GET /api/config`, and `GET /api/workspaces`. Confirm `uploads_enabled` is false. Ask a sample question, open its citation, and check that a workspace creation request returns HTTP 403. Private hosted uploads require authenticated workspace access, durable storage, and a background indexer.
+- **Microsoft 10-K sample (`sample`):** Read-only bundled collection linking to real PDF pages (`POST` uploads, retries, and deletes return HTTP 403).
+- **Temporary sandbox (`sb-<id>`):** Enabled by default when `VERCEL=1` and `RAG_UPLOADS_ENABLED` is not true (`RAG_SANDBOX_MODE`). Each visitor receives an HMAC-SHA256-signed `HttpOnly`, `SameSite=Lax` cookie (`rag_sandbox_sid`, `Secure` on HTTPS) isolating their ephemeral workspace under `/tmp/agentic-rag-storage`.
+
+### Sandbox limits & safeguards
+
+| Setting | Env variable | Default |
+| --- | --- | --- |
+| Sandbox TTL | `RAG_SANDBOX_TTL_SECONDS` | `900` (15 minutes, auto-purged on requests) |
+| Max documents per session | `RAG_SANDBOX_MAX_DOCS` | `6` |
+| Max upload size | `RAG_SANDBOX_MAX_UPLOAD_BYTES` | `4194304` (4 MiB, under Vercel's request limit) |
+| Upload rate limit | `RAG_SANDBOX_UPLOADS_PER_WINDOW` | `10` per 15 min per IP hash & session |
+| Chat rate limit | `RAG_SANDBOX_CHATS_PER_WINDOW` | `25` per 15 min per IP hash & session |
+| Cookie signing secret | `RAG_SANDBOX_SECRET` | Random per process if unset (set a 32-byte secret in Vercel Production so cookies validate across instances) |
+
+Because serverless background threads pause after the response finishes, sandbox uploads and retries index synchronously (`run_sync=True`). Visitors can wipe their sandbox immediately via **Wipe** in the Document Library (`POST /api/sandbox/reset`). Raw client IPs are never stored—rate-limit buckets use an HMAC-SHA256 hash keyed with `RAG_SANDBOX_SECRET`.
+
+Storage on `/tmp` is ephemeral across cold starts and serverless instances, so **do not upload confidential or sensitive files to the public demo**. To return the public deployment to strict read-only mode, set both `RAG_UPLOADS_ENABLED=false` and `RAG_SANDBOX_MODE=false`.
+
+Verify the public release with `GET /health`, `GET /api/config` (`sandbox_mode: true`), and `GET /api/workspaces` (returns `sample` and `sb-...` with `Set-Cookie: rag_sandbox_sid=...`). Confirm a sample question and citation work, `POST /api/workspaces/sample/documents` returns HTTP 403, uploading a small file into your `sb-...` indexes synchronously to `ready`, a second visitor cookie jar gets HTTP 404 on that workspace, and `POST /api/sandbox/reset` wipes it cleanly. [Vercel Functions runtimes](https://vercel.com/docs/functions/runtimes)
+
+Note: Deploy to the existing Vercel project (`agentic-rag-platform`, scope `getdownandcodes-projects`) via `git archive HEAD` + Vercel CLI so local `.env` files stay out of the bundle; remove any `.env.local` created by `vercel link` before running `vercel deploy --prod`.
 
 Vercel Hobby includes 100 GB of fast data transfer and 1 million CDN requests per month. Usage can pause when an allowance is exhausted. See [Vercel Hobby](https://vercel.com/docs/plans/hobby) and [FastAPI on Vercel](https://vercel.com/docs/frameworks/backend/fastapi).
 
