@@ -752,7 +752,6 @@ def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_p
     provider = FakeLLMProvider(
         [
             {"action": "search_documents", "query": "incident escalation response", "limit": 4},
-            {"action": "answer"},
             ProviderError("transient timeout"),
             _cmp_draft,
         ]
@@ -764,6 +763,7 @@ def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_p
             workspace_id="cmp-ws",
         )
     )
+    assert event.answer_model == "fake-model"
     assert {c.document_id for c in event.citations} == {doc_a["id"], doc_b["id"]}
     assert [c.id for c in event.citations] == ["1", "2"]
     assert "[1]" in event.answer and "[2]" in event.answer
@@ -812,3 +812,36 @@ def test_workspace_agent_llm_appends_calculation_transparency(tmp_path: Path) ->
     assert event.citations[0].url == (
         f"/api/workspaces/calc-llm/documents/{csv_doc['id']}/preview?row=2&row_end=3"
     )
+
+
+def test_workspace_agent_falls_back_to_deterministic_on_persistent_provider_error(
+    tmp_path: Path,
+) -> None:
+    settings, store, searcher, table_engine = _build_env(tmp_path)
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="fallback-ws",
+        filename="retention.md",
+        content="# Data Retention\n\nAudit logs in eu-central must be retained for 36 months.",
+    )
+    provider = FakeLLMProvider(
+        [
+            {"action": "search_documents", "query": "eu-central audit logs retention", "limit": 4},
+            ProviderError("Groq returned HTTP 429: Rate limit reached"),
+            ProviderError("Groq returned HTTP 429: Rate limit reached"),
+        ]
+    )
+    agent = WorkspaceAgent(settings, store, searcher, table_engine, provider=provider)
+    event = asyncio.run(
+        agent.run(
+            "How long must audit logs be retained in eu-central?",
+            workspace_id="fallback-ws",
+        )
+    )
+    assert "36 months" in event.answer
+    assert event.answer_model is None
+    assert len(event.citations) == 1
+    assert "[1]" in event.answer
+    # Planner stopped after search_documents once hits arrived with no tables, then retried synth.
+    assert len(provider.calls) == 3

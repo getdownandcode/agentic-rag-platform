@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -1630,6 +1631,10 @@ class WorkspaceAgent:
                     if h.chunk_id not in existing_ids:
                         hits.append(h)
                         existing_ids.add(h.chunk_id)
+                # Avoid burning an extra planner LLM turn just to emit "answer"
+                # when no structured tables exist and grounded hits are already in hand.
+                if hits and not tables:
+                    break
             elif action == "calculate_from_table":
                 calcs.append(result)
             elif action == "query_table_rows":
@@ -1953,16 +1958,19 @@ class WorkspaceAgent:
                     temperature=0.0,
                     max_tokens=1024,
                 )
-            except ProviderError:
+            except ProviderError as exc:
                 if attempt == 0:
+                    err_lower = str(exc).lower()
+                    if "429" in err_lower or "rate limit" in err_lower:
+                        await asyncio.sleep(1.2)
                     continue
-                return AnswerEvent(
-                    answer=(
-                        "I could not generate a grounded answer from the selected documents "
-                        "because the language model request failed transiently."
-                    ),
-                    citations=[],
-                    tools=traces,
+                return self._synthesize_deterministic(
+                    question=question,
+                    workspace_id=workspace_id,
+                    hits=hits,
+                    calcs=calcs,
+                    row_queries=row_queries,
+                    traces=traces,
                 )
             try:
                 if not isinstance(raw, dict):
