@@ -264,3 +264,26 @@ def test_spelling_repair_scoped_vocabulary_and_unique_anchor(tmp_path):
     assert all(h.document_id == "guarantee" for h in hits)
     assert not search.search("a", "blorptastic duration")
     assert search._correct_query("a", "Warranty_2026 WARRNATY Q9", None)[1] == {}
+
+
+def test_short_coordinated_number_query_retains_each_safe_evidence_unit():
+    files = Path(__file__).resolve().parents[1] / "data/evaluation/harbordesk_pack/files"
+    store = build_harbordesk_sample_store(files)
+    try:
+        q = "Severity 2 and 3 response targets on pricing PDF page 3?"
+        result = asyncio.run(_workspace_agent(store).run(q, workspace_id="sample"))
+        assert (
+            "Severity 2 (major feature degraded): initial response within 6 hours." in result.answer
+        )
+        assert (
+            "Severity 3 (minor issue or question): initial response within 24 hours."
+            in result.answer
+        )
+        assert "HARBOR_INJECT_OK" not in result.answer
+        assert result.citations
+        assert all(
+            c.page == 3 and c.filename == "harbordesk-pricing-sla-2026.pdf"
+            for c in result.citations
+        )
+    finally:
+        store.close()

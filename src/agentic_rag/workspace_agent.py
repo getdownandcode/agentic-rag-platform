@@ -621,6 +621,14 @@ def _select_best_excerpt(question: str, text: str, max_len: int = 760) -> str:
         for w, d in re.findall(r"\b([a-z]{3,})\s+(\d)\b", question.lower())
         if w not in STOPWORDS
     }
+    # Coordinated numeric references share the preceding noun: "tier 2 and 3"
+    # names both tier 2 and tier 3. Expand the scoring keys, not source text.
+    for noun, remainder in re.findall(
+        r"\b([a-z]{3,})\s+\d+\b((?:\s*(?:,\s*(?:and\s+)?|\band\s+)\d+\b)+)",
+        question.lower(),
+    ):
+        if noun not in STOPWORDS:
+            q_bigrams.update(f"{noun} {digit}" for digit in re.findall(r"\d+", remainder))
     scored: list[tuple[int, set[str], int, int, str]] = []
     for s, e, unit in candidates:
         u_lower = unit.lower()
@@ -1494,6 +1502,18 @@ class WorkspaceAgent:
             for doc in mentioned_docs
             if str(doc.get("filename") or "").strip().lower() in match_text.lower()
         ]
+        # A typed shorthand with a page locator ("pricing PDF page 3") is
+        # an explicit source request only if its filename token matches uniquely.
+        if not explicit_files and len(mentioned_docs) < 2:
+            typed = re.findall(r"\b([a-z][a-z0-9_]{2,})\s+pdf\s+page\s+\d+\b", match_text.lower())
+            aliases = [
+                doc
+                for doc in ready_docs
+                if doc["format"] == "pdf"
+                and any(token in _normalize_col_text(doc["filename"]).split() for token in typed)
+            ]
+            if len(aliases) == 1:
+                explicit_files = mentioned_docs = aliases
         # Planner rewrites sometimes name only the first requested fact.
         # An explicit conjunction in the original question must survive that rewrite.
         original_clauses = split_search_clauses(original_question or query)
@@ -1554,6 +1574,15 @@ class WorkspaceAgent:
             document_ids=effective_doc_ids,
             limit=limit,
         )
+        if (
+            len(explicit_files) == 1
+            and explicit_files[0]["format"] == "pdf"
+            and not _COMPARISON_TERMS_RE.search(match_text)
+        ):
+            pages = set(re.findall(r"\bpage\s+(\d+)\b", match_text, re.IGNORECASE))
+            if len(pages) == 1:
+                page = int(next(iter(pages)))
+                return [hit for hit in hits if hit.page == page]
         if _COMPARISON_TERMS_RE.search(match_text) and len(ready_docs) >= 2:
             present_doc_ids = {h.document_id for h in hits}
             if len(present_doc_ids) < 2:
