@@ -11,6 +11,7 @@ from agentic_rag.models import (
     AnswerEvent,
     ChatRequest,
     Citation,
+    DraftAnswer,
     FinancialRow,
     HealthResponse,
     PlannerDecision,
@@ -128,3 +129,12 @@ def test_health_response_defaults_status_ok() -> None:
         provider="extractive",
     )
     assert health.status == "ok"
+
+
+def test_draft_answer_accepts_empty_answer_only_when_abstained() -> None:
+    abstained = DraftAnswer(answer="", citations=[], abstained=True)
+    assert abstained.abstained is True
+    assert abstained.answer.strip()
+
+    with pytest.raises(ValidationError):
+        DraftAnswer(answer="", citations=[], abstained=False)

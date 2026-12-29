@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CitationKind = Literal["document", "financial", "calculation", "table"]
 ToolStatus = Literal["ok", "error", "empty", "skipped"]
@@ -188,10 +188,19 @@ class DraftAnswer(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    answer: str = Field(..., min_length=1)
+    answer: str = ""
     citations: list[QuotedClaim] = Field(default_factory=list)
     abstained: bool = False
     missing_years: list[int] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _ensure_answer_text(self) -> DraftAnswer:
+        if not self.answer.strip():
+            if self.abstained:
+                self.answer = "I could not find supporting evidence to answer this question."
+            else:
+                raise ValueError("answer must be non-empty when abstained is false")
+        return self
 
 
 class PlannerDecision(BaseModel):

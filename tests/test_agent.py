@@ -445,3 +445,410 @@ def test_agent_runs_search_fallback_and_preserves_computed_draft_answer(tmp_path
     assert "[1]" in result.answer
     assert len(result.citations) == 1
     assert result.citations[0].page == 52
+
+
+def test_agent_preserves_validated_draft_answer_with_computed_math_and_multi_facts(
+    tmp_path: Path,
+) -> None:
+    csv_path = _make_demo_csv(tmp_path)
+    hits = [
+        FakeHit(
+            company="Microsoft Corporation",
+            year=2025,
+            page=52,
+            title="Microsoft FY25 Form 10-K | Cash flow statement",
+            text=(
+                "Microsoft reported $136,162 million in net operating cash flow "
+                "and $64,551 million in cash additions to property and equipment for FY25."
+            ),
+            url="https://example.com/fy25.pdf#page=52",
+            score=14.0,
+        )
+    ]
+    provider = FakeProvider(
+        [
+            {"action": "search_documents", "query": "cash flow", "years": [2025]},
+            {"action": "answer"},
+            {
+                "answer": (
+                    "Net operating cash flow minus property and equipment additions was "
+                    "$71,611 million ($136,162 million minus $64,551 million)."
+                ),
+                "citations": [
+                    {
+                        "evidence_id": "doc-1",
+                        "quote": (
+                            "Microsoft reported $136,162 million in net operating cash flow "
+                            "and $64,551 million in cash additions to property and equipment "
+                            "for FY25."
+                        ),
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=FakeSearcher(hits),
+        finance_repo=CsvFinancialRepository(csv_path),
+        provider=provider,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "Using Microsoft's FY25 cash flow statement, calculate net operating cash "
+                    "flow minus cash additions to property and equipment."
+                ),
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert "$71,611 million" in result.answer
+    assert "[1]" in result.answer
+    assert result.answer_model == "fake-1"
+    assert len(result.citations) == 1
+    assert result.citations[0].page == 52
+
+
+def test_agent_forces_search_documents_when_planner_only_queries_financials(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "financials.csv"
+    csv_path.write_text(
+        (
+            "company,year,revenue,operating_profit,currency,unit,source_url,source_page\n"
+            "Microsoft Corporation,2025,281724,128528,USD,million,https://example.com/fy25.pdf#page=49,49\n"
+        ),
+        encoding="utf-8",
+    )
+    hits = [
+        FakeHit(
+            company="Microsoft Corporation",
+            year=2025,
+            page=49,
+            title="Microsoft FY25 Form 10-K | Consolidated income statement",
+            text=(
+                "Microsoft reported FY25 revenue of $281,724 million and operating income of "
+                "$128,528 million. FY25 net income was $101,832 million and diluted earnings "
+                "per share were $13.64."
+            ),
+            url="https://example.com/fy25.pdf#page=49",
+            score=12.0,
+        )
+    ]
+    provider = FakeProvider(
+        [
+            {"action": "query_financials", "company": "Microsoft Corporation", "years": [2025]},
+            {"action": "answer"},
+            {"action": "answer"},
+            {
+                "answer": "Microsoft's FY25 diluted EPS was $13.64 [doc-1].",
+                "citations": [
+                    {
+                        "evidence_id": "doc-1",
+                        "quote": "diluted earnings per share were $13.64.",
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=FakeSearcher(hits),
+        finance_repo=CsvFinancialRepository(csv_path),
+        provider=provider,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What was Microsoft's consolidated diluted earnings per share in FY25?",
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert any(t.name == "search_documents" for t in result.tools)
+    assert "$13.64" in result.answer
+    assert len(result.citations) == 1
+    assert result.citations[0].page == 49
+
+
+def test_agent_gross_margin_does_not_substitute_operating_margin(tmp_path: Path) -> None:
+    csv_path = tmp_path / "financials.csv"
+    csv_path.write_text(
+        (
+            "company,year,revenue,operating_profit,currency,unit,source_url,source_page\n"
+            "Microsoft Corporation,2025,281724,128528,USD,million,https://example.com/fy25.pdf#page=49,49\n"
+        ),
+        encoding="utf-8",
+    )
+    hits = [
+        FakeHit(
+            company="Microsoft Corporation",
+            year=2025,
+            page=37,
+            title="Microsoft FY25 Form 10-K | Management discussion",
+            text=(
+                "Microsoft Cloud gross margin was 69%. Expanding AI infrastructure put downward "
+                "pressure on that margin, and efficiencies in Azure partially offset the impact."
+            ),
+            url="https://example.com/fy25.pdf#page=37",
+            score=11.9,
+        )
+    ]
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, llm_provider="none")
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=FakeSearcher(hits),
+        finance_repo=CsvFinancialRepository(csv_path),
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "What was Microsoft Cloud gross margin in FY25, and what put downward "
+                    "pressure on it?"
+                ),
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert "69%" in result.answer
+    assert "AI infrastructure" in result.answer
+    assert "45.62%" not in result.answer
+    assert all(t.name != "compute_margin" for t in result.tools)
+    assert [c.page for c in result.citations] == [37]
+
+
+def test_agent_falls_back_after_validation_error_then_provider_error(tmp_path: Path) -> None:
+    from agentic_rag.providers import ProviderResponseError
+
+    csv_path = _make_demo_csv(tmp_path)
+    searcher = FakeSearcher(_sample_hits())
+    repo = CsvFinancialRepository(csv_path)
+
+    class SchemaThenFailProvider:
+        name = "flaky"
+        model = "flaky-1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_text(self, **kwargs: Any) -> str:
+            raise ProviderResponseError("HTTP 503")
+
+        async def generate_json(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                return {"action": "search_documents", "query": "throughput", "years": [2024]}
+            if self.calls == 2:
+                return {"action": "answer"}
+            if self.calls == 3:
+                return {"answer": "", "citations": [], "abstained": False}
+            raise ProviderResponseError("All LLM providers failed: HTTP 503")
+
+        async def aclose(self) -> None:
+            return None
+
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=searcher,
+        finance_repo=repo,
+        provider=SchemaThenFailProvider(),
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="How did automation affect factory throughput in FY24?",
+                company="Northstar Components",
+                year=2024,
+            )
+        )
+    )
+    assert "12%" in result.answer
+    assert result.answer_model is None
+    assert len(result.citations) == 1
+    assert "abstaining" not in result.answer.lower()
+
+
+def test_deterministic_fallback_computes_cash_flow_diff_and_multi_sentence_excerpts(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from agentic_rag.retrieval import DemoSearcher
+
+    csv_path = _make_demo_csv(tmp_path)
+    chunks = [
+        {
+            "company": "Microsoft Corporation",
+            "year": 2025,
+            "page": 52,
+            "title": "FY25 Cash Flow",
+            "text": (
+                "Microsoft reported $136,162 million in net operating cash flow and "
+                "$64,551 million in cash additions to property and equipment for FY25."
+            ),
+            "url": "https://example.com/fy25.pdf#page=52",
+        },
+        {
+            "company": "Microsoft Corporation",
+            "year": 2025,
+            "page": 49,
+            "title": "FY25 Income",
+            "text": "Microsoft reported FY25 revenue of $281,724 million.",
+            "url": "https://example.com/fy25.pdf#page=49",
+        },
+        {
+            "company": "Microsoft Corporation",
+            "year": 2024,
+            "page": 76,
+            "title": "FY24 Business combinations",
+            "text": (
+                "Microsoft completed its Activision Blizzard acquisition on October 13, 2023. "
+                "The preliminary purchase price allocation disclosed total consideration of "
+                "$75,408 million and $50,969 million of goodwill."
+            ),
+            "url": "https://example.com/fy24.pdf#page=76",
+        },
+        {
+            "company": "Microsoft Corporation",
+            "year": 2025,
+            "page": 77,
+            "title": "FY25 Leases",
+            "text": (
+                "At the end of FY25, Microsoft reported $46,172 million of total finance lease "
+                "liabilities and $22,861 million of total operating lease liabilities."
+            ),
+            "url": "https://example.com/fy25.pdf#page=77",
+        },
+    ]
+    (tmp_path / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in chunks) + "\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, llm_provider="none")
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=DemoSearcher(tmp_path),
+        finance_repo=CsvFinancialRepository(csv_path),
+    )
+
+    cf_res = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "Using Microsoft's FY25 cash flow statement, calculate net operating cash "
+                    "flow minus cash additions to property and equipment."
+                ),
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert "71,611" in cf_res.answer
+    assert [c.page for c in cf_res.citations] == [52]
+
+    act_res = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "When did Microsoft complete the Activision Blizzard acquisition, and what "
+                    "was the total consideration in the FY24 preliminary allocation?"
+                ),
+                company="Microsoft Corporation",
+                year=2024,
+            )
+        )
+    )
+    assert "October 13, 2023" in act_res.answer
+    assert "$75,408 million" in act_res.answer
+    assert [c.page for c in act_res.citations] == [76]
+
+    lease_res = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "What was the combined total of Microsoft's finance and operating lease "
+                    "liabilities at the end of FY25?"
+                ),
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert "69,033" in lease_res.answer
+    assert [c.page for c in lease_res.citations] == [77]
+
+
+def test_deterministic_fallback_computes_service_revenue_share_with_three_amounts(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from agentic_rag.retrieval import DemoSearcher
+
+    csv_path = tmp_path / "financials.csv"
+    csv_path.write_text(
+        (
+            "company,year,revenue,operating_profit,currency,unit,source_url,source_page\n"
+            "Microsoft Corporation,2025,281724,128528,USD,million,https://example.com/fy25.pdf#page=49,49\n"
+        ),
+        encoding="utf-8",
+    )
+    chunks = [
+        {
+            "company": "Microsoft Corporation",
+            "year": 2025,
+            "page": 49,
+            "title": "Microsoft FY25 Form 10-K | Consolidated income statement",
+            "text": (
+                "Microsoft reported FY25 revenue of $281,724 million and operating income of "
+                "$128,528 million. Service and other revenue accounted for $217,778 million."
+            ),
+            "url": "https://example.com/fy25.pdf#page=49",
+        },
+        {
+            "company": "Microsoft Corporation",
+            "year": 2025,
+            "page": 84,
+            "title": "Microsoft FY25 Form 10-K | Geographic revenue",
+            "text": (
+                "In FY25 Microsoft attributed $144,546 million in revenue to the United States "
+                "and $137,178 million to other countries."
+            ),
+            "url": "https://example.com/fy25.pdf#page=84",
+        },
+    ]
+    (tmp_path / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in chunks) + "\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, llm_provider="none")
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=DemoSearcher(tmp_path),
+        finance_repo=CsvFinancialRepository(csv_path),
+    )
+    res = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question=(
+                    "What percentage of Microsoft's consolidated FY25 revenue came from service "
+                    "and other revenue? Round to one decimal place."
+                ),
+                company="Microsoft Corporation",
+                year=2025,
+            )
+        )
+    )
+    assert "77.3%" in res.answer
+    assert [c.page for c in res.citations] == [49]
