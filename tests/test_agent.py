@@ -334,3 +334,45 @@ def test_agent_provider_calc_answer_includes_supporting_financial_citations(
     assert "[1] [2] [3]" in result.answer
     assert "calc-1" not in result.answer
     assert "fin-" not in result.answer
+
+
+def test_agent_falls_back_to_deterministic_on_provider_error(tmp_path: Path) -> None:
+    from agentic_rag.providers import ProviderResponseError
+
+    csv_path = _make_demo_csv(tmp_path)
+    searcher = FakeSearcher(_sample_hits())
+    repo = CsvFinancialRepository(csv_path)
+
+    class FailingProvider:
+        name = "failing"
+        model = "failing-1"
+
+        async def generate_text(self, **kwargs: Any) -> str:
+            raise ProviderResponseError("HTTP 429")
+
+        async def generate_json(self, **kwargs: Any) -> dict[str, Any]:
+            raise ProviderResponseError("HTTP 429")
+
+        async def aclose(self) -> None:
+            return None
+
+    settings = Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=4)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=searcher,
+        finance_repo=repo,
+        provider=FailingProvider(),
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What was Northstar's YoY operating margin change from FY24 to FY25?",
+                company="Northstar Components",
+            )
+        )
+    )
+    assert "15.00%" in result.answer
+    assert "18.00%" in result.answer
+    assert result.answer_model is None
+    assert len(result.citations) == 3
+    assert "abstaining" not in result.answer.lower()

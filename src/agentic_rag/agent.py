@@ -997,10 +997,19 @@ class FinancialAgent:
 
         feedback: list[str] = []
         known_ids = set(ctx.evidence_by_id)
+        saw_quote_failure = False
+        saw_provider_error = False
         for attempt in range(2):
             try:
                 draft = await self._synthesize_with_provider(ctx, feedback=feedback)
-            except (ValidationError, ProviderError):
+            except ProviderError:
+                saw_provider_error = True
+                feedback = ["Return a valid JSON object with the required fields."]
+                if attempt == 0:
+                    continue
+                break
+            except ValidationError:
+                saw_quote_failure = True
                 feedback = ["Return a valid JSON object with the required fields."]
                 if attempt == 0:
                     continue
@@ -1064,9 +1073,25 @@ class FinancialAgent:
                     tools=ctx.tools,
                 )
 
+            saw_quote_failure = True
             feedback = all_errors or [
                 "At least one citation with a valid evidence_id and exact quote is required."
             ]
+
+        # If every configured LLM provider failed (429/400/timeout) rather than failing
+        # citation verification, serve the verified deterministic grounded answer instead
+        # of returning an error or dropping retrieved evidence.
+        if saw_provider_error and not saw_quote_failure:
+            fallback_draft = self._synthesize_deterministic(ctx)
+            fallback_citations, _ = validate_and_build_citations(
+                fallback_draft.citations, ctx.evidence_by_id
+            )
+            return AnswerEvent(
+                answer=fallback_draft.answer,
+                answer_model=None,
+                citations=fallback_citations,
+                tools=ctx.tools,
+            )
 
         return AnswerEvent(
             answer=(

@@ -10,18 +10,24 @@ import pytest
 
 from agentic_rag.config import Settings
 from agentic_rag.providers import (
+    FallbackProvider,
     GeminiProvider,
     GroqProvider,
+    OpenRouterProvider,
     ProviderConfigurationError,
     ProviderResponseError,
     build_provider,
     describe_active_provider,
+    describe_fallback_providers,
     parse_json_object,
 )
 
 
 def test_parse_json_object_handles_fences_and_rejects_invalid_input() -> None:
     assert parse_json_object('```json\n{"action": "answer"}\n```') == {"action": "answer"}
+    assert parse_json_object('Here is the result: {"action": "answer"} thanks.') == {
+        "action": "answer"
+    }
     with pytest.raises(ProviderResponseError):
         parse_json_object("not json")
     with pytest.raises(ProviderResponseError):
@@ -152,23 +158,137 @@ def test_groq_provider_handles_empty_choices() -> None:
         asyncio.run(run())
 
 
+def test_groq_retries_without_json_mode_on_400_json_validate_failed() -> None:
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if "response_format" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Failed to validate JSON (json_validate_failed)"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": 'Result: {"answer": "ok"}'}}]},
+        )
+
+    async def run() -> dict[str, object]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = GroqProvider(
+                api_key="groq-test-key",
+                model="openai/gpt-oss-120b",
+                http_client=client,
+            )
+            return await provider.generate_json(system_prompt="Return JSON.", user_prompt="Hi")
+
+    result = asyncio.run(run())
+    assert result == {"answer": "ok"}
+    assert len(calls) == 2
+    assert "response_format" in calls[0]
+    assert "response_format" not in calls[1]
+
+
+def test_openrouter_provider_calls_endpoint_without_leaking_key() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}}]},
+        )
+
+    async def run() -> dict[str, object]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = OpenRouterProvider(
+                api_key="or-secret",
+                model="openrouter/free",
+                http_client=client,
+            )
+            return await provider.generate_json(system_prompt="JSON", user_prompt="ping")
+
+    assert asyncio.run(run()) == {"ok": True}
+    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert captured["auth"] == "Bearer or-secret"
+
+
+def test_fallback_provider_fails_over_and_updates_active_model() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if "generativelanguage" in host:
+            return httpx.Response(429, json={"error": {"message": "quota exceeded"}})
+        if "api.groq.com" in host:
+            return httpx.Response(429, json={"error": {"message": "rate limit"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"answer": "from-openrouter"}'}}]},
+        )
+
+    async def run() -> tuple[dict[str, object], str, str]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            settings = Settings(
+                _env_file=None,
+                llm_provider="auto",
+                GEMINI_API_KEY="g",
+                GROQ_API_KEY="q",
+                OPENROUTER_API_KEY="o",
+            )
+            provider = build_provider(settings, http_client=client)
+            assert isinstance(provider, FallbackProvider)
+            res = await provider.generate_json(system_prompt="JSON", user_prompt="test")
+            return res, provider.name, provider.model
+
+    result, name, model = asyncio.run(run())
+    assert result == {"answer": "from-openrouter"}
+    assert name == "openrouter"
+    assert model == "openrouter/free"
+
+
 def test_build_provider_selection_and_configuration_errors() -> None:
     none_settings = Settings(_env_file=None, llm_provider="auto")
     assert build_provider(none_settings) is None
     assert describe_active_provider(none_settings) == "extractive"
+    assert describe_fallback_providers(none_settings) == []
 
-    gem_first = Settings(
+    all_three = Settings(
         _env_file=None,
         llm_provider="auto",
         GEMINI_API_KEY="g",
         GROQ_API_KEY="q",
+        OPENROUTER_API_KEY="o",
     )
-    assert isinstance(build_provider(gem_first), GeminiProvider)
-    assert describe_active_provider(gem_first) == "gemini"
+    chain = build_provider(all_three)
+    assert isinstance(chain, FallbackProvider)
+    assert [type(p) for p in chain.providers] == [
+        GeminiProvider,
+        GroqProvider,
+        OpenRouterProvider,
+    ]
+    assert describe_active_provider(all_three) == "gemini"
+    assert describe_fallback_providers(all_three) == ["groq", "openrouter"]
 
-    groq_fallback = Settings(_env_file=None, llm_provider="auto", GROQ_API_KEY="q")
-    assert isinstance(build_provider(groq_fallback), GroqProvider)
-    assert describe_active_provider(groq_fallback) == "groq"
+    groq_primary = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        GEMINI_API_KEY="g",
+        GROQ_API_KEY="q",
+    )
+    groq_chain = build_provider(groq_primary)
+    assert isinstance(groq_chain, FallbackProvider)
+    assert [type(p) for p in groq_chain.providers] == [GroqProvider, GeminiProvider]
+    assert describe_active_provider(groq_primary) == "groq"
+    assert describe_fallback_providers(groq_primary) == ["gemini"]
+
+    groq_only = Settings(_env_file=None, llm_provider="auto", GROQ_API_KEY="q")
+    assert isinstance(build_provider(groq_only), GroqProvider)
+    assert describe_active_provider(groq_only) == "groq"
+    assert describe_fallback_providers(groq_only) == []
 
     missing_gem = Settings(_env_file=None, llm_provider="gemini")
     assert describe_active_provider(missing_gem) == "gemini (unconfigured)"
@@ -179,3 +299,8 @@ def test_build_provider_selection_and_configuration_errors() -> None:
     assert describe_active_provider(missing_groq) == "groq (unconfigured)"
     with pytest.raises(ProviderConfigurationError):
         build_provider(missing_groq)
+
+    missing_or = Settings(_env_file=None, llm_provider="openrouter")
+    assert describe_active_provider(missing_or) == "openrouter (unconfigured)"
+    with pytest.raises(ProviderConfigurationError):
+        build_provider(missing_or)

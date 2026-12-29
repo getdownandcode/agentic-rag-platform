@@ -30,6 +30,7 @@ from agentic_rag.providers import (
     build_provider,
     describe_active_model,
     describe_active_provider,
+    describe_fallback_providers,
 )
 from agentic_rag.samples import (
     READONLY_SAMPLE_WORKSPACE_ID,
@@ -449,6 +450,7 @@ def create_app(
             "retrieval_mode": cfg.retrieval_mode,
             "provider": describe_active_provider(cfg),
             "model": describe_active_model(cfg),
+            "fallback_providers": describe_fallback_providers(cfg),
             "max_upload_bytes": (
                 cfg.sandbox_max_upload_bytes if sandbox_active else cfg.max_upload_bytes
             ),
@@ -1100,8 +1102,15 @@ def create_app(
                         else:
                             injected_provider = fastapi_app.state.provider
                             if injected_provider is _UNSET:
-                                owned_provider = build_provider(cfg)
-                                active_provider = owned_provider
+                                try:
+                                    owned_provider = build_provider(cfg)
+                                    active_provider = owned_provider
+                                except ProviderError as exc:
+                                    logger.warning(
+                                        "LLM provider unavailable; using extractive fallback (%s)",
+                                        type(exc).__name__,
+                                    )
+                                    active_provider = None
                             else:
                                 active_provider = injected_provider
                             active_ws_agent = WorkspaceAgent(
@@ -1134,8 +1143,15 @@ def create_app(
 
                             injected_provider = fastapi_app.state.provider
                             if injected_provider is _UNSET:
-                                owned_provider = build_provider(cfg)
-                                active_provider = owned_provider
+                                try:
+                                    owned_provider = build_provider(cfg)
+                                    active_provider = owned_provider
+                                except ProviderError as exc:
+                                    logger.warning(
+                                        "LLM provider unavailable; using extractive fallback (%s)",
+                                        type(exc).__name__,
+                                    )
+                                    active_provider = None
                             else:
                                 active_provider = injected_provider
 

@@ -1,7 +1,7 @@
 """Application configuration using RAG_-prefixed environment variables.
 
-Gemini and Groq API secrets are intentionally read from GEMINI_API_KEY and
-GROQ_API_KEY without the RAG_ prefix.
+Gemini, Groq, and OpenRouter API secrets are intentionally read from
+GEMINI_API_KEY, GROQ_API_KEY, and OPENROUTER_API_KEY without the RAG_ prefix.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 RetrievalMode = Literal["demo", "dense", "hybrid"]
-LLMProviderName = Literal["gemini", "groq", "auto", "none"]
+LLMProviderName = Literal["gemini", "groq", "openrouter", "auto", "none"]
 OrchestratorName = Literal["plain", "langgraph"]
 PdfParserMode = Literal["auto", "pdftotext", "docling"]
 
@@ -87,6 +87,13 @@ class Settings(BaseSettings):
     )
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
+    openrouter_api_key: str | None = Field(
+        default=None,
+        validation_alias="OPENROUTER_API_KEY",
+        repr=False,
+    )
+    openrouter_model: str = "openrouter/free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
 
     # Financial store settings
@@ -111,6 +118,7 @@ class Settings(BaseSettings):
         "sandbox_secret",
         "gemini_api_key",
         "groq_api_key",
+        "openrouter_api_key",
         "database_url",
         "history_database_url",
         mode="before",
@@ -166,7 +174,7 @@ class Settings(BaseSettings):
             else self.effective_storage_dir / "platform.db"
         )
 
-    @field_validator("gemini_base_url", "groq_base_url", mode="before")
+    @field_validator("gemini_base_url", "groq_base_url", "openrouter_base_url", mode="before")
     @classmethod
     def _strip_trailing_slash(cls, value: Any) -> Any:
         if isinstance(value, str):

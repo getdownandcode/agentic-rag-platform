@@ -1961,7 +1961,8 @@ class WorkspaceAgent:
             except ProviderError as exc:
                 if attempt == 0:
                     err_lower = str(exc).lower()
-                    if "429" in err_lower or "rate limit" in err_lower:
+                    is_multi = hasattr(self.provider, "providers")
+                    if not is_multi and ("429" in err_lower or "rate limit" in err_lower):
                         await asyncio.sleep(1.2)
                     continue
                 return self._synthesize_deterministic(

@@ -201,7 +201,7 @@ def test_chat_streams_sse_error_on_backend_failure(tmp_path: Path) -> None:
     assert events[-1] == ("error", {"message": "Internal error while processing the request."})
 
 
-def test_chat_streams_sse_error_on_missing_gemini_key(tmp_path: Path) -> None:
+def test_chat_falls_back_to_extractive_on_missing_gemini_key(tmp_path: Path) -> None:
     csv_path = _seed_demo(tmp_path)
     settings = Settings(
         _env_file=None,
@@ -218,8 +218,10 @@ def test_chat_streams_sse_error_on_missing_gemini_key(tmp_path: Path) -> None:
     response = client.post("/api/chat", json={"question": "Margin?", "year": 2025})
     assert response.status_code == 200
     events = _parse_sse(response.text)
-    assert events[-1][0] == "error"
-    assert events[-1][1]["message"] == "The answer provider is unavailable."
+    assert events[-1][0] == "answer"
+    assert events[-1][1]["answer_model"] is None
+    assert "18.00%" in events[-1][1]["answer"]
+    assert events[-1][1]["citations"]
 
 
 def test_root_app_resolves_public_corpus_from_different_cwd(tmp_path: Path) -> None:
