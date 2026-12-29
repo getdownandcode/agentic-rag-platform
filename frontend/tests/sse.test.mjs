@@ -253,6 +253,7 @@ describe('createSseParser', () => {
     assert.equal(answerEvent.answer, 'Revenue rose 9.5% — €42M equivalent [1].');
     assert.equal(answerEvent.answerModel, 'openai/gpt-oss-120b');
     assert.equal(answerEvent.answerProvider, 'groq');
+    assert.equal(answerEvent.answerMode, null);
     assert.equal(answerEvent.citations[0].excerpt, 'Revenue €42M');
   });
 });
@@ -360,6 +361,31 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
         }),
       (error) => error instanceof ChatRequestError && error.code === 'INVALID_CONTENT_TYPE',
     );
+  });
+
+  it('accepts explicit cited source fallback after exhausted model attempts without crediting a model', async () => {
+    const statuses = [];
+    const answers = [];
+    const errors = [];
+    const result = await streamChat({
+      question: 'How much did courier services cost?',
+      fetchImpl: async () => makeSseResponse([
+        'event: status\ndata: {"kind":"provider","phase":"failed","message":"OpenRouter unavailable"}\n\n',
+        'event: status\ndata: {"kind":"provider","phase":"fallback","message":"All live models unavailable; using local source fallback."}\n\n',
+        'event: answer\ndata: {"answer":"Courier costs were 37 dollars [1].","answer_mode":"extractive","answer_provider":"extractive","answer_model":null,"citations":[{"id":1,"title":"Ledger","excerpt":"Courier costs were 37 dollars"}]}\n\n',
+      ]),
+      onStatus: (message, routing) => statuses.push([message, routing?.phase]),
+      onAnswer: (answer) => answers.push(answer),
+      onError: (error) => errors.push(error),
+    });
+    assert.equal(result.outcome, 'answer');
+    assert.equal(errors.length, 0);
+    assert.equal(answers[0].answerMode, 'extractive');
+    assert.equal(answers[0].answerModel, null);
+    assert.equal(answers[0].answerProvider, 'extractive');
+    assert.equal(answers[0].citations[0].excerpt, 'Courier costs were 37 dollars');
+    assert.equal(statuses.at(-1)[1], 'fallback');
+    assert.equal(parseChatSseEvent({event:'answer',data:'{"answer":" ","answer_mode":"extractive"}'}).type,'error');
   });
 
   it('delivers routing attempts in order before a terminal provider failure', async () => {

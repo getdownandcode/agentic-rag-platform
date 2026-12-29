@@ -6,7 +6,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
@@ -22,7 +22,7 @@ from agentic_rag.models import (
     RetrievedSource,
     ToolTrace,
 )
-from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
+from agentic_rag.providers import FallbackProvider, LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_retrieval import (
     STOPWORDS,
@@ -232,7 +232,9 @@ _SYNTH_SYSTEM_PROMPT = (
     "Answer directly and concisely, with only inline citation markers after supported claims. "
     "Do not append any separate Sources, References, bibliography, evidence list or quote dump "
     "to the answer. The interface displays source details separately from the citations field. "
-    "Keep required supporting explanation and calculation details in the answer.\n"
+    "Keep required supporting explanation and calculation details in the answer. "
+    "If a table preview has fewer returned than matched rows, do not present preview-only "
+    "arithmetic as full-table totals. Clearly state the preview coverage.\n"
     "Return strictly a JSON object matching:\n"
     '{"answer": string, "citations": [{"evidence_id": string, "quote": string}], "abstained": bool}\n'
     "Every citation MUST use an exact evidence_id from the provided list, and every quote MUST be "
@@ -329,6 +331,43 @@ def _find_mentioned_docs(
         ):
             matched.append(doc)
     return matched
+
+
+_OVERVIEW_RE = re.compile(
+    r"\b(?:summari[sz]e|summary|overview|contents|describe|"
+    r"what(?:'s| is) (?:there )?in|what (?:does|is) .{1,120}?(?:contain|about)|"
+    r"tell (?:me )?about)\b",
+    re.IGNORECASE,
+)
+_FILENAME_METADATA_RE = re.compile(r"(?:q[1-4]|fy\d+|v\d+|\d{1,4})$", re.IGNORECASE)
+
+
+def _named_overview_document(
+    question: str, ready_docs: Sequence[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Resolve an explicitly requested overview to a unique ready document.
+
+    Allow omission of filename metadata such as Q3, a year or version. Retain all
+    other words, and never guess between multiple matching document titles.
+    """
+    if not _OVERVIEW_RE.search(question) or _detect_calc_ops(question):
+        return None
+    exact = _find_mentioned_docs(question, ready_docs)
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    normalized = _normalize_col_text(question)
+    matches = []
+    for doc in ready_docs:
+        stem = re.sub(r"\.[^.]+$", "", doc["filename"])
+        tokens = [
+            token
+            for token in _normalize_col_text(stem).split()
+            if not _FILENAME_METADATA_RE.fullmatch(token)
+        ]
+        alias = " ".join(tokens)
+        if len(tokens) >= 2 and re.search(rf"\b{re.escape(alias)}\b", normalized):
+            matches.append(doc)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
@@ -1128,7 +1167,12 @@ def _table_evidence_text(calc_or_query: dict[str, Any], *, is_calc: bool) -> str
             kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
             lines.append(f"Row {entry['row_number']}: {kv}")
         return "\n".join(lines)
-    lines = [f"Matched rows: {calc_or_query.get('matched_rows', 0)}"]
+    lines = [
+        f"Columns: {', '.join(calc_or_query.get('columns', []))}",
+        f"Total rows: {calc_or_query.get('total_rows', 0)}",
+        f"Matched rows: {calc_or_query.get('matched_rows', 0)}",
+        f"Returned rows: {calc_or_query.get('returned_rows', 0)}",
+    ]
     for entry in calc_or_query.get("rows", [])[:25]:
         kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
         lines.append(f"Row {entry['row_number']}: {kv}")
@@ -2023,6 +2067,7 @@ class WorkspaceAgent:
         row_queries: list[dict[str, Any]],
         traces: list[ToolTrace],
         previous_question: str | None = None,
+        named_table_overview: bool = False,
     ) -> AnswerEvent:
         assert self.provider is not None
         evidence_items: list[EvidenceItem] = []
@@ -2086,73 +2131,93 @@ class WorkspaceAgent:
             user_prompt += f"\n\nNote: Check for possible discrepancy between: {notes}."
 
         evidence_by_id = {item.id: item for item in evidence_items}
-        feedback = ""
-        # A bad draft gets one chance to repair its citations; transport failures are
-        # already handled by the provider chain, never by a canned answer.
-        for _ in range(2):
-            raw = await self.provider.generate_json(
-                system_prompt=_SYNTH_SYSTEM_PROMPT,
-                user_prompt=user_prompt + feedback,
-                temperature=0.0,
-                max_tokens=1024,
-            )
-            provenance = {
-                "answer_provider": self.provider.name,
-                "answer_model": getattr(self.provider, "last_model", None) or self.provider.model,
-            }
-            try:
-                if (
-                    not isinstance(raw, dict)
-                    or not isinstance(raw.get("answer"), str)
-                    or not raw["answer"].strip()
-                ):
-                    raise ValueError("Missing answer text")
-                draft = DraftAnswer.model_validate(raw, strict=True)
-                if (
-                    draft.abstained
-                    and not draft.citations
-                    and not _BARE_ID_RE.search(draft.answer)
-                    and not re.search(r"\[\d+\]", draft.answer)
-                ):
-                    return AnswerEvent(
-                        answer=draft.answer, abstained=True, tools=traces, **provenance
-                    )
-                if draft.abstained or not evidence_items:
-                    raise ValueError(
-                        "An answer with no usable evidence must abstain without citations"
-                    )
-                answer_text, valid_citations, errors = _validate_and_renumber(draft, evidence_by_id)
-                if errors or not valid_citations:
-                    raise ValueError("A factual answer requires verified source citations")
-                break
-            except (ValidationError, ValueError):
-                # Offer short exact quote choices on the one bounded repair, without
-                # trusting the failed draft or weakening source validation.
-                terms = set(extract_query_terms(f"{question} {previous_question or ''}"))
-                options = []
-                for item in evidence_items[:12]:
-                    lines = [
-                        line.strip()
-                        for line in item.text.splitlines()
-                        if 0 < len(line.strip()) <= 300 and not _is_injection_sentence(line)
-                    ]
-                    ranked = sorted(
-                        lines,
-                        key=lambda line: len(terms & set(extract_query_terms(line))),
-                        reverse=True,
-                    )
-                    for quote in ranked[:2]:
-                        options.append({"evidence_id": item.id, "quote": quote})
-                feedback = (
-                    "\nYour last draft could not be verified. Use only the provided evidence IDs. "
-                    "Copy exact original input facts into citations, never cite a derived total as a "
-                    "source quote. If useful, select a relevant exact quote from these source-data "
-                    "options; otherwise copy directly from the supplied evidence. "
-                    "Keep the answer focused on the current subject, or abstain with no citations.\n"
-                    + _wrap_untrusted(json.dumps(options, ensure_ascii=False))
+        while True:
+            feedback = ""
+            system_prompt = _SYNTH_SYSTEM_PROMPT
+            if named_table_overview:
+                system_prompt += (
+                    "\nFor a named table overview, summarize the columns, categories and representative "
+                    "rows; do not reproduce the full table. Keep the response concise and cite exact "
+                    "short excerpts. Only calculate totals when supported by complete matching rows "
+                    "or an explicit calculation result."
                 )
-        else:
-            raise UnverifiedAnswerError("The model did not produce a grounded answer.")
+            # A bad draft gets one chance to repair its citations; transport failures are
+            # already handled by the provider chain, never by a canned answer.
+            for _ in range(2):
+                raw = await self.provider.generate_json(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt + feedback,
+                    temperature=0.0,
+                    max_tokens=1536 if named_table_overview else 1024,
+                )
+                provenance = {
+                    "answer_provider": self.provider.name,
+                    "answer_model": getattr(self.provider, "last_model", None)
+                    or self.provider.model,
+                }
+                try:
+                    if (
+                        not isinstance(raw, dict)
+                        or not isinstance(raw.get("answer"), str)
+                        or not raw["answer"].strip()
+                    ):
+                        raise ValueError("Missing answer text")
+                    draft = DraftAnswer.model_validate(raw, strict=True)
+                    if (
+                        draft.abstained
+                        and not draft.citations
+                        and not _BARE_ID_RE.search(draft.answer)
+                        and not re.search(r"\[\d+\]", draft.answer)
+                    ):
+                        return AnswerEvent(
+                            answer=draft.answer, abstained=True, tools=traces, **provenance
+                        )
+                    if draft.abstained or not evidence_items:
+                        raise ValueError(
+                            "An answer with no usable evidence must abstain without citations"
+                        )
+                    answer_text, valid_citations, errors = _validate_and_renumber(
+                        draft, evidence_by_id
+                    )
+                    if errors or not valid_citations:
+                        raise ValueError("A factual answer requires verified source citations")
+                    break
+                except (ValidationError, ValueError):
+                    # Offer short exact quote choices on the one bounded repair, without
+                    # trusting the failed draft or weakening source validation.
+                    terms = set(extract_query_terms(f"{question} {previous_question or ''}"))
+                    options = []
+                    for item in evidence_items[:12]:
+                        lines = [
+                            line.strip()
+                            for line in item.text.splitlines()
+                            if 0 < len(line.strip()) <= 300 and not _is_injection_sentence(line)
+                        ]
+                        ranked = sorted(
+                            lines,
+                            key=lambda line: len(terms & set(extract_query_terms(line))),
+                            reverse=True,
+                        )
+                        for quote in ranked[:2]:
+                            options.append({"evidence_id": item.id, "quote": quote})
+                    feedback = (
+                        "\nYour last draft could not be verified. Use only the provided evidence IDs. "
+                        "Copy exact original input facts into citations, never cite a derived total as a "
+                        "source quote. If useful, select a relevant exact quote from these source-data "
+                        "options; otherwise copy directly from the supplied evidence. "
+                        "Keep the answer focused on the current subject, or abstain with no citations.\n"
+                        + _wrap_untrusted(json.dumps(options, ensure_ascii=False))
+                    )
+            else:
+                if (
+                    self.settings.allow_extractive_fallback
+                    and isinstance(self.provider, FallbackProvider)
+                    and await self.provider.reject_current_response()
+                ):
+                    continue
+                raise UnverifiedAnswerError("The model did not produce a grounded answer.")
+
+            break
 
         for calc_idx, calc in enumerate(calcs, start=1):
             if calc.get("result") is None:
@@ -2303,6 +2368,67 @@ class WorkspaceAgent:
             hits.extend(supplemental[: min(4, self.settings.max_search_limit)])
         return hits, traces
 
+    async def _answer_document_overview(
+        self,
+        *,
+        question: str,
+        workspace_id: str,
+        doc: dict[str, Any],
+        traces: list[ToolTrace],
+        on_status: StatusCallback | None,
+    ) -> AnswerEvent:
+        """Directly read the requested source; don't search for its title in its body."""
+        hits: list[WorkspaceChunkHit] = []
+        row_queries: list[dict[str, Any]] = []
+        doc_id = doc["id"]
+        await self._emit(on_status, f"Reading {doc['filename']}...")
+        if doc["format"] == "csv":
+            rows, trace = self._execute_tool(
+                workspace_id=workspace_id,
+                document_ids=[doc_id],
+                action="query_table_rows",
+                args={"document_id": doc_id, "limit": 25},
+            )
+            traces.append(trace)
+            if rows is not None:
+                row_queries.append(rows)
+        else:
+            start = time.perf_counter()
+            chunks = self.store.list_document_chunks(workspace_id, doc_id)
+            # Bounded, ordered overview evidence with exact source locations.
+            selected = chunks[: self.settings.max_search_limit]
+            hydrated = self.store.get_chunks_by_ids(workspace_id, [c["id"] for c in selected])
+            hits = [
+                replace(hit, metadata={**hit.metadata, "retrieval_method": "document_read"})
+                for chunk in selected
+                if (hit := hydrated.get(chunk["id"])) is not None and hit.document_id == doc_id
+            ]
+            traces.append(
+                ToolTrace(
+                    name="read_document_overview",
+                    input={"document_id": doc_id},
+                    status="ok" if hits else "empty",
+                    summary=f"Read {len(hits)} of {len(chunks)} document chunks.",
+                    duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                )
+            )
+        kwargs = dict(
+            question=question,
+            workspace_id=workspace_id,
+            hits=hits,
+            calcs=[],
+            row_queries=row_queries,
+            traces=traces,
+        )
+        await self._emit(on_status, "Synthesizing grounded overview...")
+        answer = (
+            await self._synthesize_with_llm(**kwargs, named_table_overview=doc["format"] == "csv")
+            if self.provider is not None
+            else self._synthesize_deterministic(**kwargs)
+        )
+        answer.retrieved_sources = _retrieved_sources(hits)
+        return answer
+
     async def run(
         self,
         question: str,
@@ -2360,6 +2486,15 @@ class WorkspaceAgent:
         )
         tables = tables or []
         traces: list[ToolTrace] = [list_trace] if tables else []
+        overview_doc = _named_overview_document(cleaned_question, ready_docs)
+        if overview_doc is not None:
+            return await self._answer_document_overview(
+                question=cleaned_question,
+                workspace_id=workspace_id,
+                doc=overview_doc,
+                traces=traces,
+                on_status=on_status,
+            )
         hits: list[WorkspaceChunkHit] = []
         calcs: list[dict[str, Any]] = []
         row_queries: list[dict[str, Any]] = []

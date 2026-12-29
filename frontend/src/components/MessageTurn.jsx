@@ -14,6 +14,7 @@ export function MessageTurn({
   const toolCount = turn.tools.length;
   const providerUpdates = turn.providerUpdates ?? [];
   const attemptCount = providerUpdates.filter((update) => update.phase === 'trying').length;
+  const isSourceFallback = turn.answerMode === 'extractive';
   const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
   const scopedLabels = Array.isArray(turn.documentLabels) ? turn.documentLabels : [];
   const hasScope = scopedLabels.length > 0 || turn.company || turn.year;
@@ -118,8 +119,12 @@ export function MessageTurn({
             ) : null}
 
             {turn.answer ? (
-              <span className="answer-model">
-                {turn.answerModel ? (
+              <span className={isSourceFallback ? 'answer-model answer-fallback' : 'answer-model'}>
+                {isSourceFallback ? (
+                  <span title="Deterministic local source excerpts. No AI model generated this response.">
+                    Source excerpts · offline fallback (all models unavailable)
+                  </span>
+                ) : turn.answerModel ? (
                   <>Answered by {turn.answerProvider ? <>{turn.answerProvider} · </> : null}<code translate="no">{turn.answerModel}</code></>
                 ) : 'Answer model not reported'}
               </span>
@@ -128,7 +133,7 @@ export function MessageTurn({
         ) : null}
 
         {providerUpdates.length > 0 ? (
-          <details className="provider-activity" open={turn.status === 'streaming' || turn.status === 'error'}>
+          <details className="provider-activity" open={turn.status === 'streaming' || turn.status === 'error' || isSourceFallback}>
             <summary>
               Model routing · {attemptCount} {attemptCount === 1 ? 'attempt' : 'attempts'}
             </summary>

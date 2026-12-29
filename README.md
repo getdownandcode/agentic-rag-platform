@@ -29,7 +29,7 @@ cp .env.example .env
 uv run uvicorn app:app --port 8000
 ```
 
-Open [localhost:8000](http://localhost:8000). Configure at least one provider key (Gemini, Groq, or OpenRouter) in `.env`. Uploads and the workspace index live in `data/storage/` by default. The app reports an error if no model is available; it never substitutes a source excerpt for a live answer.
+Open [localhost:8000](http://localhost:8000). Configure at least one provider key (Gemini, Groq, or OpenRouter) in `.env`. Uploads and the workspace index live in `data/storage/` by default. The app reports an error if no model is available by default. Set `RAG_ALLOW_EXTRACTIVE_FALLBACK=true` to enable a final, explicitly labeled citation-backed source answer after all live models fail. It is not presented as an LLM answer.
 
 PDFs with embedded text work with the included pypdf parser. Poppler is used when available. For advanced PDF parsing, install Docling with `uv sync --locked --extra ingest` and set `RAG_PDF_PARSER=docling`.
 
@@ -48,7 +48,7 @@ The app parses uploaded files, splits their text into passages, and records wher
 
 When you ask a question, the agent searches your selected files using keyword and semantic retrieval, then calls table tools as needed. The bundled [Potion embedding model](src/agentic_rag/models/potion-base-2m/README.md) represents passages by meaning, so a question about cost can find a passage about expenses. The language model drafts a grounded answer; the API validates citations and streams the result. The UI shows the model that actually answered.
 
-HarborDesk and uploaded workspaces use the same model-backed path. If Gemini is unavailable, the configured Groq and OpenRouter alternatives are tried. If none can produce a verified answer, the app reports an error rather than silently returning a static answer.
+HarborDesk and uploaded workspaces use the same model-backed path. If Gemini is unavailable, the configured Groq and OpenRouter alternatives are tried. If none can produce a verified answer, the default is a clear error. The public demo opts into a final labeled offline source fallback, grounded in freshly retrieved evidence; it is never counted as live LLM generation by EvalGate.
 
 Follow a request from [the React app](frontend/src/App.jsx) through [the FastAPI endpoints](src/agentic_rag/api.py) to [the workspace agent](src/agentic_rag/workspace_agent.py).
 

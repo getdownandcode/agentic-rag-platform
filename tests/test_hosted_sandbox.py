@@ -12,7 +12,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from agentic_rag.api import create_app
 from agentic_rag.config import Settings
-from agentic_rag.sandbox_blob import Budget
+from agentic_rag.sandbox_blob import Budget, ModelBudgetExhausted
 from agentic_rag.sandbox_snapshot import Snapshot
 
 
@@ -190,7 +190,7 @@ def test_model_budget_stops_provider_before_transport(shared_objects):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
                 llm = GroqProvider(api_key="fictional", http_client=client)
                 assert await llm.generate_text(system_prompt="a", user_prompt="b") == "example"
-                with pytest.raises(HTTPException) as exc:
+                with pytest.raises(ModelBudgetExhausted) as exc:
                     await llm.generate_text(system_prompt="a", user_prompt="b")
                 assert exc.value.status_code == 429 and len(calls) == 1
         finally:
@@ -222,3 +222,75 @@ def test_expired_snapshot_never_materializes_old_originals(tmp_path, shared_obje
     finally:
         first.close()
         later.close()
+
+
+def test_daily_chat_and_visitor_window_are_distinct(tmp_path, shared_objects):
+    cfg = config(tmp_path, sandbox_chats_per_day=2, sandbox_chats_per_window=1)
+    with TestClient(
+        create_app(settings=cfg, sandbox_objects=shared_objects, provider=CitationModel())
+    ) as client:
+        # Sample questions count across visitor sessions. No external model calls.
+        question = {"workspace_id": "sample", "question": "What is the available evidence?"}
+        assert client.post("/api/chat", json=question).status_code == 200
+        window = client.post("/api/chat", json=question)
+        assert window.status_code == 429
+        assert window.headers["x-rag-quota-reason"] == "visitor_window"
+        assert 0 < int(window.headers["retry-after"]) <= 900
+        assert "browser or network" in window.json()["detail"]
+        with TestClient(
+            create_app(settings=cfg, sandbox_objects=shared_objects, provider=CitationModel())
+        ) as other:
+            assert (
+                other.post(
+                    "/api/chat", json=question, headers={"x-forwarded-for": "203.0.113.8"}
+                ).status_code
+                == 200
+            )
+            daily = other.post("/api/chat", json=question)
+            assert daily.status_code == 429
+            assert daily.headers["x-rag-quota-reason"] == "daily_chat"
+            assert "shared daily chat allowance" in daily.json()["detail"]
+            assert "05:30 IST" in daily.json()["detail"]
+            assert int(daily.headers["retry-after"]) > 0
+
+
+def test_exhausted_model_budget_rejects_before_charging_chat(tmp_path, shared_objects):
+    budget = Budget(shared_objects, 5, 8, 1)
+    assert budget.consume("attempt").allowed
+    cfg = config(tmp_path, sandbox_chats_per_day=5, sandbox_model_attempts_per_day=1)
+    with TestClient(
+        create_app(settings=cfg, sandbox_objects=shared_objects, provider=CitationModel())
+    ) as client:
+        result = client.post(
+            "/api/chat", json={"workspace_id": "sample", "question": "Can I ask a question?"}
+        )
+        assert result.status_code == 429
+        assert result.headers["x-rag-quota-reason"] == "daily_model"
+        assert "AI model-call allowance" in result.json()["detail"]
+        assert int(result.headers["retry-after"]) > 0
+        assert not any("/quota/chat/" in k for k in shared_objects.items)
+
+
+def test_extractive_opt_in_does_not_bypass_exhausted_model_admission(tmp_path, shared_objects):
+    from agentic_rag.sandbox import SandboxManager
+    from agentic_rag.sandbox_blob import current_budget, reserve_model_attempt
+    from agentic_rag.workspace_store import WorkspaceStore
+
+    cfg = config(tmp_path, allow_extractive_fallback=True)
+    assert cfg.allow_extractive_fallback is True
+    budget = Budget(shared_objects, 1, 8, 1)
+    assert budget.consume("attempt").allowed
+    token = current_budget.set(budget)
+    store = WorkspaceStore(":memory:")
+    try:
+        manager = SandboxManager(settings=cfg, store=store)
+        decision = manager.check_chat_rate("synthetic", "sb-0123456789abcdef")
+        assert not decision.allowed
+        with pytest.raises(ModelBudgetExhausted):
+            decision.require_allowed("chat")
+        with pytest.raises(ModelBudgetExhausted):
+            reserve_model_attempt()
+        assert not any("/quota/chat/" in k for k in shared_objects.items)
+    finally:
+        store.close()
+        current_budget.reset(token)

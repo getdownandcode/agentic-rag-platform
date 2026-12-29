@@ -25,6 +25,7 @@ from agentic_rag.finance import FinancialRepository, build_financial_repository
 from agentic_rag.history import record_turn
 from agentic_rag.indexer import QdrantWorkspaceIndex, WorkspaceIndexer
 from agentic_rag.models import (
+    AnswerEvent,
     ChatRequest,
     ErrorEvent,
     HealthResponse,
@@ -53,7 +54,13 @@ from agentic_rag.samples import (
     load_microsoft_sample_into_workspace,
 )
 from agentic_rag.sandbox import SANDBOX_WORKSPACE_NAME, SandboxManager
-from agentic_rag.sandbox_blob import Budget, Objects, PrivateBlob, unavailable
+from agentic_rag.sandbox_blob import (
+    Budget,
+    Objects,
+    PrivateBlob,
+    QuotaExceeded,
+    unavailable,
+)
 from agentic_rag.sandbox_snapshot import HostedSandboxMiddleware
 from agentic_rag.sandbox_snapshot import current as current_snapshot
 from agentic_rag.semantic_vectors import MODEL as BUNDLED_EMBEDDING_MODEL
@@ -553,6 +560,7 @@ def create_app(
             "bundled_embedding_model": BUNDLED_EMBEDDING_MODEL,
             "provider": describe_active_provider(cfg),
             "provider_mode": cfg.llm_provider,
+            "allow_extractive_fallback": cfg.allow_extractive_fallback,
             "model": describe_active_model(cfg),
             "fallback_providers": describe_fallback_providers(cfg),
             "provider_profiles": describe_provider_profiles(cfg),
@@ -665,11 +673,10 @@ def create_app(
         if snap is not None and snap.previous is None:
             # An unused session needs no document cleanup. Fence an in-flight first upload,
             # but do not let unlimited newly minted cookies create unlimited tombstones.
-            ok, retry = await asyncio.to_thread(
+            decision = await asyncio.to_thread(
                 manager.check_upload_rate, manager.client_ip_hash(http_request), visitor_sb_id
             )
-            if not ok:
-                raise HTTPException(429, "Please retry later.", headers={"Retry-After": str(retry)})
+            decision.require_allowed("upload")
         await asyncio.to_thread(manager.wipe_session, visitor_sb_id, get_indexer())
         response = JSONResponse(content={"reset": True, "workspace_id": visitor_sb_id})
         if cookie_value is not None:
@@ -765,15 +772,8 @@ def create_app(
                     detail="You can only upload documents into your own temporary sandbox.",
                 )
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = await asyncio.to_thread(
-                manager.check_upload_rate, ip_hash, visitor_sb_id
-            )
-            if not allowed:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Upload rate limit exceeded. Please try again later.",
-                    headers={"Retry-After": str(retry_after)},
-                )
+            decision = await asyncio.to_thread(manager.check_upload_rate, ip_hash, visitor_sb_id)
+            decision.require_allowed("upload")
         else:
             _require_uploads_enabled(cfg)
 
@@ -873,15 +873,8 @@ def create_app(
             if wid != visitor_sb_id:
                 raise HTTPException(status_code=404, detail="Document not found.")
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = await asyncio.to_thread(
-                manager.check_upload_rate, ip_hash, visitor_sb_id
-            )
-            if not allowed:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Upload rate limit exceeded. Please try again later.",
-                    headers={"Retry-After": str(retry_after)},
-                )
+            decision = await asyncio.to_thread(manager.check_upload_rate, ip_hash, visitor_sb_id)
+            decision.require_allowed("upload")
             manager.store.upsert_sandbox_session(
                 visitor_sb_id,
                 SANDBOX_WORKSPACE_NAME,
@@ -1073,15 +1066,8 @@ def create_app(
                 )
 
             ip_hash = manager.client_ip_hash(http_request)
-            allowed, retry_after = await asyncio.to_thread(
-                manager.check_chat_rate, ip_hash, visitor_sb_id
-            )
-            if not allowed:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Chat rate limit exceeded. Please try again later.",
-                    headers={"Retry-After": str(retry_after)},
-                )
+            decision = await asyncio.to_thread(manager.check_chat_rate, ip_hash, visitor_sb_id)
+            decision.require_allowed("chat")
         elif not cfg_check.effective_uploads_enabled and not use_sample:
             raise HTTPException(status_code=404, detail="Workspace not found.")
 
@@ -1100,8 +1086,8 @@ def create_app(
 
                 def chat_provider() -> LLMProvider | None:
                     nonlocal owned_provider
-                    # Only an explicit Python-side injection can enable offline fixtures.
-                    # Normal HTTP clients cannot opt into an extractive answer.
+                    # Explicit Python injection is for isolated offline fixtures. Hosted fallback
+                    # is separately controlled by the operator setting, never by HTTP clients.
                     injected = fastapi_app.state.provider
                     if injected is not _UNSET:
                         return injected
@@ -1117,41 +1103,82 @@ def create_app(
                         )
                     return owned_provider
 
+                async def answer_workspace(
+                    scope_id: str,
+                    store: WorkspaceStore,
+                    searcher: WorkspaceSearcher,
+                    table_engine: WorkspaceTableEngine,
+                    injected_agent: WorkspaceAgent | None = None,
+                ) -> AnswerEvent:
+                    def make_agent(provider: LLMProvider | None) -> WorkspaceAgent:
+                        return WorkspaceAgent(
+                            settings=cfg,
+                            store=store,
+                            searcher=searcher,
+                            table_engine=table_engine,
+                            provider=provider,
+                        )
+
+                    kwargs = dict(
+                        workspace_id=scope_id,
+                        document_ids=request.document_ids,
+                        previous_question=request.scoped_previous_question(workspace_id),
+                        on_status=push_status,
+                    )
+                    try:
+                        agent = injected_agent or make_agent(chat_provider())
+                        return await agent.run(request.question, **kwargs)
+                    except ProviderError as exc:
+                        if not cfg.allow_extractive_fallback:
+                            raise
+
+                        # Do not disguise input, permission, or storage errors as an
+                        # offline answer. Both paths use the same authorized workspace/scope.
+                        local = make_agent(None)
+                        if request.document_ids is not None and not request.document_ids:
+                            raise WorkspaceInputError(
+                                "Select at least one indexed document to ask a question."
+                            )
+                        if not local._ready_docs_in_scope(scope_id, request.document_ids):
+                            raise WorkspaceInputError(
+                                "No indexed documents in this selection. Wait for indexing or choose a different selection."
+                            )
+                        message = (
+                            "No live model could verify the answer; using local source fallback."
+                            if isinstance(exc, UnverifiedAnswerError)
+                            else "All live models unavailable; using local source fallback."
+                        )
+                        await push_provider_status(
+                            ProviderStatusEvent(
+                                phase="fallback",
+                                provider="extractive",
+                                model="local source excerpts",
+                                message=message,
+                            )
+                        )
+                        answer = await local.run(request.question, **kwargs)
+                        answer.answer_mode = "extractive"
+                        answer.answer_provider = "extractive"
+                        answer.answer_model = None
+                        answer.abstained = not bool(answer.citations)
+                        return answer
+
                 try:
                     if use_sample:
                         store = await asyncio.to_thread(get_sample_store)
-                        active_sample_agent = WorkspaceAgent(
-                            settings=cfg,
-                            store=store,
-                            searcher=WorkspaceSearcher(store),
-                            table_engine=WorkspaceTableEngine(store),
-                            provider=chat_provider(),
-                        )
-                        answer_event = await active_sample_agent.run(
-                            request.question,
-                            workspace_id=READONLY_SAMPLE_WORKSPACE_ID,
-                            document_ids=request.document_ids,
-                            previous_question=request.scoped_previous_question(workspace_id),
-                            on_status=push_status,
+                        answer_event = await answer_workspace(
+                            READONLY_SAMPLE_WORKSPACE_ID,
+                            store,
+                            WorkspaceSearcher(store),
+                            WorkspaceTableEngine(store),
                         )
                     elif workspace_id is not None:
-                        injected_ws_agent: WorkspaceAgent | None = fastapi_app.state.workspace_agent
-                        if injected_ws_agent is not None:
-                            active_ws_agent = injected_ws_agent
-                        else:
-                            active_ws_agent = WorkspaceAgent(
-                                settings=cfg,
-                                store=get_workspace_store(),
-                                searcher=get_workspace_searcher(),
-                                table_engine=get_table_engine(),
-                                provider=chat_provider(),
-                            )
-                        answer_event = await active_ws_agent.run(
-                            request.question,
-                            workspace_id=workspace_id,
-                            document_ids=request.document_ids,
-                            previous_question=request.scoped_previous_question(workspace_id),
-                            on_status=push_status,
+                        answer_event = await answer_workspace(
+                            workspace_id,
+                            get_workspace_store(),
+                            get_workspace_searcher(),
+                            get_table_engine(),
+                            fastapi_app.state.workspace_agent,
                         )
                     else:
                         injected_agent: FinancialAgent | None = fastapi_app.state.agent
@@ -1176,7 +1203,11 @@ def create_app(
                             )
                         answer_event = await active_agent.run(request, on_status=push_status)
 
-                    if fastapi_app.state.provider is not None and not answer_event.answer_model:
+                    if (
+                        fastapi_app.state.provider is not None
+                        and not answer_event.answer_model
+                        and answer_event.answer_mode != "extractive"
+                    ):
                         # A legacy workflow or an input guard returned no model output.
                         # Do not present it as a successful AI answer.
                         raise UnverifiedAnswerError("No verified model answer was produced")
@@ -1186,6 +1217,8 @@ def create_app(
                         answer_event.answer_model = (
                             getattr(serving, "last_model", None) or answer_event.answer_model
                         )
+                    if answer_event.answer_model:
+                        answer_event.answer_mode = "llm"
                     if cfg.history_database_url and not hosted_demo and not sandbox_active:
                         try:
                             await asyncio.to_thread(
@@ -1194,6 +1227,9 @@ def create_app(
                         except Exception as exc:
                             logger.error("Could not persist chat history (%s)", type(exc).__name__)
                     queue.put_nowait(("answer", answer_event))
+                except QuotaExceeded as exc:
+                    # A streamed response already began; the explicit error still explains reset.
+                    queue.put_nowait(("error", ErrorEvent(message=str(exc.detail))))
                 except HTTPException as exc:
                     message = (
                         "The public demo model budget is exhausted. Please try again later."

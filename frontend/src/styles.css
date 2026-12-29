@@ -1731,6 +1731,8 @@ label[for] {
   overflow-wrap: anywhere;
 }
 
+.answer-fallback { color: var(--status-warning-text); }
+
 .answer-model code {
   color: var(--cf-link);
   font-family: var(--font-mono);

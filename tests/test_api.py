@@ -175,6 +175,7 @@ def test_chat_streams_sse_status_and_answer(tmp_path: Path) -> None:
     assert set(answer_payload.keys()) == {
         "answer",
         "answer_model",
+        "answer_mode",
         "answer_provider",
         "abstained",
         "retrieval_mode",

@@ -251,8 +251,8 @@ function capMessage(text, maxLength = 400) {
  *
  * @param {{ event?: string, data?: string }} rawEvent
  * @returns
- *   | { type: 'status', message: string, kind?: 'provider', phase?: 'trying'|'failed'|'responded' }
- *   | { type: 'answer', answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }
+ *   | { type: 'status', message: string, kind?: 'provider', phase?: 'trying'|'failed'|'responded'|'fallback' }
+ *   | { type: 'answer', answer: string, answerModel: string | null, answerProvider: string | null, answerMode: 'llm'|'extractive'|null, citations: Array<any>, tools: Array<any> }
  *   | { type: 'error', message: string, code?: string }
  *   | null
  */
@@ -302,7 +302,7 @@ export function parseChatSseEvent(rawEvent) {
     }
     const message = capMessage(payload.message, 240);
     if (!message) return null;
-    if (payload.kind === 'provider' && ['trying', 'failed', 'responded'].includes(payload.phase)) {
+    if (payload.kind === 'provider' && ['trying', 'failed', 'responded', 'fallback'].includes(payload.phase)) {
       return { type: 'status', message, kind: 'provider', phase: payload.phase };
     }
     return { type: 'status', message };
@@ -325,6 +325,7 @@ export function parseChatSseEvent(rawEvent) {
       answerProvider: typeof payload.answer_provider === 'string'
         ? capMessage(payload.answer_provider, 80) || null
         : null,
+      answerMode: ['llm', 'extractive'].includes(payload.answer_mode) ? payload.answer_mode : null,
       citations: normalizeCitations(payload.citations),
       tools: normalizeTools(payload.tools),
     };
@@ -496,8 +497,8 @@ function isAbortError(error, signal) {
  *   apiBase?: string,
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
- *   onStatus?: (message: string, routing?: { phase: 'trying'|'failed'|'responded' }) => void,
- *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }) => void,
+ *   onStatus?: (message: string, routing?: { phase: 'trying'|'failed'|'responded'|'fallback' }) => void,
+ *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, answerMode: 'llm'|'extractive'|null, citations: Array<any>, tools: Array<any> }) => void,
  *   onError?: (payload: { message: string, code?: string }) => void,
  * }} options
  * @returns {Promise<{ outcome: 'answer' | 'error' | 'aborted' }>}
@@ -612,6 +613,7 @@ export async function streamChat({
         answer: parsed.answer,
         answerModel: parsed.answerModel,
         answerProvider: parsed.answerProvider,
+        answerMode: parsed.answerMode,
         citations: parsed.citations,
         tools: parsed.tools,
       });

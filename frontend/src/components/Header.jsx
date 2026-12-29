@@ -441,6 +441,9 @@ export function Header({
                   ))}
                 </ol>
               ) : <p>No model provider configured.</p>}
+              {config?.allow_extractive_fallback === true ? (
+                <p>After all live models fail, local source excerpts may be returned. This is not an AI model.</p>
+              ) : null}
               <p>Each answer shows the provider and model that actually responded.</p>
             </div>
           </details>

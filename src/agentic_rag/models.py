@@ -114,7 +114,7 @@ class ProviderStatusEvent(StatusEvent):
     """Safe progress metadata for a request-local provider attempt."""
 
     kind: Literal["provider"] = "provider"
-    phase: Literal["trying", "failed", "responded"]
+    phase: Literal["trying", "failed", "responded", "fallback"]
     provider: str
     model: str
     slot: int | None = None
@@ -138,6 +138,7 @@ class AnswerEvent(BaseModel):
     """SSE answer event payload."""
 
     answer: str
+    answer_mode: Literal["llm", "extractive"] | None = None
     abstained: bool | None = None
     retrieval_mode: str | None = None
     answer_provider: str | None = Field(

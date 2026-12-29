@@ -80,6 +80,7 @@ class Settings(BaseSettings):
 
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
     llm_provider: LLMProviderName = "auto"
+    allow_extractive_fallback: bool = False
     gemini_api_key: str | None = Field(
         default=None,
         validation_alias="GEMINI_API_KEY",

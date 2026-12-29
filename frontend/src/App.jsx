@@ -807,8 +807,8 @@ export default function App() {
                 : turn.providerUpdates,
             }));
           },
-          onAnswer: ({ answer, answerModel, answerProvider, citations, tools }) => {
-            if (matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
+          onAnswer: ({ answer, answerModel, answerProvider, answerMode, citations, tools }) => {
+            if (answerMode !== 'extractive' && matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
                 && citations.length > 0 && abortControllerRef.current === controller) {
               followUpRef.current = {
                 token: contextScopeToken,
@@ -822,6 +822,7 @@ export default function App() {
               answer,
               answerModel,
               answerProvider,
+              answerMode,
               citations,
               tools,
               error: null,
@@ -829,7 +830,9 @@ export default function App() {
             setSelectedTurnId(turnId);
             setActiveCitationId(citations[0]?.id ?? null);
             setAnnouncement(
-              `Answer ready with ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}.`,
+              answerMode === 'extractive'
+                ? 'Local source fallback ready. All live models were unavailable.'
+                : `Answer ready with ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}.`,
             );
           },
           onError: ({ message }) => {

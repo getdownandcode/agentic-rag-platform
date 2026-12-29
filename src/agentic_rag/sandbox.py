@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from fastapi import Request, Response
 
 from agentic_rag.config import Settings
-from agentic_rag.sandbox_blob import current_budget
+from agentic_rag.sandbox_blob import LimitDecision, current_budget
 from agentic_rag.workspace_store import WorkspaceStore
 
 if TYPE_CHECKING:
@@ -117,9 +117,13 @@ class SandboxManager:
         workspace_id: str,
         limit: int,
         now: float | None = None,
-    ) -> tuple[bool, int]:
+    ) -> LimitDecision:
         budget = current_budget.get()
         if budget is not None:
+            if action == "chat":
+                available = budget.check_attempts_available(now=now)
+                if not available.allowed:
+                    return available
             return budget.consume(
                 action,
                 ip=ip_hash,
@@ -135,7 +139,7 @@ class SandboxManager:
             now=now,
         )
         if not allowed_ip:
-            return False, retry_ip
+            return LimitDecision(False, retry_ip, "visitor_window")
         allowed_ws, retry_ws = self.store.consume_rate_limit(
             f"{action}:ws:{workspace_id}",
             limit=limit,
@@ -143,8 +147,8 @@ class SandboxManager:
             now=now,
         )
         if not allowed_ws:
-            return False, retry_ws
-        return True, 0
+            return LimitDecision(False, retry_ws, "visitor_window")
+        return LimitDecision(True)
 
     def check_upload_rate(
         self,
@@ -152,7 +156,7 @@ class SandboxManager:
         workspace_id: str,
         *,
         now: float | None = None,
-    ) -> tuple[bool, int]:
+    ) -> LimitDecision:
         """Consume an upload rate-limit slot for the visitor IP and sandbox workspace."""
         return self._check_pair(
             action="upload",
@@ -168,7 +172,7 @@ class SandboxManager:
         workspace_id: str,
         *,
         now: float | None = None,
-    ) -> tuple[bool, int]:
+    ) -> LimitDecision:
         """Consume a chat rate-limit slot for the visitor IP and sandbox workspace."""
         return self._check_pair(
             action="chat",

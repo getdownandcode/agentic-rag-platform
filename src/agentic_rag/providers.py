@@ -511,6 +511,7 @@ class FallbackProvider:
         *,
         status_code: int | None = None,
         has_next: bool = False,
+        unverified: bool = False,
     ) -> None:
         if self.on_status is None:
             return
@@ -532,8 +533,11 @@ class FallbackProvider:
         elif phase == "responded":
             message = f"{label} ({model}) responded."
         else:
-            reason = "rate-limited" if status_code == 429 else "unavailable"
-            message = f"{label} is {reason}."
+            if unverified:
+                message = f"{label} did not produce verifiable citations."
+            else:
+                reason = "rate-limited" if status_code == 429 else "unavailable"
+                message = f"{label} is {reason}."
             if has_next:
                 message += " Trying the next configured provider…"
         await self.on_status(
@@ -545,6 +549,16 @@ class FallbackProvider:
                 slot=slot,
             )
         )
+
+    async def reject_current_response(self) -> bool:
+        """Advance past a profile whose final answer failed citation verification."""
+        if self._start_index >= len(self.providers):
+            return False
+        provider = self.providers[self._start_index]
+        self._start_index += 1
+        has_next = self._start_index < len(self.providers)
+        await self._report(provider, "failed", has_next=has_next, unverified=True)
+        return has_next
 
     async def _run_with_fallback(self, fn_name: str, **kwargs: Any) -> Any:
         errors: list[str] = []

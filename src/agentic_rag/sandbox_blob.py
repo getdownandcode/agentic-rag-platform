@@ -11,7 +11,7 @@ import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, NamedTuple, Protocol
 
 import httpx
 from fastapi import HTTPException
@@ -91,12 +91,74 @@ class PrivateBlob:
             raise unavailable()
 
 
+QuotaReason = Literal["daily_chat", "daily_upload", "daily_model", "visitor_window"]
+
+
+class QuotaExceeded(HTTPException):
+    """A known demo admission limit, distinct from an upstream provider failure."""
+
+    def __init__(self, reason: QuotaReason, retry_after: int, action: str) -> None:
+        self.reason = reason
+        minutes = max(1, (retry_after + 59) // 60)
+        if reason == "visitor_window":
+            detail = (
+                f"Too many {action} requests from this browser or network. "
+                f"Please wait about {minutes} minute(s) and retry."
+            )
+        else:
+            label = {
+                "daily_chat": "chat",
+                "daily_upload": "upload",
+                "daily_model": "AI model-call",
+            }[reason]
+            detail = (
+                f"The public demo has reached its shared daily {label} allowance. "
+                "It resets at 00:00 UTC (05:30 IST)."
+            )
+        super().__init__(
+            429,
+            detail,
+            headers={
+                "Retry-After": str(max(1, retry_after)),
+                "X-RAG-Quota-Reason": reason,
+            },
+        )
+
+
+class ModelBudgetExhausted(QuotaExceeded):
+    """Only this admission error may trigger an explicitly opted-in local answer."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("daily_model", retry_after, "model")
+
+
+class LimitDecision(NamedTuple):
+    allowed: bool
+    retry_after: int = 0
+    reason: QuotaReason | None = None
+
+    def require_allowed(self, action: str) -> None:
+        if not self.allowed:
+            assert self.reason is not None
+            if self.reason == "daily_model":
+                raise ModelBudgetExhausted(self.retry_after)
+            raise QuotaExceeded(self.reason, self.retry_after, action)
+
+
 @dataclass(frozen=True)
 class Budget:
     objects: Objects
     chats_per_day: int
     uploads_per_day: int
     attempts_per_day: int
+
+    def check_attempts_available(self, *, now: float | None = None) -> LimitDecision:
+        """Avoid consuming a chat admission when today's actual model allowance is gone."""
+        now_s = int(time.time() if now is None else now)
+        record = self.objects.read(f"rag-v1/quota/attempt/{now_s // 86400}")
+        if record is not None and json.loads(record.data).get("total", 0) >= self.attempts_per_day:
+            return LimitDecision(False, 86400 - now_s % 86400, "daily_model")
+        return LimitDecision(True)
 
     def consume(
         self,
@@ -107,7 +169,7 @@ class Budget:
         limit: int = 1,
         window: int = 900,
         now: float | None = None,
-    ) -> tuple[bool, int]:
+    ) -> LimitDecision:
         """CAS one small daily object per kind; all instances share its allowance."""
         now_s = int(time.time() if now is None else now)
         key = f"rag-v1/quota/{action}/{now_s // 86400}"
@@ -121,18 +183,21 @@ class Budget:
             counter = json.loads(old.data) if old else {}
             total = counter.get("total", 0)
             if total >= daily:
-                return False, 86400 - now_s % 86400
+                reason = {"chat": "daily_chat", "upload": "daily_upload", "attempt": "daily_model"}[
+                    action
+                ]
+                return LimitDecision(False, 86400 - now_s % 86400, reason)
             bucket = now_s // window
             counts = counter.get("counts", {}) if counter.get("bucket") == bucket else {}
             keys = [f"ip:{ip}", f"ws:{workspace}"] if action != "attempt" else []
             if any(counts.get(k, 0) >= limit for k in keys):
-                return False, window - now_s % window
+                return LimitDecision(False, window - now_s % window, "visitor_window")
             for k in keys:
                 counts[k] = counts.get(k, 0) + 1
             raw = json.dumps({"total": total + 1, "bucket": bucket, "counts": counts}).encode()
             try:
                 self.objects.put(key, raw, old.etag if old else None)
-                return True, 0
+                return LimitDecision(True)
             except StorageConflict:
                 continue
         raise unavailable()
@@ -144,10 +209,4 @@ current_budget: ContextVar[Budget | None] = ContextVar("hosted_model_budget", de
 def reserve_model_attempt() -> None:
     budget = current_budget.get()
     if budget is not None:
-        ok, retry = budget.consume("attempt")
-        if not ok:
-            raise HTTPException(
-                429,
-                "The public demo has reached its daily model-call limit.",
-                headers={"Retry-After": str(retry)},
-            )
+        budget.consume("attempt").require_allowed("model")
