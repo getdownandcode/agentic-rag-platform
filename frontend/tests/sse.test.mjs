@@ -122,6 +122,20 @@ describe('buildChatPayload', () => {
     );
   });
 
+  it('includes only the previous question for an exact nonempty workspace/doc scope', () => {
+    const previousContext = { question: 'What does Enterprise cost?', workspaceId: 'sample', documentIds: ['a', 'b'], answer: 'Do not send this' };
+    const input = { question: 'What is the entire cost?', workspaceId: 'sample', documentIds: ['b', 'a', 'a'], previousContext };
+    assert.deepEqual(buildChatPayload(input).previous_context, {
+      question: 'What does Enterprise cost?', workspace_id: 'sample', document_ids: ['b', 'a'],
+    });
+    for (const modified of [
+      { workspaceId: 'private' }, { documentIds: ['a'] }, { documentIds: [] }, { documentIds: undefined },
+      { previousContext: { ...previousContext, question: 'x'.repeat(1001) } },
+    ]) {
+      assert.equal(buildChatPayload({ ...input, ...modified }).previous_context, undefined);
+    }
+  });
+
   it('rejects empty questions and inputs over 1000 characters', () => {
     assert.throws(() => buildChatPayload({ question: '   ' }), /Enter a question/);
     assert.throws(() => buildChatPayload({ question: 'a'.repeat(1001) }), /1000/);

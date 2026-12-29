@@ -1131,6 +1131,7 @@ def create_app(
                             request.question,
                             workspace_id=READONLY_SAMPLE_WORKSPACE_ID,
                             document_ids=request.document_ids,
+                            previous_question=request.scoped_previous_question(workspace_id),
                             on_status=push_status,
                         )
                     elif workspace_id is not None:
@@ -1149,6 +1150,7 @@ def create_app(
                             request.question,
                             workspace_id=workspace_id,
                             document_ids=request.document_ids,
+                            previous_question=request.scoped_previous_question(workspace_id),
                             on_status=push_status,
                         )
                     else:

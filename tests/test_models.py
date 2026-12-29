@@ -147,3 +147,32 @@ def test_draft_answer_accepts_empty_answer_only_when_abstained() -> None:
 
     with pytest.raises(ValidationError):
         DraftAnswer(answer="", citations=[], abstained=False)
+
+
+def test_previous_question_context_is_bounded_and_scope_checked() -> None:
+    context = {
+        "question": "What was Enterprise's monthly price?",
+        "workspace_id": "sample",
+        "document_ids": ["price", "terms"],
+    }
+    req = ChatRequest(
+        question="What is the total?",
+        workspace_id="sample",
+        document_ids=["terms", "price"],
+        previous_context=context,
+    )
+    assert req.scoped_previous_question("sample") == context["question"]
+    assert req.scoped_previous_question("other") is None
+    assert (
+        req.model_copy(update={"document_ids": ["price"]}).scoped_previous_question("sample")
+        is None
+    )
+    assert req.model_copy(update={"document_ids": None}).scoped_previous_question("sample") is None
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            question="What is the total?", previous_context={**context, "question": "a" * 1001}
+        )
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            question="What is the total?", previous_context={**context, "answer": "not a source"}
+        )

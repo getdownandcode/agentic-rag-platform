@@ -18,6 +18,14 @@ _FILE_EXT_TOKENS = frozenset({"pdf", "docx", "md", "markdown", "txt", "csv"})
 _RRF_K = 60
 _MIN_QDRANT_SCORE = 0.28
 _MIN_LOCAL_SCORE = 0.34
+# Don't separate coordinates inside a quoted value or parenthesized list.
+_CLAUSE_RE = re.compile(
+    r'(?P<protected>"[^"]*"|\([^()]*\))'
+    r"|(?P<separator>\s*;\s*|(?:\s*,\s*|\s+)(?:and|while|whereas|as well as)\s+|\s+&\s+)",
+    re.IGNORECASE,
+)
+_MAX_CLAUSES = 4
+_COMPARISON_RE = re.compile(r"^\s*compare\b|\b(?:comparison|versus|vs\.?)\b", re.IGNORECASE)
 
 STOPWORDS = frozenset(
     {
@@ -156,6 +164,34 @@ def extract_query_terms(query: str) -> list[str]:
     return list(seen.keys())
 
 
+def split_search_clauses(query: str) -> list[str]:
+    """Bounded query expansion for natural multi-part questions.
+
+    Short noun phrases are valid intents (e.g. "pricing and password recovery"),
+    not just complete sentences beginning with what/how. Retain the full query
+    as well because a conjunction may instead express one concept.
+    """
+    # In a comparison, "and" commonly joins attributes or the objects being
+    # compared, not independent questions. Keep complete shared context.
+    if _COMPARISON_RE.search(query):
+        return [query]
+    clauses: list[str] = []
+    start = 0
+    for match in _CLAUSE_RE.finditer(query):
+        if match.group("separator") is None:
+            continue
+        clause = query[start : match.start()].strip()
+        if extract_query_terms(clause):
+            clauses.append(clause)
+        start = match.end()
+        if len(clauses) >= _MAX_CLAUSES - 1:
+            break
+    tail = query[start:].strip()
+    if extract_query_terms(tail):
+        clauses.append(tail)
+    return clauses if len(clauses) > 1 else [query]
+
+
 def _term_overlap_count(query_terms: Sequence[str], text: str) -> int:
     if not query_terms:
         return 0
@@ -252,7 +288,34 @@ class WorkspaceSearcher:
         document_ids: Sequence[str] | None = None,
         limit: int = 8,
     ) -> list[WorkspaceChunkHit]:
-        """Search ready chunks strictly scoped to workspace_id and optional document_ids."""
+        """Search full question and reserve one relevant hit for each independent clause."""
+        safe_limit = max(1, min(int(limit), 50))
+        main = self._search_single(workspace_id, query, document_ids=document_ids, limit=safe_limit)
+        clauses = split_search_clauses(query)
+        if len(clauses) < 2 or safe_limit < 2:
+            return main
+        winners: dict[str, WorkspaceChunkHit] = {}
+        for clause in clauses:
+            hits = self._search_single(workspace_id, clause, document_ids=document_ids, limit=1)
+            for hit in hits:
+                existing = winners.get(hit.chunk_id, hit)
+                matched = [*existing.metadata.get("matched_query_clauses", []), clause]
+                winners[hit.chunk_id] = replace(
+                    existing, metadata={**existing.metadata, "matched_query_clauses": matched}
+                )
+        for hit in main:
+            winners.setdefault(hit.chunk_id, hit)
+        return list(winners.values())[:safe_limit]
+
+    def _search_single(
+        self,
+        workspace_id: str,
+        query: str,
+        *,
+        document_ids: Sequence[str] | None = None,
+        limit: int = 8,
+    ) -> list[WorkspaceChunkHit]:
+        """Rank a single query within the selected ready documents."""
         if document_ids is not None and len(document_ids) == 0:
             return []
         safe_limit = max(1, min(int(limit), 50))

@@ -413,6 +413,19 @@ export function extractHttpErrorMessage(status, contentType, rawBody) {
   return defaultMessageForStatus(status);
 }
 
+export function normalizeDocumentIds(documentIds) {
+  if (!Array.isArray(documentIds)) return [];
+  return [...new Set(documentIds.map((rawId) =>
+    typeof rawId === 'string' ? rawId.trim() : typeof rawId === 'number' ? String(rawId) : ''
+  ).filter(Boolean))];
+}
+
+export function sameDocumentIds(left, right) {
+  const a = normalizeDocumentIds(left).sort();
+  const b = normalizeDocumentIds(right).sort();
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
 /**
  * Validate and build the POST /api/chat request body.
  * Omits empty optional workspace_id, document_ids, company, and year fields.
@@ -423,9 +436,10 @@ export function extractHttpErrorMessage(status, contentType, rawBody) {
  *   documentIds?: string[],
  *   company?: string,
  *   year?: string,
+ *   previousContext?: {question: string, workspaceId: string, documentIds: string[]},
  * }} input
  */
-export function buildChatPayload({ question, workspaceId, documentIds, company, year }) {
+export function buildChatPayload({ question, workspaceId, documentIds, company, year, previousContext }) {
   const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
   if (!trimmedQuestion) {
     throw new ChatRequestError('Enter a question before sending.', { code: 'EMPTY_QUESTION' });
@@ -441,19 +455,17 @@ export function buildChatPayload({ question, workspaceId, documentIds, company, 
   if (typeof workspaceId === 'string' && workspaceId.trim()) {
     payload.workspace_id = workspaceId.trim();
   }
-  if (Array.isArray(documentIds) && documentIds.length > 0) {
-    const seen = new Set();
-    const cleaned = [];
-    for (const rawId of documentIds) {
-      const id = typeof rawId === 'string' ? rawId.trim() : typeof rawId === 'number' ? String(rawId) : '';
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        cleaned.push(id);
-      }
-    }
-    if (cleaned.length > 0) {
-      payload.document_ids = cleaned;
-    }
+  const cleaned = normalizeDocumentIds(documentIds);
+  if (cleaned.length > 0) payload.document_ids = cleaned;
+  const previousQuestion = typeof previousContext?.question === 'string' ? previousContext.question.trim() : '';
+  if (previousQuestion && previousQuestion.length <= MAX_QUESTION_LENGTH
+      && payload.workspace_id && previousContext.workspaceId === payload.workspace_id
+      && cleaned.length > 0 && sameDocumentIds(cleaned, previousContext.documentIds)) {
+    payload.previous_context = {
+      question: previousQuestion,
+      workspace_id: payload.workspace_id,
+      document_ids: cleaned,
+    };
   }
   if (typeof company === 'string' && company.trim()) {
     payload.company = company.trim();
@@ -480,6 +492,7 @@ function isAbortError(error, signal) {
  *   documentIds?: string[],
  *   company?: string,
  *   year?: string,
+ *   previousContext?: {question: string, workspaceId: string, documentIds: string[]},
  *   apiBase?: string,
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
@@ -495,6 +508,7 @@ export async function streamChat({
   documentIds,
   company,
   year,
+  previousContext,
   apiBase = getConfiguredApiBase(),
   signal,
   fetchImpl = globalThis.fetch,
@@ -502,7 +516,7 @@ export async function streamChat({
   onAnswer,
   onError,
 }) {
-  const payload = buildChatPayload({ question, workspaceId, documentIds, company, year });
+  const payload = buildChatPayload({ question, workspaceId, documentIds, company, year, previousContext });
   const endpoint = resolveChatEndpoint(apiBase);
 
   if (typeof fetchImpl !== 'function') {

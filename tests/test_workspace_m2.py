@@ -551,8 +551,6 @@ def test_workspace_agent_llm_valid_quote_and_prompt_delimiter(tmp_path: Path) ->
     )
     provider = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "refund policy days", "limit": 5},
-            {"action": "answer"},
             {
                 "answer": "Customers can request a full refund within 30 days of purchase [doc-1].",
                 "citations": [
@@ -576,6 +574,7 @@ def test_workspace_agent_llm_valid_quote_and_prompt_delimiter(tmp_path: Path) ->
     assert event.citations[0].excerpt == (
         "Customers may request a full refund within 30 days of purchase."
     )
+    assert len(provider.calls) == 1  # Routine document questions need only one generation.
     synth_call = provider.calls[-1]
     assert "<untrusted_source_data>" in synth_call["user_prompt"]
     assert "</untrusted_source_data>" in synth_call["user_prompt"]
@@ -594,8 +593,6 @@ def test_workspace_agent_llm_rejects_hallucinated_quote_and_abstains(tmp_path: P
     )
     provider = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "refund policy", "limit": 5},
-            {"action": "answer"},
             {
                 "answer": "Refunds are guaranteed for 365 days [doc-1].",
                 "citations": [
@@ -660,8 +657,6 @@ def test_workspace_agent_llm_normalizes_prose_and_missing_inline_citations(tmp_p
 
     provider_prose = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "retention days", "limit": 6},
-            {"action": "answer"},
             _prose_draft,
         ]
     )
@@ -690,8 +685,6 @@ def test_workspace_agent_llm_normalizes_prose_and_missing_inline_citations(tmp_p
 
     provider_bare = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "retention days", "limit": 6},
-            {"action": "answer"},
             _bare_draft,
         ]
     )
@@ -750,7 +743,6 @@ def test_workspace_agent_comparison_per_doc_fetch_and_retry_and_wrap_quote(tmp_p
 
     provider = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "incident escalation response", "limit": 4},
             {"action": "answer"},  # Invalid synthesis shape; issue a bounded repair.
             _cmp_draft,
         ]
@@ -827,8 +819,6 @@ def test_workspace_agent_propagates_exhausted_provider_error(
     )
     provider = FakeLLMProvider(
         [
-            {"action": "search_documents", "query": "eu-central audit logs retention", "limit": 4},
-            ProviderError("Groq returned HTTP 429: Rate limit reached"),
             ProviderError("Groq returned HTTP 429: Rate limit reached"),
         ]
     )
@@ -839,7 +829,7 @@ def test_workspace_agent_propagates_exhausted_provider_error(
                 "How long must audit logs be retained in eu-central?", workspace_id="fallback-ws"
             )
         )
-    assert len(provider.calls) == 2  # Plan + failed synthesis; no duplicate quota burn.
+    assert len(provider.calls) == 1  # Failed synthesis; no duplicate quota burn.
 
 
 @pytest.mark.parametrize("marker", ["[doc-99]", "[99]"])
@@ -859,13 +849,11 @@ def test_live_chat_rejects_dangling_markers_even_with_a_real_quote(
         "citations": [{"evidence_id": "doc-1", "quote": "costs $5"}],
         "abstained": False,
     }
-    provider = FakeLLMProvider(
-        [{"action": "search_documents", "query": "support plan costs"}, answer, answer]
-    )
+    provider = FakeLLMProvider([answer, answer])
     agent = WorkspaceAgent(settings, store, searcher, engine, provider=provider)
     with pytest.raises(UnverifiedAnswerError):
         asyncio.run(agent.run("What does the support plan cost?", workspace_id="grounded"))
-    assert len(provider.calls) == 3  # Plan, draft, one repair.
+    assert len(provider.calls) == 2  # Draft + one repair.
 
 
 def test_empty_evidence_requires_real_model_abstention(tmp_path: Path) -> None:
@@ -919,7 +907,7 @@ def test_semantic_only_hit_reaches_live_synthesis_with_full_search_provenance(
             "abstained": False,
         }
 
-    provider = FakeLLMProvider([{"action": "search_documents", "query": q}, answer])
+    provider = FakeLLMProvider([answer])
     result = asyncio.run(
         WorkspaceAgent(settings, store, searcher, engine, provider=provider).run(
             q, workspace_id="synonyms"
@@ -930,3 +918,145 @@ def test_semantic_only_hit_reaches_live_synthesis_with_full_search_provenance(
     assert source.retrieval_method == "semantic" and source.semantic_score > 0
     assert source.embedding_model == "minishlab/potion-base-2M"
     assert result.abstained is False and result.answer_provider == "fake"
+    assert len(provider.calls) == 1
+
+
+def test_harbordesk_followup_total_uses_fresh_pricing_and_one_generation() -> None:
+    from agentic_rag.samples import build_harbordesk_sample_store
+
+    pricing = "harbordesk-pricing-sla-2026.pdf"
+    files = Path(__file__).resolve().parents[1] / "data/evaluation/harbordesk_pack/files"
+    store = build_harbordesk_sample_store(files)
+    try:
+        old = "How much does the HarborDesk Enterprise Plan cost per seat per month, and what is the minimum seat count?"
+        question = "how much does the entire cost comes up to"
+
+        def draft(prompt):
+            data = json.loads(
+                prompt.split("<untrusted_source_data>", 1)[1].split("</untrusted_source_data>", 1)[
+                    0
+                ]
+            )
+            evidence = next(
+                item
+                for item in data
+                if item["filename"] == pricing
+                and "$180" in item["text"]
+                and "100 seats" in item["text"]
+            )
+            assert f"Question: {question}" in prompt
+            assert "<untrusted_previous_question>" in prompt and old in prompt
+            assert (
+                prompt.index("<untrusted_previous_question>")
+                < prompt.index("Question: ")
+                < prompt.index("<untrusted_source_data>")
+            )
+            quote = "Enterprise Plan: $180 per seat per month, minimum 100 seats, annual contract."
+            assert quote in " ".join(evidence["text"].split())
+            return {
+                "answer": f"Minimum monthly cost is $180 × 100 = $18,000 [{evidence['evidence_id']}].",
+                "citations": [{"evidence_id": evidence["evidence_id"], "quote": quote}],
+                "abstained": False,
+            }
+
+        provider = FakeLLMProvider([draft])
+        agent = WorkspaceAgent(
+            Settings(_env_file=None),
+            store,
+            WorkspaceSearcher(store),
+            WorkspaceTableEngine(store),
+            provider=provider,
+        )
+        result = asyncio.run(
+            agent.run(
+                question,
+                workspace_id="sample",
+                previous_question=old,
+                document_ids=[doc["id"] for doc in store.list_documents("sample")],
+            )
+        )
+        assert "$18,000" in result.answer
+        assert result.answer_provider == "fake" and result.citations[0].filename == pricing
+        assert len(provider.calls) == 1
+        instructions = provider.calls[0]["system_prompt"]
+        assert "total for THAT ITEM" in instructions
+        assert "unrelated options or optional add-ons" in instructions
+        assert "calculate the minimum total" in instructions
+    finally:
+        store.close()
+
+
+def test_unrelated_standalone_prompt_keeps_current_search_before_previous_question(
+    tmp_path: Path,
+) -> None:
+    settings, store, searcher, engine = _build_env(tmp_path)
+    _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="standalone",
+        filename="pricing.md",
+        content="The enterprise subscription charges $180 monthly per seat.",
+    )
+    recent = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="standalone",
+        filename="support.md",
+        content="Urgent support requests receive a response within 30 minutes.",
+    )
+
+    def draft(prompt):
+        data = json.loads(
+            prompt.split("<untrusted_source_data>", 1)[1].split("</untrusted_source_data>", 1)[0]
+        )
+        assert data[0]["filename"] == "support.md"
+        assert "<untrusted_previous_question>" in prompt
+        evidence_id = data[0]["evidence_id"]
+        return {
+            "answer": f"Urgent support responds within 30 minutes [{evidence_id}].",
+            "citations": [{"evidence_id": evidence_id, "quote": "response within 30 minutes"}],
+            "abstained": False,
+        }
+
+    provider = FakeLLMProvider([draft])
+    answer = asyncio.run(
+        WorkspaceAgent(settings, store, searcher, engine, provider=provider).run(
+            "What is the response target for urgent support requests?",
+            workspace_id="standalone",
+            previous_question="How much does the enterprise subscription cost?",
+        )
+    )
+    assert answer.citations[0].document_id == recent["id"]
+    assert len(provider.calls) == 1
+
+
+def test_derived_total_repair_quotes_source_inputs_not_computed_value(tmp_path: Path) -> None:
+    settings, store, searcher, engine = _build_env(tmp_path)
+    quote = "Team Plan: $5 per seat per month, minimum 10 seats."
+    _ingest_text_doc(store, tmp_path, workspace_id="totals", filename="plans.md", content=quote)
+    invalid = {
+        "answer": "Minimum total $50 [doc-1].",
+        "citations": [{"evidence_id": "doc-1", "quote": "Minimum total $50"}],
+        "abstained": False,
+    }
+
+    def repair(prompt):
+        assert "never cite a derived total" in prompt
+        blocks = re.findall(
+            r"<untrusted_source_data>\n(.*?)\n</untrusted_source_data>", prompt, re.DOTALL
+        )
+        assert {"evidence_id": "doc-1", "quote": quote} in json.loads(blocks[-1])
+        return {
+            "answer": "$5 × 10 = $50 minimum per month [doc-1].",
+            "citations": [{"evidence_id": "doc-1", "quote": quote}],
+            "abstained": False,
+        }
+
+    provider = FakeLLMProvider([invalid, repair])
+    answer = asyncio.run(
+        WorkspaceAgent(settings, store, searcher, engine, provider=provider).run(
+            "What is the total for Team Plan?", workspace_id="totals"
+        )
+    )
+    assert answer.citations[0].excerpt == quote and "$50" in answer.answer
+    assert len(provider.calls) == 2

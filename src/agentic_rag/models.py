@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -18,6 +18,16 @@ PlannerAction = Literal[
 ]
 
 
+class PreviousQuestionContext(BaseModel):
+    """A single previous question supplied as untrusted referential context."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    question: str = Field(min_length=1, max_length=1000)
+    workspace_id: str = Field(min_length=1, max_length=64)
+    document_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=200)
+
+
 class ChatRequest(BaseModel):
     """Request body accepted by POST /api/chat."""
 
@@ -28,6 +38,20 @@ class ChatRequest(BaseModel):
     year: int | None = Field(default=None, ge=1900, le=2100)
     workspace_id: str | None = Field(default=None, min_length=1, max_length=64)
     document_ids: list[str] | None = None
+    previous_context: PreviousQuestionContext | None = None
+
+    def scoped_previous_question(self, workspace_id: str | None) -> str | None:
+        """Only use client context with the same explicit document scope."""
+        previous = self.previous_context
+        if (
+            previous is not None
+            and workspace_id is not None
+            and previous.workspace_id == workspace_id
+            and self.document_ids
+            and set(previous.document_ids) == set(self.document_ids)
+        ):
+            return previous.question
+        return None
 
     @field_validator("company", "workspace_id", mode="before")
     @classmethod

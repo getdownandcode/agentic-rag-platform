@@ -486,6 +486,8 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.delenv("RAG_UPLOADS_ENABLED", raising=False)
 
+    synthesis_prompts = []
+
     class ServingProvider:
         name, model = "groq", "fixture-answer-model"
 
@@ -494,6 +496,7 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
         ) -> dict[str, Any]:
             if "citations" not in system_prompt:
                 return {"action": "answer"}
+            synthesis_prompts.append(user_prompt)
             marker = "<untrusted_source_data>"
             evidence = json.loads(
                 user_prompt.split(marker, 1)[1].split("</untrusted_source_data>", 1)[0]
@@ -622,6 +625,29 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
             client.post("/api/chat", json={"question": "Test", "workspace_id": "other"}).status_code
             == 404
         )
+        previous = {
+            "question": "What does the Enterprise Plan promise?",
+            "workspace_id": "sample",
+            "document_ids": ["harbordesk-pricing-sla-2026"],
+        }
+        for context, expected in (
+            (previous, True),
+            ({**previous, "workspace_id": "other"}, False),
+            ({**previous, "document_ids": ["harbordesk-incident-runbook"]}, False),
+        ):
+            response = client.post(
+                "/api/chat",
+                json={
+                    "question": question,
+                    "workspace_id": "sample",
+                    "document_ids": previous["document_ids"],
+                    "previous_context": context,
+                },
+            )
+            assert response.status_code == 200
+            assert _parse_sse(response.text)[-1][0] == "answer"
+            assert ("<untrusted_previous_question>" in synthesis_prompts[-1]) is expected
+
         assert not storage_dir.exists()
 
 

@@ -38,7 +38,7 @@ import {
   readStoredWidth,
   writeStoredValue,
 } from './lib/layout.js';
-import { ChatRequestError, streamChat } from './lib/sse.js';
+import { ChatRequestError, sameDocumentIds, streamChat } from './lib/sse.js';
 
 const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
 const NO_DOCUMENTS = [];
@@ -162,6 +162,7 @@ export default function App() {
   }, []);
 
   const abortControllerRef = useRef(null);
+  const followUpRef = useRef(null);
   const nextIdRef = useRef(1);
   const inputRef = useRef(null);
   const threadEndRef = useRef(null);
@@ -224,6 +225,15 @@ export default function App() {
     const selectedSet = new Set(selectedDocIds);
     return readyDocs.filter((doc) => selectedSet.has(doc.id));
   }, [readyDocs, selectedDocIds]);
+
+  const currentRequestDocIds = (selectedReadyDocs.length ? selectedReadyDocs : readyDocs).map((doc) => doc.id);
+  const scopeKey = JSON.stringify([
+    activeWorkspaceId,
+    selectedReadyDocs.map((doc) => doc.id).sort(),
+    [...currentRequestDocIds].sort(),
+  ]);
+  // A new token on each scope change prevents reuse even after switching away and back.
+  const contextScopeToken = useMemo(() => Symbol('chat-scope'), [scopeKey]);
 
   const hasActiveIndexing = useMemo(
     () => documents.some((doc) => isIndexingStatus(doc.status)),
@@ -734,6 +744,15 @@ export default function App() {
           ? scopeOverride.documentLabels
           : selectedReadyDocs.map((doc) => doc.filename || doc.title || doc.id);
 
+      const requestDocIds = Array.isArray(scopeOverride?.requestDocIds)
+        ? scopeOverride.requestDocIds
+        : (appliedDocIds.length ? appliedDocIds : currentRequestDocIds);
+      const matchesCurrentScope = sameDocumentIds(requestDocIds, currentRequestDocIds);
+      const previousContext = !matchesCurrentScope ? null : scopeOverride
+        ? (scopeOverride.contextScopeToken === contextScopeToken ? scopeOverride.previousContext : null)
+        : (followUpRef.current?.token === contextScopeToken ? followUpRef.current.context : null);
+      followUpRef.current = null;
+
       const turnId = `turn-${nextIdRef.current}`;
       nextIdRef.current += 1;
       const targetWorkspaceId = activeWorkspaceId;
@@ -743,6 +762,9 @@ export default function App() {
         question: trimmed,
         documentIds: appliedDocIds,
         documentLabels: appliedDocLabels,
+        requestDocIds,
+        contextScopeToken,
+        previousContext,
         status: 'streaming',
         statusMessage: 'Connecting…',
         providerUpdates: [],
@@ -773,7 +795,8 @@ export default function App() {
         const result = await streamChat({
           question: trimmed,
           workspaceId: targetWorkspaceId,
-          documentIds: appliedDocIds.length > 0 ? appliedDocIds : undefined,
+          documentIds: requestDocIds.length > 0 ? requestDocIds : undefined,
+          previousContext,
           signal: controller.signal,
           onStatus: (message, routing) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
@@ -785,6 +808,13 @@ export default function App() {
             }));
           },
           onAnswer: ({ answer, answerModel, answerProvider, citations, tools }) => {
+            if (matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
+                && citations.length > 0 && abortControllerRef.current === controller) {
+              followUpRef.current = {
+                token: contextScopeToken,
+                context: { question: trimmed, workspaceId: targetWorkspaceId, documentIds: requestDocIds },
+              };
+            }
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: 'complete',
@@ -849,7 +879,7 @@ export default function App() {
         }
       }
     },
-    [activeWorkspaceId, selectedReadyDocs, scrollThreadToBottom, updateTurn],
+    [activeWorkspaceId, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -873,6 +903,9 @@ export default function App() {
       void submitQuestion(turn.question, {
         documentIds: turn.documentIds || [],
         documentLabels: turn.documentLabels || [],
+        requestDocIds: turn.requestDocIds,
+        contextScopeToken: turn.contextScopeToken,
+        previousContext: turn.previousContext,
       });
     },
     [isStreaming, submitQuestion],
@@ -880,6 +913,7 @@ export default function App() {
 
   const handleClearThread = useCallback(() => {
     handleStop();
+    followUpRef.current = null;
     if (activeWorkspaceId) {
       setTurnsByWorkspace((prev) => ({
         ...prev,
