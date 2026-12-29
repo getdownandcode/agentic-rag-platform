@@ -251,7 +251,7 @@ function capMessage(text, maxLength = 400) {
  *
  * @param {{ event?: string, data?: string }} rawEvent
  * @returns
- *   | { type: 'status', message: string }
+ *   | { type: 'status', message: string, kind?: 'provider', phase?: 'trying'|'failed'|'responded' }
  *   | { type: 'answer', answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }
  *   | { type: 'error', message: string, code?: string }
  *   | null
@@ -301,7 +301,11 @@ export function parseChatSseEvent(rawEvent) {
       return null;
     }
     const message = capMessage(payload.message, 240);
-    return message ? { type: 'status', message } : null;
+    if (!message) return null;
+    if (payload.kind === 'provider' && ['trying', 'failed', 'responded'].includes(payload.phase)) {
+      return { type: 'status', message, kind: 'provider', phase: payload.phase };
+    }
+    return { type: 'status', message };
   }
 
   if (eventName === 'answer') {
@@ -479,7 +483,7 @@ function isAbortError(error, signal) {
  *   apiBase?: string,
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
- *   onStatus?: (message: string) => void,
+ *   onStatus?: (message: string, routing?: { phase: 'trying'|'failed'|'responded' }) => void,
  *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, citations: Array<any>, tools: Array<any> }) => void,
  *   onError?: (payload: { message: string, code?: string }) => void,
  * }} options
@@ -587,7 +591,7 @@ export async function streamChat({
       return;
     }
     if (parsed.type === 'status') {
-      onStatus?.(parsed.message);
+      onStatus?.(parsed.message, parsed.kind === 'provider' ? { phase: parsed.phase } : undefined);
     } else if (parsed.type === 'answer') {
       outcome = 'answer';
       onAnswer?.({

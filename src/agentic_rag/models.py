@@ -86,6 +86,16 @@ class StatusEvent(BaseModel):
     message: str
 
 
+class ProviderStatusEvent(StatusEvent):
+    """Safe progress metadata for a request-local provider attempt."""
+
+    kind: Literal["provider"] = "provider"
+    phase: Literal["trying", "failed", "responded"]
+    provider: str
+    model: str
+    slot: int | None = None
+
+
 class RetrievedSource(BaseModel):
     """Location of a ranked passage delivered to the answer stage."""
 

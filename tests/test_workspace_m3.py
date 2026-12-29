@@ -580,7 +580,19 @@ def test_readonly_hosted_demo_mode_never_writes_to_disk(
         for body in ({"question": question}, {"question": question, "workspace_id": "sample"}):
             chat_resp = client.post("/api/chat", json=body)
             assert chat_resp.status_code == 200
-            event, answer = _parse_sse(chat_resp.text)[-1]
+            events = _parse_sse(chat_resp.text)
+            progress = [
+                payload
+                for name, payload in events
+                if name == "status" and payload.get("kind") == "provider"
+            ]
+            assert progress
+            assert progress[0]["phase"] == "trying"
+            assert progress[-1]["phase"] == "responded"
+            assert all(
+                p["provider"] == "groq" and p["model"] == "fixture-answer-model" for p in progress
+            )
+            event, answer = events[-1]
             assert event == "answer"
             assert (answer["answer_provider"], answer["answer_model"]) == (
                 "groq",
@@ -681,6 +693,7 @@ def test_config_exposes_model_and_run_sync_indexes_immediately(tmp_path: Path) -
     with TestClient(create_app(settings=gemini_settings, provider=None)) as client:
         cfg = client.get("/api/config").json()
         assert cfg["provider"] == "gemini"
+        assert cfg["provider_mode"] == "gemini"
         assert cfg["model"] == "gemini-3.5-flash-lite"
 
     store = WorkspaceStore(settings.resolved_workspace_db_path)

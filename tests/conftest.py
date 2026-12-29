@@ -38,4 +38,5 @@ def isolate_model_credentials(monkeypatch):
         for suffix in ("", "2", "_2", "3", "_3"):
             monkeypatch.delenv(f"{provider}_API_KEY{suffix}", raising=False)
         monkeypatch.delenv(f"RAG_{provider}_KEY_SLOT", raising=False)
+        monkeypatch.delenv(f"RAG_{provider}_FALLBACK_SLOTS", raising=False)
     monkeypatch.delenv("RAG_LLM_PROVIDER", raising=False)

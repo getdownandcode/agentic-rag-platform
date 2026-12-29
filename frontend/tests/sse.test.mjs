@@ -281,6 +281,10 @@ describe('parseChatSseEvent', () => {
       { type: 'error', message: 'Rate limited', code: 'SERVER_ERROR' },
     );
 
+    assert.deepEqual(parseChatSseEvent({
+      event: 'status',
+      data: JSON.stringify({ kind: 'provider', phase: 'failed', message: 'Gemini rate limited.' }),
+    }), { type: 'status', kind: 'provider', phase: 'failed', message: 'Gemini rate limited.' });
     assert.equal(parseChatSseEvent({ event: 'ping', data: '{}' }), null);
     assert.equal(parseChatSseEvent({ event: 'message', data: '[DONE]' }), null);
   });
@@ -342,6 +346,25 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
         }),
       (error) => error instanceof ChatRequestError && error.code === 'INVALID_CONTENT_TYPE',
     );
+  });
+
+  it('delivers routing attempts in order before a terminal provider failure', async () => {
+    const updates = [];
+    await streamChat({
+      question: 'What were the expenses?',
+      fetchImpl: async () => makeSseResponse([
+        'event: status\ndata: {"kind":"provider","phase":"trying","message":"Trying Gemini"}\n\n',
+        'event: status\ndata: {"kind":"provider","phase":"failed","message":"Gemini rate limited"}\n\n',
+        'event: status\ndata: {"kind":"provider","phase":"trying","message":"Trying Groq"}\n\n',
+        'event: error\ndata: {"message":"All answer providers unavailable"}\n\n',
+      ]),
+      onStatus: (message, routing) => updates.push([message, routing?.phase]),
+    });
+    assert.deepEqual(updates, [
+      ['Trying Gemini', 'trying'],
+      ['Gemini rate limited', 'failed'],
+      ['Trying Groq', 'trying'],
+    ]);
   });
 
   it('keeps exhausted-provider errors terminal and does not accept a late static answer', async () => {

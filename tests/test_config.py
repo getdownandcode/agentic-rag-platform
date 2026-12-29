@@ -155,3 +155,10 @@ def test_explicit_key_profile_in_dotenv_has_no_implicit_rotation(tmp_path: Path)
 def test_rejects_out_of_range_key_slots(field: str, slot: int) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: slot})
+
+
+@pytest.mark.parametrize("raw", ["0", "4", "1,1", "1,,2", "foo"])
+def test_invalid_fallback_slot_list_rejected(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("RAG_GROQ_FALLBACK_SLOTS", raw)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

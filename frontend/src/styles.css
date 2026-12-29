@@ -279,6 +279,31 @@ label[for] {
 
 /* Badges & Pills */
 
+.provider-routing { position: relative; min-width: 0; max-width: 100%; }
+.provider-routing > summary { cursor: pointer; list-style: none; }
+.provider-routing > summary::-webkit-details-marker { display: none; }
+.provider-route-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  width: min(280px, calc(100vw - 32px));
+  padding: 12px 14px;
+  background: var(--cf-base);
+  border: 1px solid var(--cf-line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.provider-route-panel ol { padding-inline-start: 20px; margin: 8px 0; line-height: 1.6; }
+.provider-route-panel p { color: var(--cf-text-subtle); margin: 8px 0 0; }
+.provider-activity { color: var(--cf-text-subtle); font-size: 0.8125rem; margin: 4px 0 12px; }
+.provider-activity summary { cursor: pointer; width: fit-content; }
+.provider-activity ol { margin: 6px 0 0; padding-inline-start: 20px; line-height: 1.5; }
+.provider-activity li { padding-block: 2px; overflow-wrap: anywhere; }
+
+
 .kumo-pill {
   display: inline-flex;
   align-items: center;

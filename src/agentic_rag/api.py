@@ -24,9 +24,16 @@ from agentic_rag.config import Settings, get_settings
 from agentic_rag.finance import FinancialRepository, build_financial_repository
 from agentic_rag.history import record_turn
 from agentic_rag.indexer import QdrantWorkspaceIndex, WorkspaceIndexer
-from agentic_rag.models import ChatRequest, ErrorEvent, HealthResponse, StatusEvent
+from agentic_rag.models import (
+    ChatRequest,
+    ErrorEvent,
+    HealthResponse,
+    ProviderStatusEvent,
+    StatusEvent,
+)
 from agentic_rag.parsers import UnsupportedFormatError
 from agentic_rag.providers import (
+    FallbackProvider,
     LLMProvider,
     ProviderError,
     UnverifiedAnswerError,
@@ -34,6 +41,7 @@ from agentic_rag.providers import (
     describe_active_model,
     describe_active_provider,
     describe_fallback_providers,
+    describe_provider_profiles,
 )
 from agentic_rag.samples import (
     HARBORDESK_SAMPLE_COLLECTION,
@@ -544,8 +552,10 @@ def create_app(
             "workspace_retrieval_mode": WorkspaceSearcher.retrieval_mode,
             "bundled_embedding_model": BUNDLED_EMBEDDING_MODEL,
             "provider": describe_active_provider(cfg),
+            "provider_mode": cfg.llm_provider,
             "model": describe_active_model(cfg),
             "fallback_providers": describe_fallback_providers(cfg),
+            "provider_profiles": describe_provider_profiles(cfg),
             "max_upload_bytes": (
                 cfg.sandbox_max_upload_bytes if sandbox_active else cfg.max_upload_bytes
             ),
@@ -1081,6 +1091,9 @@ def create_app(
             async def push_status(message: str) -> None:
                 queue.put_nowait(("status", StatusEvent(message=message)))
 
+            async def push_provider_status(event: ProviderStatusEvent) -> None:
+                queue.put_nowait(("status", event))
+
             async def run_job() -> None:
                 cfg: Settings = fastapi_app.state.settings
                 owned_provider: LLMProvider | None = None
@@ -1095,6 +1108,13 @@ def create_app(
                     owned_provider = build_provider(cfg)
                     if owned_provider is None:
                         raise ProviderError("No live answer provider configured")
+                    if isinstance(owned_provider, FallbackProvider):
+                        owned_provider.on_status = push_provider_status
+                    else:
+                        # The same routing telemetry for single-provider configurations.
+                        owned_provider = FallbackProvider(
+                            [owned_provider], on_status=push_provider_status
+                        )
                     return owned_provider
 
                 try:

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { formatProviderBadge, getNextOptionIndex } from '../lib/layout.js';
+import { formatProviderRouting, getNextOptionIndex } from '../lib/layout.js';
 
 function ChevronDownIcon({ open }) {
   return (
@@ -301,7 +301,7 @@ export function Header({
     }
   };
 
-  const providerBadge = formatProviderBadge(config);
+  const providerRoute = formatProviderRouting(config);
 
   return (
     <header className="site-header" inert={inert}>
@@ -419,16 +419,31 @@ export function Header({
         </button>
 
         {config?.provider ? (
-          <span
-            className="kumo-pill kumo-pill-neutral header-provider-pill"
-            title={`Configured provider: ${providerBadge.fullLabel}. Each answer shows the model that responded.`}
-          >
-            <span className="pill-dot" aria-hidden="true" />
-            <span className="pill-provider">{providerBadge.providerLabel}</span>
-            {providerBadge.modelLabel ? (
-              <span className="pill-sub pill-model" translate="no">{providerBadge.modelLabel}</span>
-            ) : null}
-          </span>
+          <details className="provider-routing">
+            <summary
+              className="kumo-pill kumo-pill-neutral header-provider-pill"
+              title={providerRoute.description}
+              aria-label={`${providerRoute.modeLabel} provider routing. ${providerRoute.description}`}
+            >
+              <span className="pill-dot" aria-hidden="true" />
+              <span className="pill-provider">{providerRoute.modeLabel}</span>
+              {providerRoute.primarySummary ? (
+                <span className="pill-sub pill-model" translate="no">{providerRoute.primarySummary}</span>
+              ) : null}
+              <span aria-hidden="true">▾</span>
+            </summary>
+            <div className="provider-route-panel">
+              <strong>Configured provider order</strong>
+              {providerRoute.routeLabels.length ? (
+                <ol>
+                  {providerRoute.routeLabels.map((label, index) => (
+                    <li key={label} translate="no">{label}{index === 0 ? ' (first)' : ''}</li>
+                  ))}
+                </ol>
+              ) : <p>No model provider configured.</p>}
+              <p>Each answer shows the provider and model that actually responded.</p>
+            </div>
+          </details>
         ) : null}
       </div>
     </header>

@@ -19,6 +19,7 @@ from agentic_rag.providers import (
     build_provider,
     describe_active_provider,
     describe_fallback_providers,
+    describe_provider_profiles,
     parse_json_object,
 )
 
@@ -370,6 +371,11 @@ def test_missing_selected_primary_uses_configured_secondary_without_claiming_pri
 
 def test_numbered_profile_failover_never_rotates_same_provider(caplog) -> None:
     observed = []
+    events = []
+
+    async def capture(event):
+        events.append(event.model_dump())
+
     active_gemini = "gemini-numbered-fixture"
     active_groq = "groq-numbered-fixture"
 
@@ -400,6 +406,7 @@ def test_numbered_profile_failover_never_rotates_same_provider(caplog) -> None:
             chain = build_provider(settings, http_client=client)
             assert isinstance(chain, FallbackProvider)
             assert len(chain.providers) == 2
+            chain.on_status = capture
             for step in ["plan", "answer"]:
                 assert await chain.generate_json(system_prompt=step, user_prompt="fictional") == {
                     "ok": True
@@ -409,6 +416,17 @@ def test_numbered_profile_failover_never_rotates_same_provider(caplog) -> None:
     asyncio.run(run())
     assert observed == ["generativelanguage.googleapis.com", "api.groq.com", "api.groq.com"]
     assert active_gemini not in caplog.text and active_groq not in caplog.text
+    assert [(e["provider"], e["phase"]) for e in events] == [
+        ("gemini", "trying"),
+        ("gemini", "failed"),
+        ("groq", "trying"),
+        ("groq", "responded"),
+        ("groq", "trying"),
+        ("groq", "responded"),
+    ]
+    assert all(e["kind"] == "provider" for e in events)
+    assert "rate-limited" in events[1]["message"]
+    assert active_gemini not in repr(events) and active_groq not in repr(events)
 
 
 def test_missing_selected_slot_skips_provider_without_rotating_to_other_key() -> None:
@@ -421,3 +439,90 @@ def test_missing_selected_slot_skips_provider_without_rotating_to_other_key() ->
     )
     assert describe_active_provider(settings) == "groq"
     assert describe_fallback_providers(settings) == []
+
+
+def test_independent_account_profiles_fail_over_in_order_and_remain_sticky(monkeypatch) -> None:
+    monkeypatch.setenv("RAG_GEMINI_FALLBACK_SLOTS", "3,2,1")
+    monkeypatch.setenv("RAG_GROQ_FALLBACK_SLOTS", "2,1")
+    settings = Settings(
+        _env_file=None,
+        llm_provider="auto",
+        gemini_key_slot=2,
+        groq_key_slot=3,
+        GEMINI_API_KEY="fixture-G1",
+        GEMINI_API_KEY2="fixture-G2",
+        GEMINI_API_KEY3="fixture-G3",
+        GROQ_API_KEY="fixture-Q1",
+        GROQ_API_KEY_3="fixture-Q3",
+        OPENROUTER_API_KEY="fixture-O",
+    )
+    expected = [
+        {"provider": "gemini", "slot": 2},
+        {"provider": "gemini", "slot": 3},
+        {"provider": "gemini", "slot": 1},
+        {"provider": "groq", "slot": 3},
+        {"provider": "groq", "slot": 1},
+        {"provider": "openrouter", "slot": None},
+    ]
+    assert describe_provider_profiles(settings) == expected
+    attempts, events = [], []
+
+    def handle(request):
+        key = request.headers.get("x-goog-api-key") or request.headers[
+            "Authorization"
+        ].removeprefix("Bearer ")
+        attempts.append(key)
+        if key != "fixture-Q1":
+            return httpx.Response(429, json={"error": {"message": "fictional rate limit data"}})
+        return httpx.Response(
+            200,
+            json={
+                "model": "answer-model",
+                "choices": [{"message": {"content": '{"answer":"good"}'}}],
+            },
+        )
+
+    async def emit(event):
+        events.append(event.model_dump())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            chain = build_provider(settings, http_client=client)
+            assert isinstance(chain, FallbackProvider)
+            chain.on_status = emit
+            for _ in range(2):
+                assert await chain.generate_json(
+                    system_prompt="Return JSON.", user_prompt="fictional"
+                ) == {"answer": "good"}
+            assert chain.name == "groq" and chain.model == "answer-model"
+
+    asyncio.run(run())
+    assert attempts == [
+        "fixture-G2",
+        "fixture-G3",
+        "fixture-G1",
+        "fixture-Q3",
+        "fixture-Q1",
+        "fixture-Q1",
+    ]
+    assert [
+        {"provider": e["provider"], "slot": e["slot"]} for e in events if e["phase"] == "trying"
+    ] == expected[:5] + [expected[4]]
+    assert events[-1]["phase"] == "responded" and events[-1]["model"] == "answer-model"
+    assert "fixture-" not in repr(events)
+
+
+def test_opt_in_slots_skip_duplicate_keys_without_sending_request() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="auto",
+        gemini_key_slot=3,
+        gemini_fallback_slots=(1, 2),
+        GEMINI_API_KEY="duplicated-fixture",
+        GEMINI_API_KEY3="duplicated-fixture",
+        GEMINI_API_KEY2="unique-fixture",
+    )
+    assert describe_provider_profiles(settings) == [
+        {"provider": "gemini", "slot": 3},
+        {"provider": "gemini", "slot": 2},
+    ]

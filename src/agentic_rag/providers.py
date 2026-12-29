@@ -6,12 +6,13 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Sequence
-from typing import Any, Protocol
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Literal, Protocol
 
 import httpx
 
 from agentic_rag.config import Settings
+from agentic_rag.models import ProviderStatusEvent
 from agentic_rag.sandbox_blob import reserve_model_attempt
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,10 @@ class ProviderConfigurationError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """Raised when a provider HTTP request fails or returns invalid output."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class UnverifiedAnswerError(ProviderResponseError):
@@ -116,6 +121,7 @@ class GeminiProvider:
         self,
         *,
         api_key: str,
+        key_slot: int | None = None,
         model: str = "gemini-2.5-flash",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         timeout_seconds: float = 30.0,
@@ -124,6 +130,7 @@ class GeminiProvider:
         if not api_key.strip():
             raise ProviderConfigurationError("GEMINI_API_KEY is required for GeminiProvider")
         self._api_key = api_key.strip()
+        self.key_slot = key_slot
         self.model = model.strip()
         self.last_model: str | None = None
         self.base_url = base_url.strip().rstrip("/")
@@ -174,7 +181,10 @@ class GeminiProvider:
 
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
-            raise ProviderResponseError(f"Gemini returned HTTP {response.status_code}: {detail}")
+            raise ProviderResponseError(
+                f"Gemini returned HTTP {response.status_code}: {detail}",
+                status_code=response.status_code,
+            )
 
         try:
             body = response.json()
@@ -234,6 +244,7 @@ class GroqProvider:
         self,
         *,
         api_key: str,
+        key_slot: int | None = None,
         model: str = "llama-3.3-70b-versatile",
         base_url: str = "https://api.groq.com/openai/v1",
         timeout_seconds: float = 30.0,
@@ -242,6 +253,7 @@ class GroqProvider:
         if not api_key.strip():
             raise ProviderConfigurationError("GROQ_API_KEY is required for GroqProvider")
         self._api_key = api_key.strip()
+        self.key_slot = key_slot
         self.model = model.strip()
         self.last_model: str | None = None
         self.base_url = base_url.strip().rstrip("/")
@@ -292,7 +304,10 @@ class GroqProvider:
 
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
-            raise ProviderResponseError(f"Groq returned HTTP {response.status_code}: {detail}")
+            raise ProviderResponseError(
+                f"Groq returned HTTP {response.status_code}: {detail}",
+                status_code=response.status_code,
+            )
 
         try:
             body = response.json()
@@ -417,7 +432,8 @@ class OpenRouterProvider:
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
             raise ProviderResponseError(
-                f"OpenRouter returned HTTP {response.status_code}: {detail}"
+                f"OpenRouter returned HTTP {response.status_code}: {detail}",
+                status_code=response.status_code,
             )
 
         try:
@@ -470,41 +486,93 @@ class OpenRouterProvider:
 class FallbackProvider:
     """Tries configured LLM providers in order, failing over immediately on errors."""
 
-    def __init__(self, providers: Sequence[LLMProvider]) -> None:
+    def __init__(
+        self,
+        providers: Sequence[LLMProvider],
+        *,
+        on_status: Callable[[ProviderStatusEvent], Awaitable[None]] | None = None,
+    ) -> None:
         if not providers:
             raise ValueError("FallbackProvider requires at least one provider")
         self.providers: list[LLMProvider] = list(providers)
         self._start_index = 0  # Request-scoped: do not retry failed primaries on every step.
         self.name = self.providers[0].name
         self.model = self.providers[0].model
+        self.on_status = on_status
 
     async def aclose(self) -> None:
         for provider in self.providers:
             await provider.aclose()
 
+    async def _report(
+        self,
+        provider: LLMProvider,
+        phase: Literal["trying", "failed", "responded"],
+        *,
+        status_code: int | None = None,
+        has_next: bool = False,
+    ) -> None:
+        if self.on_status is None:
+            return
+        labels = {"gemini": "Gemini", "groq": "Groq", "openrouter": "OpenRouter"}
+        label = labels.get(provider.name, "Model")
+        slot = getattr(provider, "key_slot", None)
+        if slot is not None:
+            label += f" · slot {slot}"
+        model = getattr(provider, "last_model", None) if phase == "responded" else None
+        model = model or provider.model
+        # Never send raw response bodies, exception text, or credentials.
+        model = (
+            model
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}", model)
+            else "configured model"
+        )
+        if phase == "trying":
+            message = f"Trying {label} ({model})…"
+        elif phase == "responded":
+            message = f"{label} ({model}) responded."
+        else:
+            reason = "rate-limited" if status_code == 429 else "unavailable"
+            message = f"{label} is {reason}."
+            if has_next:
+                message += " Trying the next configured provider…"
+        await self.on_status(
+            ProviderStatusEvent(
+                phase=phase,
+                provider=provider.name,
+                model=model,
+                message=message,
+                slot=slot,
+            )
+        )
+
     async def _run_with_fallback(self, fn_name: str, **kwargs: Any) -> Any:
         errors: list[str] = []
         for idx in range(self._start_index, len(self.providers)):
             provider = self.providers[idx]
+            await self._report(provider, "trying")
             try:
                 result = await getattr(provider, fn_name)(**kwargs)
                 self._start_index = idx
                 self.name = provider.name
                 self.model = getattr(provider, "last_model", None) or provider.model
+                await self._report(provider, "responded")
                 return result
             except ProviderError as exc:
+                self._start_index = idx + 1  # A failed account never repeats in this request.
+                code = getattr(exc, "status_code", None)
                 errors.append(f"{provider.name}: {type(exc).__name__}")
                 has_next = idx + 1 < len(self.providers)
-                if has_next:
-                    nxt = self.providers[idx + 1]
-                    logger.warning(
-                        "LLM provider %s (%s) failed; falling back to %s (%s): %s",
-                        provider.name,
-                        provider.model,
-                        nxt.name,
-                        nxt.model,
-                        type(exc).__name__,
-                    )
+                await self._report(provider, "failed", status_code=code, has_next=has_next)
+                logger.warning(
+                    "LLM provider %s (slot %s, %s) failed (%s%s)%s",
+                    provider.name,
+                    getattr(provider, "key_slot", None),
+                    provider.model,
+                    type(exc).__name__,
+                    f", HTTP {code}" if code is not None else "",
+                    f"; falling back to {self.providers[idx + 1].name}" if has_next else "",
+                )
         raise ProviderResponseError("All LLM providers failed: " + " | ".join(errors))
 
     async def generate_text(
@@ -545,7 +613,7 @@ class FallbackProvider:
 def _ordered_provider_names(settings: Settings) -> list[str]:
     configured: list[str] = []
     available = {
-        provider: bool(settings.selected_provider_key(provider))
+        provider: bool(settings.configured_provider_profiles(provider))
         for provider in ("gemini", "groq", "openrouter")
     }
     mode = settings.llm_provider
@@ -591,35 +659,42 @@ def describe_active_model(settings: Settings) -> str:
     return ""
 
 
+def describe_provider_profiles(settings: Settings) -> list[dict[str, str | int | None]]:
+    """Expose the configured order without any credential values."""
+    return [
+        {"provider": name, "slot": slot}
+        for name in _ordered_provider_names(settings)
+        for slot, _ in settings.configured_provider_profiles(name)
+    ]
+
+
 def _instantiate_provider(
     name: str,
     settings: Settings,
     *,
+    api_key: str,
+    slot: int | None,
     http_client: httpx.AsyncClient | None = None,
 ) -> LLMProvider:
     if name == "gemini":
-        api_key = settings.selected_provider_key("gemini")
-        assert api_key is not None
         return GeminiProvider(
             api_key=api_key,
+            key_slot=slot,
             model=settings.gemini_model,
             base_url=settings.gemini_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
             http_client=http_client,
         )
     if name == "groq":
-        api_key = settings.selected_provider_key("groq")
-        assert api_key is not None
         return GroqProvider(
             api_key=api_key,
+            key_slot=slot,
             model=settings.groq_model,
             base_url=settings.groq_base_url,
             timeout_seconds=settings.llm_timeout_seconds,
             http_client=http_client,
         )
     if name == "openrouter":
-        api_key = settings.selected_provider_key("openrouter")
-        assert api_key is not None
         return OpenRouterProvider(
             api_key=api_key,
             model=settings.openrouter_model,
@@ -646,7 +721,11 @@ def build_provider(
                 f"No provider key configured for {mode} or its fallbacks"
             )
         return None
-    instances = [_instantiate_provider(name, settings, http_client=http_client) for name in ordered]
+    instances = [
+        _instantiate_provider(name, settings, api_key=key, slot=slot, http_client=http_client)
+        for name in ordered
+        for slot, key in settings.configured_provider_profiles(name)
+    ]
     if len(instances) == 1:
         return instances[0]
     return FallbackProvider(instances)

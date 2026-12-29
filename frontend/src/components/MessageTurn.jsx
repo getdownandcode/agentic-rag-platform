@@ -12,6 +12,8 @@ export function MessageTurn({
 }) {
   const citationCount = turn.citations.length;
   const toolCount = turn.tools.length;
+  const providerUpdates = turn.providerUpdates ?? [];
+  const attemptCount = providerUpdates.filter((update) => update.phase === 'trying').length;
   const activeIdForTurn = isSelectedTurn ? activeCitationId : null;
   const scopedLabels = Array.isArray(turn.documentLabels) ? turn.documentLabels : [];
   const hasScope = scopedLabels.length > 0 || turn.company || turn.year;
@@ -123,6 +125,19 @@ export function MessageTurn({
               </span>
             ) : null}
           </div>
+        ) : null}
+
+        {providerUpdates.length > 0 ? (
+          <details className="provider-activity" open={turn.status === 'streaming' || turn.status === 'error'}>
+            <summary>
+              Model routing · {attemptCount} {attemptCount === 1 ? 'attempt' : 'attempts'}
+            </summary>
+            <ol>
+              {providerUpdates.map((update, index) => (
+                <li key={index}>{update.message}</li>
+              ))}
+            </ol>
+          </details>
         ) : null}
 
         {toolCount > 0 ? (

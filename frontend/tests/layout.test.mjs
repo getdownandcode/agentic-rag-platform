@@ -12,6 +12,7 @@ import {
   clampPaneWidth,
   filterSupportedUploadFiles,
   formatProviderBadge,
+  formatProviderRouting,
   formatTimeRemaining,
   getNextOptionIndex,
   hasSampleCollection,
@@ -117,6 +118,27 @@ describe('formatProviderBadge', () => {
       modelLabel: null,
       fullLabel: 'Not configured',
     });
+  });
+});
+
+describe('formatProviderRouting', () => {
+  it('labels automatic routing, orders configured failovers, and separates actual answer provenance', () => {
+    const route = formatProviderRouting({
+      provider_mode: 'auto', provider: 'gemini', model: 'gemini-flash',
+      fallback_providers: ['groq', 'openrouter'],
+    });
+    assert.equal(route.modeLabel, 'Auto');
+    assert.equal(route.primarySummary, 'Gemini first · gemini-flash');
+    assert.deepEqual(route.routeLabels, ['Gemini · gemini-flash', 'Groq', 'OpenRouter']);
+    assert.match(route.description, /Gemini.*→ Groq → OpenRouter/);
+    assert.deepEqual(formatProviderRouting({ provider_mode: 'auto', provider: 'unconfigured' }).routeLabels, []);
+    assert.deepEqual(formatProviderRouting({
+      provider_mode: 'auto', provider: 'gemini', model: 'gemini-flash',
+      provider_profiles: [
+        { provider: 'gemini', slot: 1 }, { provider: 'gemini', slot: 2 },
+        { provider: 'groq', slot: 1 }, { provider: 'openrouter', slot: null },
+      ],
+    }).routeLabels, ['Gemini · slot 1 · gemini-flash', 'Gemini · slot 2', 'Groq · slot 1', 'OpenRouter']);
   });
 });
 

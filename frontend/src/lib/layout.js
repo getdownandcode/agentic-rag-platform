@@ -18,6 +18,9 @@ const DEFAULT_SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.markdown
 
 const PROVIDER_DISPLAY_NAMES = {
   groq: 'Groq',
+  openrouter: 'OpenRouter',
+  disabled: 'Disabled',
+  unconfigured: 'Not configured',
   gemini: 'Gemini',
   google: 'Gemini',
   openai: 'OpenAI',
@@ -118,6 +121,39 @@ export function formatProviderBadge(config) {
     modelLabel,
     fullLabel: modelLabel ? `${providerLabel} · ${modelLabel}` : providerLabel,
   };
+}
+
+export function formatProviderRouting(config) {
+  const primary = formatProviderBadge(config);
+  const automatic = config?.provider_mode === 'auto';
+  const configured = Boolean(config?.provider)
+    && !/^(?:disabled|unconfigured|extractive|none)$|\(unconfigured\)$/i.test(config.provider);
+  const orderedFallbacks = Array.isArray(config?.fallback_providers) ? config.fallback_providers : [];
+  const fallbackLabels = [...new Set(orderedFallbacks
+    .filter((provider) => typeof provider === 'string' && provider.trim() && provider !== config?.provider)
+    .map((provider) => formatProviderBadge({ provider }).providerLabel))];
+  const profiles = (Array.isArray(config?.provider_profiles) ? config.provider_profiles : [])
+    .filter((entry) => typeof entry?.provider === 'string' && entry.provider.trim());
+  const profileLabel = (profile) => {
+    const { providerLabel } = formatProviderBadge({ provider: profile.provider });
+    return Number.isInteger(profile.slot) ? `${providerLabel} · slot ${profile.slot}` : providerLabel;
+  };
+  const firstLabel = profiles.length ? profileLabel(profiles[0]) : primary.providerLabel;
+  const profileRoute = profiles.map((profile, index) => {
+    const label = profileLabel(profile);
+    return index === 0 && primary.modelLabel ? `${label} · ${primary.modelLabel}` : label;
+  });
+  const routeLabels = !configured ? [] : profileRoute.length
+    ? profileRoute
+    : [primary.fullLabel, ...fallbackLabels];
+  const modeLabel = automatic ? 'Auto' : primary.providerLabel;
+  const primarySummary = automatic
+    ? (configured ? `${firstLabel} first${primary.modelLabel ? ` · ${primary.modelLabel}` : ''}` : primary.providerLabel)
+    : primary.modelLabel;
+  const description = routeLabels.length
+    ? `Configured order: ${routeLabels.join(' → ')}. Each answer shows the provider and model that responded.`
+    : 'No model provider is configured for answering.';
+  return { modeLabel, primarySummary, routeLabels, description };
 }
 
 export function filterSupportedUploadFiles(fileList, acceptedFormats) {

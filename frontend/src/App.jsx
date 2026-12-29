@@ -745,6 +745,7 @@ export default function App() {
         documentLabels: appliedDocLabels,
         status: 'streaming',
         statusMessage: 'Connecting…',
+        providerUpdates: [],
         answer: '',
         citations: [],
         tools: [],
@@ -774,10 +775,13 @@ export default function App() {
           workspaceId: targetWorkspaceId,
           documentIds: appliedDocIds.length > 0 ? appliedDocIds : undefined,
           signal: controller.signal,
-          onStatus: (message) => {
+          onStatus: (message, routing) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               statusMessage: message,
+              providerUpdates: routing
+                ? [...turn.providerUpdates, { message, phase: routing.phase }].slice(-50)
+                : turn.providerUpdates,
             }));
           },
           onAnswer: ({ answer, answerModel, answerProvider, citations, tools }) => {

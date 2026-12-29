@@ -10,10 +10,10 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 RetrievalMode = Literal["demo", "dense", "hybrid"]
 LLMProviderName = Literal["gemini", "groq", "openrouter", "auto", "none"]
@@ -99,6 +99,7 @@ class Settings(BaseSettings):
         exclude=True,
     )
     gemini_key_slot: int = Field(default=1, ge=1, le=3)
+    gemini_fallback_slots: Annotated[tuple[Literal[1, 2, 3], ...], NoDecode] = ()
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     groq_api_key: str | None = Field(
@@ -120,6 +121,7 @@ class Settings(BaseSettings):
         exclude=True,
     )
     groq_key_slot: int = Field(default=1, ge=1, le=3)
+    groq_fallback_slots: Annotated[tuple[Literal[1, 2, 3], ...], NoDecode] = ()
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     openrouter_api_key: str | None = Field(
@@ -185,19 +187,60 @@ class Settings(BaseSettings):
             return None
         return value
 
-    def selected_provider_key(self, provider: str) -> str | None:
-        """Select one explicit credential; never rotate a provider's keys on failure."""
+    @field_validator("gemini_fallback_slots", "groq_fallback_slots", mode="before")
+    @classmethod
+    def _parse_fallback_slots(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if not value.strip():
+                return ()
+            slots = [part.strip() for part in value.split(",")]
+            if any(slot not in {"1", "2", "3"} for slot in slots):
+                raise ValueError("Fallback slots must be a comma-separated sequence of 1, 2, 3")
+            return tuple(int(slot) for slot in slots)
+        return value
+
+    @field_validator("gemini_fallback_slots", "groq_fallback_slots")
+    @classmethod
+    def _distinct_fallback_slots(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("Fallback slots must be distinct")
+        return value
+
+    def _provider_credentials(
+        self, provider: str
+    ) -> tuple[tuple[str | None, ...], int, tuple[int, ...]]:
         if provider == "gemini":
-            return (self.gemini_api_key, self.gemini_api_key_2, self.gemini_api_key_3)[
-                self.gemini_key_slot - 1
-            ]
+            return (
+                (self.gemini_api_key, self.gemini_api_key_2, self.gemini_api_key_3),
+                self.gemini_key_slot,
+                self.gemini_fallback_slots,
+            )
         if provider == "groq":
-            return (self.groq_api_key, self.groq_api_key_2, self.groq_api_key_3)[
-                self.groq_key_slot - 1
-            ]
+            return (
+                (self.groq_api_key, self.groq_api_key_2, self.groq_api_key_3),
+                self.groq_key_slot,
+                self.groq_fallback_slots,
+            )
         if provider == "openrouter":
-            return self.openrouter_api_key
-        return None
+            return (self.openrouter_api_key,), 1, ()
+        return (None,), 1, ()
+
+    def selected_provider_key(self, provider: str) -> str | None:
+        """Return the explicitly selected credential, without trying any backups."""
+        keys, selected, _ = self._provider_credentials(provider)
+        return keys[selected - 1]
+
+    def configured_provider_profiles(self, provider: str) -> list[tuple[int | None, str]]:
+        """Only operator-approved independent account profiles, preserving their order."""
+        keys, selected, additional = self._provider_credentials(provider)
+        result: list[tuple[int | None, str]] = []
+        seen_keys: set[str] = set()  # Also skip accidentally duplicated credentials.
+        for slot in (selected, *additional):
+            key = keys[slot - 1]
+            if key and key not in seen_keys:
+                result.append((None if provider == "openrouter" else slot, key))
+                seen_keys.add(key)
+        return result
 
     @property
     def effective_uploads_enabled(self) -> bool:
