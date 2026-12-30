@@ -140,16 +140,18 @@ class Snapshot:
     def commit(self) -> None:
         if self.resetting:
             docs = []
+            has_db = False
         else:
             assert self.store and self.tmp
             docs = self.store.list_documents(self.wid)
+            has_db = bool(docs) or bool(self.store.list_conversations(self.wid))
         out = io.BytesIO()
         expiry = int(time.time()) + self.settings.sandbox_ttl_seconds
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as z:
             # Nonce gives even an empty wipe a new ETag. An in-flight stale upload
             # cannot recreate a wiped session by racing a conditional create.
             z.writestr("manifest", json.dumps({"expires": expiry, "generation": uuid.uuid4().hex}))
-            if docs:
+            if has_db:
                 # VACUUM INTO yields a coherent standalone DB without WAL or freed pages.
                 compact = Path(self.tmp.name) / "snapshot.db"
                 with self.store._connect() as c:

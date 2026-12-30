@@ -7,11 +7,12 @@ import os
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from agentic_rag.config import Settings
+from agentic_rag.models import DocumentIdentifier
 from agentic_rag.samples import READONLY_SAMPLE_WORKSPACE_ID
-from agentic_rag.workspace_store import validate_workspace_id
+from agentic_rag.workspace_store import validate_conversation_id, validate_workspace_id
 
 MAX_METADATA_CHARS = 16_384
 _MAX_METADATA_DEPTH = 32
@@ -21,6 +22,27 @@ class CreateWorkspaceRequest(BaseModel):
     """Request body accepted by POST /api/workspaces."""
 
     name: str = Field(..., min_length=1, max_length=120)
+
+
+class CreateConversationRequest(BaseModel):
+    """Request body accepted by POST /api/workspaces/{workspace_id}/conversations."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str = Field(default="New chat", min_length=1, max_length=120)
+    conversation_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    selected_document_ids: list[DocumentIdentifier] | None = Field(default=None, max_length=200)
+
+
+class UpdateConversationRequest(BaseModel):
+    """Request body accepted by PATCH /api/workspaces/{workspace_id}/conversations/{conversation_id}."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    selected_document_ids: list[DocumentIdentifier] | None = Field(default=None, max_length=200)
 
 
 class DocumentPreviewRequest(BaseModel):
@@ -37,6 +59,13 @@ class DocumentPreviewRequest(BaseModel):
 def parse_workspace_id(raw_workspace_id: str) -> str:
     try:
         return validate_workspace_id(raw_workspace_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def parse_conversation_id(raw_conversation_id: str) -> str:
+    try:
+        return validate_conversation_id(raw_conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -52,7 +52,36 @@ function RailDocsIcon() {
   );
 }
 
+function ChevronSmallIcon({ open }) {
+  return (
+    <svg
+      className={open ? 'conv-chevron conv-chevron-open' : 'conv-chevron'}
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M4.5 2.5L8 6L4.5 9.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function LibraryBody({
+  conversations = [],
+  activeConversationId = '',
+  isLoadingConversations = false,
+  conversationsError = '',
+  onSelectConversation,
+  onNewConversation,
+  onRenameConversation,
+  onDeleteConversation,
   documents,
   selectedDocIds,
   onToggleDoc,
@@ -91,8 +120,21 @@ function LibraryBody({
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [confirmWipeSandbox, setConfirmWipeSandbox] = useState(false);
   const [busyDocId, setBusyDocId] = useState(null);
+  const [conversationsOpen, setConversationsOpen] = useState(true);
+  const [editingConvId, setEditingConvId] = useState(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [confirmDeleteConvId, setConfirmDeleteConvId] = useState(null);
+  const [busyConvId, setBusyConvId] = useState(null);
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
+  const renameInputRef = useRef(null);
+
+  useEffect(() => {
+    if (editingConvId) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [editingConvId]);
 
   const uploadsEnabled = typeof canUpload === 'boolean'
     ? canUpload
@@ -194,6 +236,39 @@ function LibraryBody({
     setConfirmWipeSandbox(false);
   };
 
+  const handleStartRename = (conv) => {
+    setConfirmDeleteConvId(null);
+    setEditingConvId(conv.id);
+    setEditingTitle(conv.title || '');
+  };
+
+  const handleSubmitRename = async (event, convId) => {
+    event.preventDefault();
+    const trimmed = editingTitle.trim();
+    if (!trimmed || !onRenameConversation) {
+      setEditingConvId(null);
+      return;
+    }
+    setBusyConvId(convId);
+    try {
+      await onRenameConversation(convId, trimmed);
+      setEditingConvId(null);
+    } finally {
+      setBusyConvId((current) => (current === convId ? null : current));
+    }
+  };
+
+  const handleConfirmDeleteConv = async (convId) => {
+    if (!onDeleteConversation) return;
+    setBusyConvId(convId);
+    try {
+      await onDeleteConversation(convId);
+      setConfirmDeleteConvId(null);
+    } finally {
+      setBusyConvId((current) => (current === convId ? null : current));
+    }
+  };
+
   return (
     <>
       <div className="rail-header">
@@ -216,6 +291,178 @@ function LibraryBody({
           </button>
         ) : null}
       </div>
+
+      <section className="conversations-section" aria-label="Conversations">
+        <div className="conversations-header">
+          <button
+            type="button"
+            className="conversations-toggle-btn"
+            aria-expanded={conversationsOpen}
+            onClick={() => setConversationsOpen((open) => !open)}
+          >
+            <ChevronSmallIcon open={conversationsOpen} />
+            <span className="conversations-title">Conversations</span>
+            <span className="rail-count">{conversations.length}</span>
+          </button>
+          {onNewConversation ? (
+            <button
+              type="button"
+              className="kumo-btn kumo-btn-secondary kumo-btn-xs"
+              onClick={() => {
+                setEditingConvId(null);
+                setConfirmDeleteConvId(null);
+                onNewConversation();
+              }}
+            >
+              New chat
+            </button>
+          ) : null}
+        </div>
+
+        {conversationsOpen ? (
+          <div className="conversations-body">
+            {conversationsError ? (
+              <p className="conversations-error" role="status">
+                {conversationsError}
+              </p>
+            ) : isLoadingConversations && conversations.length === 0 ? (
+              <p className="conversations-empty">Loading chats…</p>
+            ) : conversations.length === 0 ? (
+              <p className="conversations-empty">No saved chats yet.</p>
+            ) : (
+              <ul className="conv-list" aria-label="Saved conversations">
+                {conversations.map((conv) => {
+                  const isActive = conv.id === activeConversationId;
+                  const isEditing = editingConvId === conv.id;
+                  const isConfirming = confirmDeleteConvId === conv.id;
+                  const isBusy = busyConvId === conv.id;
+                  const messageCount = Number(conv.message_count) || 0;
+
+                  return (
+                    <li
+                      key={conv.id}
+                      className={isActive ? 'conv-row conv-row-active' : 'conv-row'}
+                    >
+                      {isEditing ? (
+                        <form
+                          className="conv-rename-form"
+                          onSubmit={(event) => {
+                            void handleSubmitRename(event, conv.id);
+                          }}
+                        >
+                          <label htmlFor={`conv-rename-${conv.id}`} className="sr-only">
+                            Rename conversation
+                          </label>
+                          <input
+                            ref={renameInputRef}
+                            id={`conv-rename-${conv.id}`}
+                            type="text"
+                            className="kumo-input conv-rename-input"
+                            maxLength={120}
+                            disabled={isBusy}
+                            value={editingTitle}
+                            onChange={(event) => setEditingTitle(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Escape') {
+                                event.preventDefault();
+                                setEditingConvId(null);
+                              }
+                            }}
+                          />
+                          <div className="conv-rename-actions">
+                            <button
+                              type="submit"
+                              className="kumo-btn kumo-btn-primary kumo-btn-xs"
+                              disabled={isBusy || !editingTitle.trim()}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                              disabled={isBusy}
+                              onClick={() => setEditingConvId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="conv-row-main">
+                            <button
+                              type="button"
+                              className="conv-select-btn"
+                              aria-current={isActive ? 'true' : undefined}
+                              title={conv.title}
+                              onClick={() => {
+                                setConfirmDeleteConvId(null);
+                                onSelectConversation?.(conv.id);
+                              }}
+                            >
+                              <span className="conv-select-title">{conv.title}</span>
+                              {messageCount > 0 ? (
+                                <span className="conv-select-count">{messageCount}</span>
+                              ) : null}
+                            </button>
+                          </div>
+                          {isConfirming ? (
+                            <div className="conv-delete-confirm">
+                              <span className="doc-confirm-label">Delete chat?</span>
+                              <button
+                                type="button"
+                                className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  void handleConfirmDeleteConv(conv.id);
+                                }}
+                              >
+                                {isBusy ? 'Deleting…' : 'Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                className="kumo-btn kumo-btn-ghost kumo-btn-xs"
+                                disabled={isBusy}
+                                onClick={() => setConfirmDeleteConvId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="conv-row-actions">
+                              <button
+                                type="button"
+                                className="inline-link-btn"
+                                aria-label={`Rename ${conv.title}`}
+                                disabled={isBusy}
+                                onClick={() => handleStartRename(conv)}
+                              >
+                                Rename
+                              </button>
+                              <button
+                                type="button"
+                                className="inline-link-btn inline-link-btn-danger"
+                                aria-label={`Delete ${conv.title}`}
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setEditingConvId(null);
+                                  setConfirmDeleteConvId(conv.id);
+                                }}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : null}
+      </section>
 
       <div className="library-controls">
         {uploadsEnabled ? (

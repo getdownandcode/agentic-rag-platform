@@ -210,6 +210,7 @@ class SandboxManager:
                         exc,
                     )
 
+        self.store.delete_workspace_conversations(workspace_id)
         storage_paths = self.store.delete_sandbox_workspace(workspace_id)
         files_root = indexer._files_root.resolve()
         removed_files = 0

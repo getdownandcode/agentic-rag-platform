@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getConfig, listDocuments, listWorkspaces, getDocumentPreview } from '../src/lib/api.js';
+import {
+  createConversation,
+  deleteConversation,
+  getConfig,
+  getConversation,
+  getDocumentPreview,
+  listConversations,
+  listDocuments,
+  listWorkspaces,
+  updateConversation,
+} from '../src/lib/api.js';
 
 test('private document preview sends excerpt and section in POST body, not URL', async () => {
   let captured;
@@ -51,4 +61,76 @@ test('workspace discovery and document inventory reject malformed successful res
   }
   assert.deepEqual(await listWorkspaces({fetchImpl: async () => json({workspaces: []})}), {workspaces: []});
   assert.deepEqual(await listDocuments('workspace', {fetchImpl: async () => json({documents: []})}), {documents: []});
+});
+
+test('conversation API helpers encode IDs, send expected methods/bodies, and validate payloads', async () => {
+  const calls = [];
+  const fetchMock = async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body, headers: options.headers });
+    if (url.endsWith('/conversations') && options.method === 'GET') {
+      return json({ conversations: [{ id: 'conv-1', title: 'First' }] });
+    }
+    if (url.endsWith('/conversations') && options.method === 'POST') {
+      return json({ conversation: { id: 'conv-1', title: 'Created' } }, 201);
+    }
+    if (options.method === 'GET') {
+      return json({ conversation: { id: 'conv-1', title: 'First' }, messages: [] });
+    }
+    if (options.method === 'PATCH') {
+      return json({ conversation: { id: 'conv-1', title: 'Renamed' } });
+    }
+    if (options.method === 'DELETE') {
+      return json({ deleted: true, id: 'conv-1' });
+    }
+    return json({});
+  };
+
+  const opts = { apiBase: 'https://demo.example.test', fetchImpl: fetchMock };
+  const listed = await listConversations('ws/a', opts);
+  assert.equal(listed.conversations.length, 1);
+
+  const created = await createConversation('ws/a', {
+    title: 'Created',
+    conversation_id: 'conv-1',
+    selected_document_ids: ['doc-1'],
+  }, opts);
+  assert.equal(created.conversation.title, 'Created');
+
+  const fetched = await getConversation('ws/a', 'conv/1', opts);
+  assert.deepEqual(fetched.messages, []);
+
+  const updated = await updateConversation('ws/a', 'conv/1', {
+    title: 'Renamed',
+    selected_document_ids: ['doc-2'],
+  }, opts);
+  assert.equal(updated.conversation.title, 'Renamed');
+
+  const deleted = await deleteConversation('ws/a', 'conv/1', opts);
+  assert.equal(deleted.deleted, true);
+
+  assert.equal(calls[0].url, 'https://demo.example.test/api/workspaces/ws%2Fa/conversations');
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[1].method, 'POST');
+  assert.deepEqual(JSON.parse(calls[1].body), {
+    title: 'Created',
+    conversation_id: 'conv-1',
+    selected_document_ids: ['doc-1'],
+  });
+  assert.equal(calls[2].url, 'https://demo.example.test/api/workspaces/ws%2Fa/conversations/conv%2F1');
+  assert.equal(calls[2].method, 'GET');
+  assert.equal(calls[3].method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[3].body), {
+    title: 'Renamed',
+    selected_document_ids: ['doc-2'],
+  });
+  assert.equal(calls[4].method, 'DELETE');
+
+  await assert.rejects(
+    listConversations('ws', { fetchImpl: async () => json({ conversations: 'bad' }) }),
+    /invalid conversation list/,
+  );
+  await assert.rejects(
+    updateConversation('ws', 'conv-1', { title: '   ' }, opts),
+    /Enter a conversation title/,
+  );
 });
