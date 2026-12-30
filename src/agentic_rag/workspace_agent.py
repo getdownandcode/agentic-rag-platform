@@ -2476,11 +2476,14 @@ class WorkspaceAgent:
                 )
             if overview_scope == "singular":
                 filenames = ", ".join(str(doc["filename"]) for doc in ready_docs)
+                message = (
+                    "Multiple documents are selected. Which document would you like "
+                    f"an overview of? Selected documents: {filenames}."
+                )
+                if self.provider is not None:
+                    raise WorkspaceInputError(message)
                 return AnswerEvent(
-                    answer=(
-                        "Multiple documents are selected. Which document would you like "
-                        f"an overview of? Selected documents: {filenames}."
-                    ),
+                    answer=message,
                     citations=[],
                     tools=traces,
                     abstained=True,

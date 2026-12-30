@@ -6,12 +6,18 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+from fastapi.testclient import TestClient
+
+from agentic_rag.api import create_app
 from agentic_rag.config import Settings
 from agentic_rag.parsers import FORMAT_MEDIA_TYPES, parse_document
+from agentic_rag.providers import FallbackProvider
 from agentic_rag.samples import build_harbordesk_sample_store
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import (
     WorkspaceAgent,
+    WorkspaceInputError,
     _named_overview_document,
     _scoped_overview_scope,
 )
@@ -429,13 +435,71 @@ def test_deictic_singular_overview_clarifies_with_multiple_documents(tmp_path):
         assert "read_document_overview" not in [tool.name for tool in offline.tools]
 
         provider = OverviewProvider("travel-policy.md", ["USD 180 per night"])
-        live = asyncio.run(
-            _agent(store, provider).run(question, workspace_id="demo", document_ids=[md_id, txt_id])
-        )
+        with pytest.raises(WorkspaceInputError) as exc_info:
+            asyncio.run(
+                _agent(store, provider).run(
+                    question, workspace_id="demo", document_ids=[md_id, txt_id]
+                )
+            )
         assert provider.calls == 0
-        assert live.citations == []
-        assert live.abstained is True
-        assert "Which document" in live.answer
+        message = str(exc_info.value)
+        assert "Which document" in message
+        assert "travel-policy.md" in message
+        assert "incident-runbook.txt" in message
+
+
+def test_api_chat_singular_overview_clarifies_instead_of_unverified(tmp_path, monkeypatch):
+    class NoCallProvider:
+        name, model = "gemini", "fictional-answer-model"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def generate_json(self, **_):
+            self.calls += 1
+            raise AssertionError("provider must not be called for an ambiguous overview")
+
+        async def aclose(self):
+            pass
+
+    provider = NoCallProvider()
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setattr("agentic_rag.api.build_provider", lambda _: FallbackProvider([provider]))
+    settings = Settings(
+        _env_file=None,
+        uploads_enabled=False,
+        sandbox_mode=False,
+        storage_dir=tmp_path,
+        allow_extractive_fallback=True,
+    )
+    client = TestClient(create_app(settings=settings))
+    with client:
+        response = client.post(
+            "/api/chat",
+            json={
+                "question": "Summarize this document.",
+                "workspace_id": "sample",
+                "document_ids": [
+                    "harbordesk-pricing-sla-2026",
+                    "harbordesk-incident-runbook",
+                ],
+            },
+        )
+    assert response.status_code == 200
+    parsed = []
+    for block in response.text.strip().split("\n\n"):
+        if not block.startswith("event: ") or "\ndata: " not in block:
+            continue
+        tag, data = block.split("\ndata: ", 1)
+        parsed.append((tag[7:].strip(), json.loads(data)))
+    assert parsed[-1][0] == "error"
+    message = parsed[-1][1]["message"]
+    assert "Which document" in message
+    assert "harbordesk-pricing-sla-2026.pdf" in message
+    assert "harbordesk-incident-runbook.txt" in message
+    assert "could not verify" not in message
+    assert provider.calls == 0
+    assert not any(tag == "answer" for tag, _ in parsed)
 
 
 def test_non_overview_guards_keep_normal_retrieval(tmp_path):
