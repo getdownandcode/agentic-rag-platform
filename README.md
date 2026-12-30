@@ -31,7 +31,23 @@ uv run uvicorn app:app --port 8000
 
 Open [localhost:8000](http://localhost:8000). Configure at least one provider key (Gemini, Groq, or OpenRouter) in `.env`. Uploads and the workspace index live in `data/storage/` by default. The app reports an error if no model is available by default. Set `RAG_ALLOW_EXTRACTIVE_FALLBACK=true` to enable a final, explicitly labeled citation-backed source answer after all live models fail. It is not presented as an LLM answer.
 
-PDFs with embedded text work with the included pypdf parser. Poppler is used when available. For advanced PDF parsing, install Docling with `uv sync --locked --extra ingest` and set `RAG_PDF_PARSER=docling`.
+PDFs with embedded text use `pdftotext` (from `poppler-utils`) when available and fall back to the included `pypdf` parser. For advanced PDF parsing, install Docling with `uv sync --locked --extra ingest` and set `RAG_PDF_PARSER=docling`.
+
+## Run with Docker
+
+Build and start the single-container web UI and API (SQLite + bundled `potion-base-2m` embeddings, no external database required):
+
+```sh
+cp .env.example .env
+# Add a provider key (and LOCAL_POSTGRES_PASSWORD for Compose file validation) in .env.
+docker compose up --build app
+```
+
+Open [localhost:8000](http://localhost:8000). Uploads, indexes, accounts, and conversations persist in the `app-data` volume mounted at `/app/data/storage` (`RAG_STORAGE_DIR=/app/data/storage`).
+
+- `pdftotext` (`poppler-utils`) and `pypdf` are included in the default image.
+- To include optional Docling (`--extra ingest`) in the image, build with `INSTALL_INGEST=true docker compose build app` (or `docker build --build-arg INSTALL_INGEST=true .`) and set `RAG_PDF_PARSER=docling`.
+- When running with `RAG_AUTH_ENABLED=true` behind a TLS-terminating reverse proxy, run `uvicorn` with `--proxy-headers` so `X-Forwarded-Proto: https` is honored for `Secure` session cookies.
 
 ## Ask your own documents
 
@@ -68,7 +84,7 @@ Once the local workflow works, copy [`.env.example`](.env.example) to `.env` if 
 
 If you keep separate Gemini or Groq credentials, select the configured slot using `RAG_GEMINI_KEY_SLOT` or `RAG_GROQ_KEY_SLOT` (`1`, `2`, or `3`). Numbered keys accept either `KEY2` or `KEY_2`. If the credentials are for independently authorized accounts, explicitly configure ordered backup slots, for example `RAG_GEMINI_FALLBACK_SLOTS=3,1` and `RAG_GROQ_FALLBACK_SLOTS=2,1`. Auto mode walks the configured Gemini profiles first, then Groq and OpenRouter. A failed profile is not retried within the same question. The Auto menu and per-answer attempt trail show the route without exposing secrets.
 
-For local PostgreSQL and Qdrant, set `LOCAL_POSTGRES_PASSWORD` in `.env` and run `docker compose up -d`. The [deployment guide](docs/deployment.md#full-stack) covers the full stack and hosting requirements. Keep private documents in a local workspace unless the host has authenticated access and durable storage.
+For local PostgreSQL and Qdrant, set `LOCAL_POSTGRES_PASSWORD` in `.env` and run `docker compose up -d postgres qdrant`. The [deployment guide](docs/deployment.md#full-stack) covers the full stack and hosting requirements. Keep private documents in a local workspace unless the host has authenticated access and durable storage.
 
 When developing the UI, run `npm run dev --prefix frontend` in a second terminal with the API still running on port 8000.
 
