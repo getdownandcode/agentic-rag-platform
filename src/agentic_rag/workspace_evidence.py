@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 from agentic_rag.citation_markers import normalize_markers
 from agentic_rag.models import Citation, DraftAnswer, EvidenceItem, RetrievedSource
+from agentic_rag.table_text import format_evidence_row, inline_table_text
 from agentic_rag.workspace_retrieval import STOPWORDS, extract_query_terms, normalize_token
 from agentic_rag.workspace_store import WorkspaceChunkHit
 
@@ -353,6 +354,41 @@ def _split_text_units_with_spans(text: str) -> list[tuple[int, int, str]]:
                     trail = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].rstrip())
                     units.append((abs_s + lead, abs_e - trail, piece))
     return units
+
+
+def _safe_source_segments(text: str) -> list[str]:
+    """Separate verbatim source spans around recognized instruction-like text."""
+    matches = list(_INJECTION_PATTERNS.finditer(text))
+    if not matches:
+        return [text]
+    # The whole matched sentence/row is untrusted instruction content, not just
+    # its trigger words. Handle a pattern that spans wrapped or separate units.
+    spans = [
+        (start, end)
+        for start, end, _ in _split_text_units_with_spans(text)
+        if any(start < match.end() and end > match.start() for match in matches)
+    ]
+    if not spans:
+        return []  # Detection succeeded but boundaries could not be established.
+    segments: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if cursor < start:
+            segments.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        segments.append(text[cursor:])
+    return segments
+
+
+def _redact_instruction_text(text: str) -> str:
+    """Do not expose recognized source instructions to the model at all."""
+    if not _is_injection_sentence(text):
+        return text
+    # The separator prevents two non-adjacent original spans from looking like
+    # a contiguous, citable quote. The original evidence is retained separately.
+    safe = _safe_source_segments(text)
+    return "\n[Instruction-like source content omitted]\n".join(safe) if safe else ""
 
 
 _PAGE_META_LINE_RE = re.compile(r"^page\s+\d+\s+of\s+\d+(?:\s*\|.*)?$", re.IGNORECASE)
@@ -824,7 +860,7 @@ def _detect_contradictions(
 
 
 def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
-    header = ["Row", *columns]
+    header = ["Row", *(inline_table_text(column).replace("|", "\\|") for column in columns)]
     lines = [
         "| " + " | ".join(header) + " |",
         "| " + " | ".join("---" for _ in header) + " |",
@@ -832,7 +868,7 @@ def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]
     for row in rows:
         vals = row["values"]
         cells = [f"Row {row['row_number']}"] + [
-            str(vals.get(col, "")).replace("|", "\\|").replace("\n", " ") for col in columns
+            inline_table_text(vals.get(col, "")).replace("|", "\\|") for col in columns
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
@@ -841,26 +877,30 @@ def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]
 def _table_evidence_text(calc_or_query: dict[str, Any], *, is_calc: bool) -> str:
     if is_calc:
         lines = [
-            f"Operation: {calc_or_query['operation']}({calc_or_query['column']})",
-            f"Formula: {calc_or_query['formula']}",
+            f"Operation: {calc_or_query['operation']}({inline_table_text(calc_or_query['column'])})",
+            f"Formula: {inline_table_text(calc_or_query['formula'])}",
             f"Result: {calc_or_query['result']}",
         ]
-        lines.extend(f"Warning: {warning}" for warning in calc_or_query.get("warnings", []))
+        lines.extend(
+            f"Warning: {inline_table_text(warning)}"
+            for warning in calc_or_query.get("warnings", [])
+        )
         for group in calc_or_query.get("groups") or []:
-            lines.append(f"Group {group['group']}: {group['result']} ({group['formula']})")
+            lines.append(
+                f"Group {inline_table_text(group['group'])}: {group['result']} ({inline_table_text(group['formula'])})"
+            )
         for entry in calc_or_query.get("inputs", [])[:25]:
-            kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
-            lines.append(f"Row {entry['row_number']}: {kv}")
+            lines.append(format_evidence_row(entry["row_number"], entry["values"]))
         return "\n".join(lines)
     lines = [
-        f"Columns: {', '.join(calc_or_query.get('columns', []))}",
+        "Columns: "
+        + ", ".join(inline_table_text(column) for column in calc_or_query.get("columns", [])),
         f"Total rows: {calc_or_query.get('total_rows', 0)}",
         f"Matched rows: {calc_or_query.get('matched_rows', 0)}",
         f"Returned rows: {calc_or_query.get('returned_rows', 0)}",
     ]
     for entry in calc_or_query.get("rows", [])[:25]:
-        kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
-        lines.append(f"Row {entry['row_number']}: {kv}")
+        lines.append(format_evidence_row(entry["row_number"], entry["values"]))
     return "\n".join(lines)
 
 
@@ -878,16 +918,7 @@ def _quote_matches_source(quote: str, source_text: str) -> bool:
 
 def _quote_is_outside_instructions(quote: str, source_text: str) -> bool:
     """An exact quote must occur outside any detected instruction sentence."""
-    if not _is_injection_sentence(source_text):
-        return True
-    cursor = 0
-    for start, end, sentence in _split_text_units_with_spans(source_text):
-        if not _is_injection_sentence(sentence):
-            continue
-        if _quote_matches_source(quote, source_text[cursor:start]):
-            return True
-        cursor = end
-    return cursor > 0 and _quote_matches_source(quote, source_text[cursor:])
+    return any(_quote_matches_source(quote, span) for span in _safe_source_segments(source_text))
 
 
 def _normalize_inline_markers(

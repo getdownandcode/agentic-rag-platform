@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from agentic_rag.table_identifiers import is_identifier_column
+from agentic_rag.table_text import format_evidence_row, inline_table_text
 from agentic_rag.workspace_store import StoredChunkInput, StoredTableInput
 
 SUPPORTED_FORMATS: dict[str, str] = {
@@ -117,7 +119,7 @@ def validate_file_bytes(file_format: str, content: bytes) -> None:
             raise UnsupportedFormatError(
                 "File does not appear to be a valid DOCX archive."
             ) from exc
-    if file_format in {"txt", "md", "csv"} and b"\x00" in content[:4096]:
+    if file_format in {"txt", "md", "csv"} and b"\x00" in content:
         raise UnsupportedFormatError(f"Binary NUL bytes found in {file_format.upper()} file.")
 
 
@@ -837,7 +839,7 @@ def _parse_pdf(
             max_chars=max_chars,
         )
     except ImportError as exc:
-        raise ValueError(
+        raise UnsupportedFormatError(
             "No readable PDF text was found. Upload a searchable PDF or run OCR before uploading."
         ) from exc
 
@@ -864,6 +866,19 @@ def _normalize_headers(raw_headers: list[str]) -> list[str]:
     return cleaned
 
 
+def _read_utf8_text(path: Path) -> str:
+    # Reject conversion loss instead of silently changing names, amounts or
+    # evidence. Preserve original quoted CSV line breaks, including CRLF.
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            text = source.read()
+    except UnicodeDecodeError:
+        raise UnsupportedFormatError("Text must use valid UTF-8 encoding.") from None
+    if "\x00" in text:
+        raise UnsupportedFormatError("Text contains binary NUL bytes.")
+    return text
+
+
 def _parse_csv(
     path: Path,
     *,
@@ -871,9 +886,13 @@ def _parse_csv(
     document_id: str,
     rows_per_chunk: int = 12,
 ) -> ParseResult:
-    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
-    reader = csv.reader(io.StringIO(raw_text, newline=""))
-    raw_rows = list(reader)
+    raw_text = _read_utf8_text(path)
+    try:
+        raw_rows = list(csv.reader(io.StringIO(raw_text, newline=""), strict=True))
+    except csv.Error:
+        raise UnsupportedFormatError(
+            "CSV has malformed quoting or an oversized field. Export a valid CSV file."
+        ) from None
     if not raw_rows:
         return ParseResult(chunks=[], table=None)
 
@@ -886,7 +905,9 @@ def _parse_csv(
         if not any(cell.strip() for cell in raw_row):
             continue
         if len(raw_row) > len(headers) and any(cell.strip() for cell in raw_row[len(headers) :]):
-            raise ValueError(f"CSV row {row_number} has values beyond the header columns.")
+            raise UnsupportedFormatError(
+                f"CSV row {row_number} has values beyond the header columns."
+            )
         padded = list(raw_row) + [""] * max(0, len(headers) - len(raw_row))
         record: dict[str, str] = {}
         for col, val in zip(headers, padded[: len(headers)], strict=True):
@@ -901,7 +922,9 @@ def _parse_csv(
     numeric_columns = [
         col
         for col in headers
-        if non_empty_counts[col] > 0 and numeric_hits[col] == non_empty_counts[col]
+        if not is_identifier_column(col)
+        and non_empty_counts[col] > 0
+        and numeric_hits[col] == non_empty_counts[col]
     ]
 
     table = StoredTableInput(
@@ -916,10 +939,9 @@ def _parse_csv(
         batch = parsed_rows[start : start + rows_per_chunk]
         r_start = batch[0][0]
         r_end = batch[-1][0]
-        lines = [f"Columns: {', '.join(headers)}"]
+        lines = ["Columns: " + ", ".join(inline_table_text(header) for header in headers)]
         for row_num, rec in batch:
-            formatted = ", ".join(f"{col}={rec[col]}" for col in headers if rec[col] != "")
-            lines.append(f"Row {row_num}: {formatted}")
+            lines.append(format_evidence_row(row_num, rec, skip_empty=True))
         text = "\n".join(lines)
         loc = f"Row {r_start}" if r_start == r_end else f"Rows {r_start}-{r_end}"
         chunks.append(
@@ -950,14 +972,14 @@ def parse_document(
     if file_format == "csv":
         return _parse_csv(path, workspace_id=workspace_id, document_id=document_id)
     if file_format == "md":
-        raw = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw = _read_utf8_text(path)
         return ParseResult(
             chunks=_parse_markdown_lines(
                 raw, workspace_id=workspace_id, document_id=document_id, max_chars=max_chars
             )
         )
     if file_format == "txt":
-        raw = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw = _read_utf8_text(path)
         return ParseResult(
             chunks=_parse_plain_text(
                 raw, workspace_id=workspace_id, document_id=document_id, max_chars=max_chars

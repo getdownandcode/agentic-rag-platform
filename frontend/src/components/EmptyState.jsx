@@ -15,11 +15,13 @@ export function EmptyState({
   libraryOpen,
   isLoading,
   loadError,
+  onRetryLoad,
+  retryLoadLabel,
 }) {
   const ready = documents.some((doc) => doc.status === 'ready');
   const indexing = documents.some((doc) => doc.status === 'queued' || doc.status === 'indexing');
 
-  if (!ready) {
+  if (!ready || loadError || isLoading) {
     const heading = isLoading
       ? 'Loading documents…'
       : loadError
@@ -34,7 +36,7 @@ export function EmptyState({
     const description = isLoading
       ? null
       : loadError
-        ? 'Reload the page to try again.'
+        ? loadError
         : indexing
           ? 'You can ask a question as soon as a document is ready.'
           : documents.length > 0
@@ -48,12 +50,12 @@ export function EmptyState({
     return (
       <section className="empty-state" aria-labelledby="empty-state-heading">
         <h2 id="empty-state-heading" className="empty-heading">{heading}</h2>
-        {description ? <p className="empty-description">{description}</p> : null}
-        {!isLoading && !indexing ? (
+        {description ? <p className="empty-description" role={loadError ? 'alert' : undefined}>{description}</p> : null}
+        {!isLoading && (!indexing || loadError) ? (
           <div className="empty-actions">
             {loadError ? (
-              <button type="button" className="kumo-btn kumo-btn-primary" onClick={() => window.location.reload()}>
-                Reload workspace
+              <button type="button" className="kumo-btn kumo-btn-primary" onClick={onRetryLoad}>
+                {retryLoadLabel}
               </button>
             ) : onOpenSandbox ? (
               <button type="button" className="kumo-btn kumo-btn-secondary" onClick={onOpenSandbox}>

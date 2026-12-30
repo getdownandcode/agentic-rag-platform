@@ -12,6 +12,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from agentic_rag.table_identifiers import explicit_identifier_values, is_identifier_column
 from agentic_rag.workspace_retrieval import STOPWORDS, normalize_token
 from agentic_rag.workspace_store import WorkspaceStore
 
@@ -149,17 +150,24 @@ def _extract_row_filter_candidates(
     rows = store.get_table_rows(workspace_id, table["document_id"], limit=150)
     by_col: dict[str, list[tuple[int, str]]] = {}
     for col in table.get("columns", []):
-        if col.lower() in numeric_set:
+        identifier = is_identifier_column(col)
+        if identifier and (literals := explicit_identifier_values(question, col)):
+            by_col[col] = literals
+            continue
+        if col.lower() in numeric_set and not identifier:
             continue
         unique_vals: dict[str, str] = {}
         for row in rows:
             val = str(row["data"].get(col, "")).strip()
             if len(val) >= 2 and val.lower() not in STOPWORDS:
-                unique_vals.setdefault(val.lower(), val)
+                unique_vals.setdefault(val if identifier else val.lower(), val)
         matches: list[tuple[int, str]] = []
         occupied: list[tuple[int, int]] = []
         for val_lower, original in sorted(unique_vals.items(), key=lambda kv: -len(kv[0])):
-            m = re.search(rf"(?<![a-z0-9]){re.escape(val_lower)}(?![a-z0-9])", q_lower)
+            m = re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(val_lower)}(?![A-Za-z0-9])",
+                question if identifier else q_lower,
+            )
             if not m:
                 continue
             ms, me = m.span()
@@ -284,7 +292,9 @@ def _detect_clause_table_intents(
     file_hit: bool = False,
 ) -> list[dict[str, Any]]:
     ops = _detect_calc_ops(clause)
-    wants_rows = bool(_LIST_ROWS_RE.search(clause))
+    wants_rows = bool(_LIST_ROWS_RE.search(clause)) or any(
+        explicit_identifier_values(clause, col) for col in table["columns"]
+    )
     projection = _ROW_PROJECTION_RE.search(clause)
     if projection and not _AGGREGATE_REQUEST_RE.search(clause):
         # Names such as "node count" or "total cost" after a row field list are
@@ -294,7 +304,7 @@ def _detect_clause_table_intents(
         return []
 
     columns: list[str] = table["columns"]
-    numeric_cols: list[str] = table["numeric_columns"]
+    numeric_cols = [col for col in table["numeric_columns"] if not is_identifier_column(col)]
     col_matches = _match_columns_in_question(clause, columns)
     num_matches = [(s, c) for s, c in col_matches if c in numeric_cols]
     filter_cands = _extract_row_filter_candidates(clause, store, workspace_id, table)

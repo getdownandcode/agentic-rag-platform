@@ -13,110 +13,28 @@ from decimal import Decimal, DivisionByZero, InvalidOperation, localcontext
 from typing import Any
 
 from agentic_rag.models import Citation
+from agentic_rag.money_values import (
+    _LABELLED_MONEY_RE,
+    _SCALES,
+    Money,
+    _currency_values,
+    _labelled_values,
+    _scalar_values,
+    _values,
+)
+from agentic_rag.money_values import contains_currency as contains_currency
 from agentic_rag.parsers import parse_numeric_value
-from agentic_rag.table_units import _CURRENCY_CODES, monetary_unit
+from agentic_rag.rate_arithmetic import (
+    _FORMULA_RE,
+    _REVERSED_PRODUCT_RE,
+    _conflicting_rate_claim,
+    _operation,
+    _rate_product,
+    _source_rates,
+)
+from agentic_rag.table_units import monetary_unit
 
-Money = tuple[str, Decimal]
-_NUMBER = r"[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d{1,15})(?:\.\d{1,8})?"
-_SCALE = r"(?:thousand|million|billion|k|m|b)\b"
-_AMOUNT = rf"{_NUMBER}(?:\s*{_SCALE})?"
-_CODES = "|".join(sorted(_CURRENCY_CODES - {"try"})) + "|(?-i:TRY)"
-_CURRENCY = rf"[$€£₹]|(?<!\w)(?:{_CODES})\b"
-_CURRENCY_SUFFIX = rf"(?:US\s+dollars?|dollars?|euros?|pounds?|rupees?|{_CODES})\b"
-_VALUE = rf"(?:(?:{_CURRENCY})\s*)?{_AMOUNT}(?:\s+{_CURRENCY_SUFFIX})?"
-_AMOUNT_RE = re.compile(rf"(?<![\w.,])({_NUMBER})(?:\s*({_SCALE}))?(?!\d|[.,]\d)", re.I)
-_MONEY_RE = re.compile(
-    rf"(?P<prefix>{_CURRENCY})\s*(?P<prefix_amount>{_AMOUNT})(?!\d|[.,]\d)"
-    rf"(?:\s+(?P<qualified>{_CURRENCY_SUFFIX}))?"
-    rf"|(?<![\w.,])(?P<suffix_amount>{_AMOUNT})\s+(?P<suffix>{_CURRENCY_SUFFIX})",
-    re.I,
-)
-_LABELLED_MONEY_RE = re.compile(
-    rf"\b[\w-]+_(?P<unit>{_CODES})\s*=\s*(?:\$\s*)?(?P<amount>{_AMOUNT})(?!\d|[.,]\d)",
-    re.I,
-)
-_OPERAND = rf"{_VALUE}(?:\s+per\s+seat(?:\s+per\s+month)?)?(?:\s+(?:seats?|months?|years?))?"
-_OP = r"[×x*+−\-÷/]"
-_FORMULA_RE = re.compile(
-    rf"(?P<a>{_OPERAND})\s*(?P<op>{_OP})\s*(?P<b>{_OPERAND})"
-    rf"(?:\s*(?P<op2>{_OP})\s*(?P<c>{_OPERAND}))?\s*=\s*(?P<result>{_VALUE})(?!\d|[.,]\d)",
-    re.I,
-)
-_SCALES = {
-    "k": 1000,
-    "thousand": 1000,
-    "m": 1000000,
-    "million": 1000000,
-    "b": 1000000000,
-    "billion": 1000000000,
-}
-_CURRENCY_ALIASES = {
-    "$": "usd",
-    "dollar": "usd",
-    "dollars": "usd",
-    "us dollar": "usd",
-    "us dollars": "usd",
-    "€": "eur",
-    "euro": "eur",
-    "euros": "eur",
-    "£": "gbp",
-    "pound": "gbp",
-    "pounds": "gbp",
-    "₹": "inr",
-    "rupee": "inr",
-    "rupees": "inr",
-}
 _MONEY_OPERATIONS = {"sum", "avg", "mean", "min", "max", "diff"}
-
-
-def _values(text: str) -> set[Decimal]:
-    return {
-        Decimal(match[1].replace(",", "").replace("−", "-"))
-        * _SCALES.get((match[2] or "").lower(), 1)
-        for match in _AMOUNT_RE.finditer(text)
-    }
-
-
-def _currency(label: str) -> str:
-    key = " ".join(label.lower().split())
-    return _CURRENCY_ALIASES.get(key, key)
-
-
-def _currency_values(text: str) -> set[Money]:
-    amounts: set[Money] = set()
-    for match in _MONEY_RE.finditer(text):
-        prefix = match["prefix"]
-        currency = _currency(prefix or match["suffix"])
-        if qualified := match["qualified"]:
-            explicit = _currency(qualified)
-            # A named dollar denomination can qualify a generic $ sign.
-            if prefix == "$" and explicit in {"usd", "cad", "aud", "nzd", "sgd", "hkd", "twd"}:
-                currency = explicit
-            elif currency != explicit:
-                currency = "ambiguous"
-        amounts.update(
-            (currency, amount)
-            for amount in _values(match["prefix_amount"] or match["suffix_amount"])
-        )
-    return amounts
-
-
-def _labelled_values(text: str) -> set[Money]:
-    """A quoted CSV field like monthly_cost_usd=180 explicitly identifies its unit."""
-    return {
-        (match["unit"].lower(), amount)
-        for match in _LABELLED_MONEY_RE.finditer(text)
-        for amount in _values(match["amount"])
-    }
-
-
-def _scalar_values(text: str) -> set[Decimal]:
-    # A stated price is not itself a count or generic multiplier.
-    return _values(_MONEY_RE.sub(" ", _LABELLED_MONEY_RE.sub(" ", text)))
-
-
-def contains_currency(text: str) -> bool:
-    return bool(_MONEY_RE.search(text))
 
 
 def _table_value(rows: Sequence[dict[str, Any]], column: str, raw: Any) -> Money | None:
@@ -235,16 +153,42 @@ def has_unsupported_currency_claim(
     allowed = {item for item in allowed if item[0] != "ambiguous"}
     scalar_values = {amount for text in quotes for amount in _scalar_values(text)}
     scalar_values.update(_scalar_values(question))
-    # A calendar-year projection of a cited monthly rate has twelve months.
-    if re.search(r"\b(?:annual\w*|year\w*)\b", question, re.I) and any(
-        re.search(r"\b(?:monthly|per\s+month)\b", text, re.I) for text in quotes
-    ):
-        scalar_values.add(Decimal(12))
+    rates = _source_rates(quotes, question)
+    # Normalize display-only Markdown and a result-first parenthetical product,
+    # while preserving every original monetary claim for validation.
+    formulas = _REVERSED_PRODUCT_RE.sub(
+        lambda m: f"{m['expression']} = {m['result']}", answer.replace("**", "").replace("`", "")
+    )
 
-    for formula in _FORMULA_RE.finditer(answer):
+    for formula in _FORMULA_RE.finditer(formulas):
         explicit = _currency_values(formula[0])
         if not explicit:
             continue
+        op = _operation(formula["op"])
+        op2 = _operation(formula["op2"]) if formula["op2"] else ""
+        if op.lower() in {"×", "x", "*"} and (not op2 or op2.lower() in {"×", "x", "*"}):
+            operands = [formula["a"], formula["b"]]
+            if formula["c"]:
+                operands.append(formula["c"])
+            applicable, checked = _rate_product(
+                operands,
+                formula["result"],
+                rates,
+                formulas[max(0, formula.start() - 48) : formula.start()],
+            )
+            if applicable:
+                if checked is None:
+                    return True
+                allowed.add(checked.money)
+                if checked.units:
+                    rates.append(checked)
+                continue
+            # Prose "at/for" is multiplication only when grounded in an actual rate.
+            if any(
+                word in (formula["op"].lower(), (formula["op2"] or "").lower())
+                for word in ("at", "for")
+            ):
+                return True
         left = _operand(formula["a"], allowed, scalar_values)
         right = _operand(formula["b"], allowed, scalar_values)
         result_values = _values(formula["result"])
@@ -256,16 +200,16 @@ def has_unsupported_currency_claim(
         try:
             with localcontext() as context:
                 context.prec = 40
-                computed = _compute(left, formula["op"], right)
+                computed = _compute(left, op, right)
                 if computed is not None and formula["op2"]:
                     # Permit the common chained quantity/rate projection, or a
                     # second addition/subtraction; avoid ambiguous precedence.
-                    if (formula["op"] in "+-−") != (formula["op2"] in "+-−"):
+                    if (op in "+-−") != (op2 in "+-−"):
                         return True
                     third = _operand(formula["c"], allowed, scalar_values)
                     if third is None:
                         return True
-                    computed = _compute(computed, formula["op2"], third)
+                    computed = _compute(computed, op2, third)
         except (DivisionByZero, InvalidOperation):
             return True
         if computed is None or computed[1] != next(iter(result_values)):
@@ -275,4 +219,4 @@ def has_unsupported_currency_claim(
             return True
         if computed[0]:
             allowed.add((computed[0], computed[1]))
-    return bool(claims - allowed)
+    return bool(claims - allowed) or _conflicting_rate_claim(formulas, rates)

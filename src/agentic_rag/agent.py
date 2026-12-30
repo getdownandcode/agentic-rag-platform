@@ -19,6 +19,7 @@ from agentic_rag.answer_validation import (
     parse_live_draft,
 )
 from agentic_rag.citation_markers import normalize_markers
+from agentic_rag.claim_safety import has_unsupported_cited_date
 from agentic_rag.config import Settings
 from agentic_rag.finance import (
     FinancialRepository,
@@ -877,7 +878,9 @@ class FinancialAgent:
                     draft = parse_live_draft(raw)
                 except ValueError:
                     continue
-                if is_uncited_abstention(draft):
+                if is_uncited_abstention(
+                    draft, supplied_context=f"{ctx.request.question} {reason}"
+                ):
                     return AnswerEvent(
                         answer=draft.answer.strip(),
                         abstained=True,
@@ -974,8 +977,8 @@ class FinancialAgent:
                     continue
 
                 if draft.abstained:
-                    if not is_uncited_abstention(draft):
-                        feedback = ["An abstention must have no citations."]
+                    if not is_uncited_abstention(draft, supplied_context=ctx.request.question):
+                        feedback = ["An abstention must have no citations or new numeric claims."]
                         continue
                     return AnswerEvent(
                         answer=draft.answer.strip(),
@@ -989,6 +992,12 @@ class FinancialAgent:
                 citations, quote_errors = validate_and_build_citations(
                     draft.citations, ctx.evidence_by_id
                 )
+                if has_unsupported_cited_date(
+                    draft.answer,
+                    (cite.excerpt for cite in citations),
+                    question=ctx.request.question,
+                ):
+                    quote_errors.append("An explicit date is not present in the cited evidence.")
                 valid_ids = {c.id for c in citations}
                 inline_errors = _find_invalid_inline_ids(draft.answer, valid_ids, known_ids)
                 all_errors = [*quote_errors, *inline_errors]

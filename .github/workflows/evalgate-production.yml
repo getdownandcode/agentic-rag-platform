@@ -3,6 +3,7 @@ on:
   status:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: evalgate-production-${{ github.event.sha }}
   cancel-in-progress: false
@@ -11,6 +12,7 @@ jobs:
     # The job runs on the default branch and never checks out untrusted PR code.
     if: github.repository == 'getdownandcode/agentic-rag-platform' && github.event.context == 'Vercel' && github.event.state == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     env:
       REVISION: ${{ github.event.sha }}
       STATUS_URL: ${{ github.event.target_url }}
@@ -37,19 +39,49 @@ jobs:
             sleep 10
           done
           echo "Production revision does not match the successful status; no live evaluation dispatched."
-      - name: Dispatch once using the optional repository-scoped credential
+      - name: Check previous same-repository smoke attempts
+        id: local_dedupe
         if: steps.verify.outputs.confirmed == 'true'
+        run: |
+          set -euo pipefail
+          echo "eligible=false" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "Automatic smoke retries are disabled; an explicit manual evaluation is available."
+            exit 0
+          fi
+          prior="$(gh api --paginate "repos/getdownandcode/agentic-rag-platform/actions/workflows/evalgate-production.yml/runs?event=status&head_sha=$REVISION&per_page=100" --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID) | .id")"
+          for run_id in $prior; do
+            jobs="$(gh api --paginate "repos/getdownandcode/agentic-rag-platform/actions/runs/$run_id/jobs?filter=all&per_page=100")"
+            jq -se 'length > 0 and all(.[]; (.jobs | type) == "array")' <<< "$jobs" >/dev/null
+            if jq -se 'any(.[] .jobs[].steps[]?; .name == "Run bounded canonical smoke locally" and (.status == "in_progress" or (.status == "completed" and .conclusion != "skipped")))' <<< "$jobs" >/dev/null; then
+              echo "The revision already has an attempted local smoke. No repeated quota usage."
+              exit 0
+            fi
+          done
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Choose evaluation route and dispatch if configured
+        id: route
+        if: steps.local_dedupe.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ secrets.EVALGATE_DISPATCH_TOKEN }}
         run: |
           set -euo pipefail
           if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "Automatic cross-repo dispatch is not configured. Use scripts/release.py with local gh auth, or configure an EvalGate-only Actions token."
+            echo "route=local" >> "$GITHUB_OUTPUT"
+            echo "No cross-repo token: run the public smoke in this repository."
             exit 0
           fi
+          echo "route=remote" >> "$GITHUB_OUTPUT"
           label="RAG $REVISION · production smoke"
-          existing="$(gh api 'repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/runs?per_page=100' --jq '.workflow_runs[].display_title')"
-          if grep -Fxq "$label" <<< "$existing"; then
+          index="$(curl -fsS --max-time 15 https://raw.githubusercontent.com/getdownandcode/evalgate/main/web/public/data/runs.json)"
+          jq -e 'type == "array" and all(.[]; type == "object")' <<< "$index" >/dev/null
+          if jq -e --arg revision "$REVISION" 'any(.[]; .adapter == "live_http" and .workspace_live_contract == true and .target_revision == $revision)' <<< "$index" >/dev/null; then
+            echo "This exact revision has an existing public live evaluation."
+            exit 0
+          fi
+          existing="$(gh api --paginate 'repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/runs?per_page=100' --jq '.workflow_runs[].display_title')"
+          if grep -Fq "RAG $REVISION · production " <<< "$existing"; then
             echo "This exact revision has already been requested."
             exit 0
           fi
@@ -57,3 +89,66 @@ jobs:
             '{ref:"main",inputs:{adapter:"http",suite:"smoke",judge_provider:"none",label:$label,rag_revision:$revision}}' |
             gh api --method POST repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/dispatches --input -
           echo "Requested the bounded live smoke for revision $REVISION."
+
+      - uses: actions/checkout@v4
+        if: steps.route.outputs.route == 'local'
+        with:
+          repository: getdownandcode/evalgate
+          ref: ae8d630dffe04963621c50602f1e91e9c01c1528
+          path: evalgate
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        if: steps.route.outputs.route == 'local'
+        with:
+          version: '0.11.23'
+          enable-cache: true
+          cache-dependency-glob: evalgate/uv.lock
+      - name: Install pinned EvalGate
+        if: steps.route.outputs.route == 'local'
+        working-directory: evalgate
+        run: uv sync --locked --no-dev
+      - name: Run bounded canonical smoke locally
+        id: local_smoke
+        if: steps.route.outputs.route == 'local'
+        working-directory: evalgate
+        run: |
+          set -euo pipefail
+          # Read public metadata without granting this RAG token access to EvalGate.
+          # A published live run or an existing exact dispatch already satisfies the release check.
+          index="$(curl -fsS --max-time 15 https://raw.githubusercontent.com/getdownandcode/evalgate/main/web/public/data/runs.json)"
+          jq -e 'type == "array" and all(.[]; type == "object")' <<< "$index" >/dev/null
+          if jq -e --arg revision "$REVISION" 'any(.[]; .adapter == "live_http" and .workspace_live_contract == true and .target_revision == $revision)' <<< "$index" >/dev/null; then
+            echo "This exact revision has an existing public live evaluation."
+            exit 0
+          fi
+          label="RAG $REVISION · production smoke"
+          for event in workflow_dispatch repository_dispatch; do
+            # Bounded pagination: unknown history must never authorize extra inference.
+            for page in 1 2 3 4 5; do
+              history="$(curl -fsS --max-time 15 "https://api.github.com/repos/getdownandcode/evalgate/actions/runs?event=$event&per_page=100&page=$page")"
+              jq -e '(.workflow_runs | type) == "array" and all(.workflow_runs[]; (.path | type) == "string" and (.head_branch | type) == "string" and (.display_title | type) == "string")' <<< "$history" >/dev/null
+              if jq -e --arg prefix "RAG $REVISION · production " 'any(.workflow_runs[]; (.path | split("@")[0]) == ".github/workflows/eval-gate.yml" and .head_branch == "main" and (.display_title | startswith($prefix)))' <<< "$history" >/dev/null; then
+                echo "EvalGate already owns an exact revision smoke attempt."
+                exit 0
+              fi
+              count="$(jq '.workflow_runs | length' <<< "$history")"
+              if (( count < 100 )); then break; fi
+              if (( page == 5 )); then
+                echo "Cannot establish a complete duplicate-free release history; no inference requested." >&2
+                exit 1
+              fi
+            done
+          done
+          echo "attempted=true" >> "$GITHUB_OUTPUT"
+          # The adapter itself checks the exact production SHA before and after the run.
+          # No judge, external persistence, or service credentials are provided here.
+          uv run --no-sync python -m evalgate run --adapter http --workspace-live \
+            --workspace-id sample --dataset datasets/workspace_harbordesk_smoke.jsonl \
+            --target-url https://agentic-rag-platform-zeta.vercel.app --target-revision "$REVISION" \
+            --judge-provider none --public-artifact --label "$label" --output reports/release-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.local_smoke.outputs.attempted == 'true' && hashFiles('evalgate/reports/release-smoke.json') != ''
+        with:
+          name: evalgate-public-release-smoke-${{ github.run_attempt }}
+          path: evalgate/reports/release-smoke.json
+          if-no-files-found: error

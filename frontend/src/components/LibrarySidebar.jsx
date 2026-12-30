@@ -78,6 +78,8 @@ function LibraryBody({
   onResetSandbox,
   isLoadingDocs,
   docsError,
+  onRetryLoad,
+  retryLoadLabel,
   showCloseButton,
   closeLabel = 'Close document library',
   closeText = 'Close',
@@ -284,7 +286,7 @@ function LibraryBody({
               {isSandboxMode ? ' Workspace access expires automatically; storage cleanup normally takes up to two days.' : ''}
             </p>
           </div>
-        ) : showStrictReadOnly ? (
+        ) : showStrictReadOnly && !docsError && !isLoadingDocs ? (
           <div className="upload-disabled-strip" role="note">
             <LockIcon />
             <span>Use a local workspace to upload files.</span>
@@ -412,6 +414,9 @@ function LibraryBody({
         {docsError ? (
           <div className="library-error-state" role="alert">
             <p>{docsError}</p>
+            <button type="button" className="kumo-btn kumo-btn-secondary kumo-btn-sm" onClick={onRetryLoad}>
+              {retryLoadLabel}
+            </button>
           </div>
         ) : isLoadingDocs && documents.length === 0 ? (
           <p className="library-empty">Loading documents…</p>

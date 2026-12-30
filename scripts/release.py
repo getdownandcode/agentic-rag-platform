@@ -173,15 +173,29 @@ def release(existing_id: str | None = None) -> str:
     verified_id = verify_release(actual, alias, revision)
     verify_runtime_revision(revision)
     print(f"Production deployment {verified_id} verified for {revision[:8]}.")
-    label = dispatch_payload(revision, verified_id)["client_payload"]["label"]
+    # Git-linked Vercel status is the primary release evaluation authority.
+    # If a status workflow exists for this exact main revision, the legacy
+    # local helper must not send a second cross-repository request.
+    status_runs = command(
+        "gh",
+        "api",
+        "--paginate",
+        f"repos/getdownandcode/agentic-rag-platform/actions/workflows/evalgate-production.yml/runs?event=status&head_sha={revision}&per_page=100",
+        "--jq",
+        '.workflow_runs[] | select(.status != "completed" or .conclusion != "skipped") | .id',
+    ).strip()
+    if status_runs:
+        print("The exact RAG production status workflow already owns this release evaluation.")
+        return verified_id
     titles = command(
         "gh",
         "api",
+        "--paginate",
         "repos/getdownandcode/evalgate/actions/workflows/eval-gate.yml/runs?per_page=100",
         "--jq",
         ".workflow_runs[].display_title",
     ).splitlines()
-    if label in titles:
+    if any(title.startswith(f"RAG {revision} · production ") for title in titles):
         print("This revision already has a requested live smoke; not dispatching again.")
         return verified_id
     command(

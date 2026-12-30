@@ -6,6 +6,7 @@ export function Composer({
   error,
   isStreaming,
   canAsk = true,
+  draftEnabled = true,
   blockedReason,
   readyDocCount,
   selectedDocCount,
@@ -77,6 +78,7 @@ export function Composer({
             rows={1}
             maxLength={MAX_QUESTION_LENGTH}
             autoComplete="off"
+            disabled={!draftEnabled}
             placeholder={placeholder}
             value={value}
             aria-invalid={Boolean(error)}

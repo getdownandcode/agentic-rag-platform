@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: getdownandcode/evalgate
-          ref: 75c27245e456e99893a82b4d97e363029827d98a
+          ref: ae8d630dffe04963621c50602f1e91e9c01c1528
           path: evalgate
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for suite in golden_harbordesk_15 golden_harbordesk_v2_30; do
+          for suite in golden_harbordesk_15 golden_harbordesk_v3_30; do
             echo "## $suite" | tee -a "$GITHUB_STEP_SUMMARY"
             # A failure must not prevent the other suite or hide the failed gate.
             if ! uv run --no-sync python "$GITHUB_WORKSPACE/evalgate/scripts/evaluate_local_rag.py" \
@@ -86,7 +86,7 @@ jobs:
         if: always()
         with:
           name: evalgate-offline-full30
-          path: evalgate-golden_harbordesk_v2_30.json
+          path: evalgate-golden_harbordesk_v3_30.json
           if-no-files-found: warn
   frontend:
     runs-on: ubuntu-latest

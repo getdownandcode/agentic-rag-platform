@@ -76,11 +76,17 @@ async function requestJson(
 
 export async function getConfig(options = {}) {
   const { data } = await requestJson('/api/config', options);
+  if (!data || typeof data.uploads_enabled !== 'boolean' || typeof data.sandbox_mode !== 'boolean') {
+    throw new ChatRequestError('The server returned an invalid workspace configuration.', { code: 'INVALID_CONFIG' });
+  }
   return data;
 }
 
 export async function listWorkspaces(options = {}) {
   const { data } = await requestJson('/api/workspaces', options);
+  if (!Array.isArray(data?.workspaces)) {
+    throw new ChatRequestError('The server returned an invalid workspace list.', { code: 'INVALID_INVENTORY' });
+  }
   return data;
 }
 
@@ -113,6 +119,9 @@ export async function loadHarborDeskSample(workspaceId, options = {}) {
 export async function listDocuments(workspaceId, options = {}) {
   const ws = encodeURIComponent(workspaceId);
   const { data } = await requestJson(`/api/workspaces/${ws}/documents`, options);
+  if (!Array.isArray(data?.documents)) {
+    throw new ChatRequestError('The server returned an invalid document list.', { code: 'INVALID_INVENTORY' });
+  }
   return data;
 }
 

@@ -94,6 +94,10 @@ export default function App() {
   const [isLoadingDocs, setIsLoadingDocs] = useState(false);
   const [isInitializing, setIsInitializing] = useState(true);
   const [docsError, setDocsError] = useState('');
+  const [bootstrapError, setBootstrapError] = useState('');
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const loadError = bootstrapError || docsError;
+  const retryLoadLabel = bootstrapError ? 'Retry connection' : 'Retry loading documents';
   const [selectedDocIds, setSelectedDocIds] = useState([]);
 
   const [isUploading, setIsUploading] = useState(false);
@@ -213,8 +217,8 @@ export default function App() {
   const sandboxExpiry = Date.parse(sandboxWorkspace?.expires_at ?? '');
   const sandboxExpired = Number.isFinite(sandboxExpiry) && sandboxNowMs >= sandboxExpiry;
   const activeSandboxExpired = Boolean(activeWorkspace?.is_sandbox && sandboxExpired);
-  const canUpload = Boolean(
-    (config?.uploads_enabled !== false && !activeWorkspace?.is_sample && !activeSandboxExpired) ||
+  const canUpload = !isInitializing && !loadError && Boolean(
+    (config?.uploads_enabled !== false && activeWorkspace && !activeWorkspace.is_sample && !activeSandboxExpired) ||
       (isSandboxMode && sandboxWorkspace && !sandboxExpired),
   );
 
@@ -254,7 +258,7 @@ export default function App() {
     || Boolean(activeWorkspaceId && documentList.workspaceId !== activeWorkspaceId && !docsError);
   const canAsk = canAskWorkspace({
     workspaceId: activeWorkspaceId, inventoryWorkspaceId: documentList.workspaceId,
-    readyCount: readyDocs.length, loading: loadingDocuments || Boolean(docsError),
+    readyCount: readyDocs.length, loading: loadingDocuments || Boolean(loadError),
     resetting: isResettingSandbox || activeSandboxExpired,
   });
 
@@ -353,38 +357,48 @@ export default function App() {
     }
   }, []);
 
-  // Initial load: config + workspaces.
+  // Config and workspace discovery must both succeed. Do not silently fall back
+  // to misleading provider/upload settings after an API error.
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    setIsInitializing(true);
+    setBootstrapError('');
     (async () => {
       try {
         const [configData, wsData] = await Promise.all([
-          getConfig().catch(() => null),
-          listWorkspaces(),
+          getConfig({ signal: controller.signal }),
+          listWorkspaces({ signal: controller.signal }),
         ]);
-        if (cancelled || !mountedRef.current) return;
-        if (configData && typeof configData === 'object') {
-          setConfig({ ...DEFAULT_CONFIG, ...configData });
-        }
-        const list = Array.isArray(wsData?.workspaces) ? wsData.workspaces : [];
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setConfig({ ...DEFAULT_CONFIG, ...configData });
+        const list = wsData.workspaces;
         setWorkspaces(list);
         const initialId =
-          (wsData?.default_workspace_id && list.some((ws) => ws.id === wsData.default_workspace_id)
+          (wsData.default_workspace_id && list.some((ws) => ws.id === wsData.default_workspace_id)
             ? wsData.default_workspace_id
             : list[0]?.id) || '';
         setActiveWorkspaceId(initialId);
       } catch (error) {
-        if (!cancelled && mountedRef.current) {
-          setDocsError(error?.message || 'Unable to connect to the backend API.');
+        if (!controller.signal.aborted && mountedRef.current) {
+          setBootstrapError(error?.message || 'Unable to connect to the backend API.');
         }
       } finally {
-        if (!cancelled && mountedRef.current) setIsInitializing(false);
+        if (!controller.signal.aborted && mountedRef.current) setIsInitializing(false);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    return () => controller.abort();
+  }, [bootstrapAttempt]);
+
+  const handleRetryLoad = useCallback(() => {
+    setInputError('');
+    if (bootstrapError || !activeWorkspaceId) {
+      setIsInitializing(true);
+      setBootstrapError('');
+      setBootstrapAttempt((attempt) => attempt + 1);
+    } else {
+      void refreshDocuments(activeWorkspaceId);
+    }
+  }, [bootstrapError, activeWorkspaceId, refreshDocuments]);
 
   // Fetch documents when active workspace changes.
   useEffect(() => {
@@ -815,7 +829,7 @@ export default function App() {
         return;
       }
       if (!canAsk) {
-        setInputError(docsError ? 'Reload the document library before asking a question.'
+        setInputError(loadError ? 'Retry loading the document library before asking a question.'
           : loadingDocuments ? 'Wait for the document library to load.'
           : 'Add a ready document before asking a question.');
         return;
@@ -978,7 +992,7 @@ export default function App() {
         }
       }
     },
-    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, docsError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn, setQuestion],
+    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, loadError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn, setQuestion],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -1171,8 +1185,10 @@ export default function App() {
           sandboxNowMs={sandboxNowMs}
           isResettingSandbox={isResettingSandbox}
           onResetSandbox={handleResetSandbox}
-          isLoadingDocs={isLoadingDocs}
-          docsError={docsError}
+          isLoadingDocs={loadingDocuments}
+          docsError={loadError}
+          onRetryLoad={handleRetryLoad}
+          retryLoadLabel={retryLoadLabel}
         />
 
         <main id="main" className="chat-pane" inert={modalOpen}>
@@ -1241,6 +1257,15 @@ export default function App() {
             ) : null}
           </div>
 
+          {loadError && turns.length > 0 ? (
+            <div className="workspace-recovery" role="alert">
+              <p>{loadError}</p>
+              <button type="button" className="kumo-btn kumo-btn-secondary kumo-btn-sm" onClick={handleRetryLoad}>
+                {retryLoadLabel}
+              </button>
+            </div>
+          ) : null}
+
           <div className="thread-scroll">
             <div className="thread-inner">
               {turns.length === 0 ? (
@@ -1258,7 +1283,9 @@ export default function App() {
                   onOpenLibrary={openLibrary}
                   libraryOpen={libraryOpen}
                   isLoading={loadingDocuments}
-                  loadError={docsError}
+                  loadError={loadError}
+                  onRetryLoad={handleRetryLoad}
+                  retryLoadLabel={retryLoadLabel}
                 />
               ) : (
                 <section aria-label="Conversation">
@@ -1289,7 +1316,10 @@ export default function App() {
             error={inputError}
             isStreaming={isStreaming}
             canAsk={canAsk}
-            blockedReason={activeSandboxExpired ? 'Sandbox expired. Reload to start a new session.' : undefined}
+            blockedReason={activeSandboxExpired ? 'Sandbox expired. Reload to start a new session.'
+              : loadError ? 'Retry loading the workspace to ask.'
+                : loadingDocuments ? 'Loading workspace documents…' : undefined}
+            draftEnabled={Boolean(activeWorkspaceId)}
             readyDocCount={readyDocs.length}
             selectedDocCount={selectedReadyDocs.length}
             inputRef={inputRef}

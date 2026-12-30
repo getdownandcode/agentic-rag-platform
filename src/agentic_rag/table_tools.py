@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 
 from agentic_rag.parsers import parse_numeric_value
+from agentic_rag.table_identifiers import is_identifier_column
 from agentic_rag.table_units import UNIT_AGGREGATION_WARNING, compatible_units
 from agentic_rag.workspace_store import WorkspaceStore
 
@@ -63,14 +65,26 @@ def _normalize_filter(
     if "value" not in raw_filter:
         raise ValueError(f"Filter on column {column!r} must include a 'value'.")
     value = raw_filter["value"]
+    if is_identifier_column(column):
+        if op not in {"eq", "neq", "contains"} or not isinstance(value, str):
+            raise ValueError(
+                "Identifier filters require literal text with eq, neq or contains, "
+                "preserving original case and leading zeros."
+            )
     if op in {"gt", "gte", "lt", "lte"} and parse_numeric_value(value) is None:
         raise ValueError(f"Numeric filter op {op!r} requires a numeric value, got {value!r}.")
     return column, op, value
 
 
-def _matches_filter(cell: Any, op: str, target: Any) -> bool:
+def _matches_filter(cell: Any, op: str, target: Any, *, lexical: bool = False) -> bool:
     cell_str = "" if cell is None else str(cell).strip()
     target_str = "" if target is None else str(target).strip()
+    if lexical:
+        if op == "eq":
+            return cell_str == target_str
+        if op == "neq":
+            return cell_str != target_str
+        return op == "contains" and target_str in cell_str
 
     if op == "contains":
         return target_str.lower() in cell_str.lower()
@@ -110,10 +124,14 @@ def _filter_rows(
         return list(rows), []
     normalized = [_normalize_filter(f, columns) for f in filters]
     applied_specs = [{"column": col, "op": op, "value": val} for col, op, val in normalized]
+    checks = [(col, op, val, is_identifier_column(col)) for col, op, val in normalized]
     matched = [
         row
         for row in rows
-        if all(_matches_filter(row["data"].get(col, ""), op, val) for col, op, val in normalized)
+        if all(
+            _matches_filter(row["data"].get(col, ""), op, val, lexical=lexical)
+            for col, op, val, lexical in checks
+        )
     ]
     return matched, applied_specs
 
@@ -342,11 +360,15 @@ class WorkspaceTableEngine:
             allow_star=(normalized_op == "count"),
         )
 
+        if normalized_op != "count" and is_identifier_column(resolved_col):
+            raise ValueError("Identifier columns cannot be used as numeric measurements.")
         resolved_compare: str | None = None
         if normalized_op in _COMPARE_OPS:
             if not compare_column or not compare_column.strip():
                 raise ValueError(f"Operation {normalized_op!r} requires 'compare_column'.")
             resolved_compare = _resolve_column(columns, compare_column)
+            if is_identifier_column(resolved_compare):
+                raise ValueError("Identifier columns cannot be used as numeric measurements.")
 
         resolved_group_by: str | None = None
         if group_by is not None and group_by.strip():
@@ -364,12 +386,28 @@ class WorkspaceTableEngine:
 
         groups: list[dict[str, Any]] | None = None
         if resolved_group_by is not None:
-            buckets: dict[str, list[dict[str, Any]]] = {}
+            # Standard categorical dimensions follow our case-insensitive
+            # equality filters. Do not collapse case-sensitive identifiers or
+            # arbitrary custom categories; retain the first source spelling.
+            dimension = re.sub(r"[^a-z0-9]+", " ", resolved_group_by.lower()).strip()
+            fold_case = dimension in {
+                "env",
+                "environment",
+                "region",
+                "status",
+                "currency",
+                "currency code",
+                "country",
+                "country code",
+            }
+            buckets: dict[tuple[bool, str], tuple[str, list[dict[str, Any]]]] = {}
             for row in matched_rows:
-                raw_key = str(row["data"].get(resolved_group_by, "")).strip() or "(blank)"
-                buckets.setdefault(raw_key, []).append(row)
+                raw_key = str(row["data"].get(resolved_group_by, "")).strip()
+                identity = (bool(raw_key), raw_key.lower() if fold_case else raw_key)
+                bucket = buckets.setdefault(identity, (raw_key or "(blank)", []))
+                bucket[1].append(row)
             groups = []
-            for key, bucket_rows in buckets.items():
+            for key, bucket_rows in buckets.values():
                 g_result, g_formula, g_used, g_warnings = _compute_single_group(
                     rows=bucket_rows,
                     op=normalized_op,
@@ -433,6 +471,16 @@ class WorkspaceTableEngine:
         columns: list[str] = schema["columns"]
         resolved_col = _resolve_column(columns, column)
         resolved_group_col = _resolve_column(columns, group_column)
+        if is_identifier_column(resolved_col):
+            raise ValueError("Identifier columns cannot be used as numeric measurements.")
+        lexical_groups = is_identifier_column(resolved_group_col)
+        if lexical_groups and (not isinstance(group_a, str) or not isinstance(group_b, str)):
+            raise ValueError("Identifier group selectors require literal text values.")
+        group_a, group_b = str(group_a).strip(), str(group_b).strip()
+
+        def group_key(value: Any) -> str:
+            text = str(value).strip()
+            return text if lexical_groups else text.lower()
 
         all_rows = self.store.get_table_rows(workspace_id, document_id)
         base_rows, applied_filters = _filter_rows(all_rows, columns, filters)
@@ -440,12 +488,12 @@ class WorkspaceTableEngine:
         rows_a = [
             r
             for r in base_rows
-            if str(r["data"].get(resolved_group_col, "")).strip().lower() == group_a.strip().lower()
+            if group_key(r["data"].get(resolved_group_col, "")) == group_key(group_a)
         ]
         rows_b = [
             r
             for r in base_rows
-            if str(r["data"].get(resolved_group_col, "")).strip().lower() == group_b.strip().lower()
+            if group_key(r["data"].get(resolved_group_col, "")) == group_key(group_b)
         ]
         if rows_a and rows_b and not compatible_units([*rows_a, *rows_b], resolved_col):
             return {

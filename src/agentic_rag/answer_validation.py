@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal, TypedDict
 
 from agentic_rag.citation_markers import has_citation_reference
+from agentic_rag.claim_safety import has_new_uncited_number
 from agentic_rag.models import DraftAnswer
 from agentic_rag.numeric_grounding import contains_currency
 from agentic_rag.providers import FallbackProvider, LLMProvider
@@ -29,13 +30,14 @@ def parse_live_draft(raw: Any) -> DraftAnswer:
     return DraftAnswer.model_validate(raw, strict=True)
 
 
-def is_uncited_abstention(draft: DraftAnswer) -> bool:
-    """Abstentions may not contain citation claims or dangling references."""
+def is_uncited_abstention(draft: DraftAnswer, *, supplied_context: str = "") -> bool:
+    """Abstentions may reference the request but cannot invent uncited quantities."""
     return (
         draft.abstained
         and not draft.citations
         and not has_citation_reference(draft.answer)
         and not contains_currency(draft.answer)
+        and not has_new_uncited_number(draft.answer, supplied_context)
     )
 
 

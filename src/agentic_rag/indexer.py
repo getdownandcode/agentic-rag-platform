@@ -20,6 +20,7 @@ from agentic_rag.embeddings import (
 )
 from agentic_rag.parsers import (
     FORMAT_MEDIA_TYPES,
+    UnsupportedFormatError,
     detect_format,
     parse_document,
     sanitize_filename,
@@ -440,9 +441,7 @@ class WorkspaceIndexer:
         try:
             storage_path = doc.get("storage_path")
             if not storage_path or not Path(storage_path).is_file():
-                raise FileNotFoundError(
-                    f"Original file is missing for document '{doc['filename']}'."
-                )
+                raise UnsupportedFormatError("Original file is unavailable. Upload it again.")
 
             result = parse_document(
                 Path(storage_path),
@@ -453,8 +452,8 @@ class WorkspaceIndexer:
                 pdf_parser=self.settings.pdf_parser,
             )
             if not result.chunks and result.table is None:
-                raise ValueError(
-                    f"No readable text or rows were extracted from '{doc['filename']}'."
+                raise UnsupportedFormatError(
+                    "No readable text or rows were extracted. Check the file."
                 )
 
             if self._is_deleted(document_id):
@@ -484,9 +483,16 @@ class WorkspaceIndexer:
             )
             self.store.mark_job_finished(job_id, workspace_id, document_id, "ready")
         except Exception as exc:
-            logger.warning("Indexing failed for %s (%s): %s", document_id, type(exc).__name__, exc)
+            # Raw parser/storage/provider diagnostics can include private file
+            # names, contents, local paths or credentials. Only explicitly
+            # constructed input-validation messages are safe for the owner.
+            logger.warning("Indexing failed (%s)", type(exc).__name__)
             if not self._is_deleted(document_id):
-                message = str(exc).strip()[:500] or f"Indexing failed ({type(exc).__name__})."
+                message = (
+                    str(exc).strip()[:500]
+                    if isinstance(exc, UnsupportedFormatError)
+                    else "Indexing failed. Check that the file is valid and retry."
+                ) or "Indexing failed. Check the file and retry."
                 self.store.mark_job_finished(
                     job_id, workspace_id, document_id, "failed", error_message=message
                 )
@@ -511,7 +517,7 @@ class WorkspaceIndexer:
                 workspace_id=workspace_id, document_id=document_id
             )
         except Exception as exc:
-            logger.warning("Could not delete Qdrant vectors for %s: %s", document_id, exc)
+            logger.warning("Could not delete Qdrant vectors (%s)", type(exc).__name__)
         storage_path = doc.get("storage_path")
         if storage_path:
             target = Path(storage_path).resolve()

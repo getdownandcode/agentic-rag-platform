@@ -161,3 +161,21 @@ def test_release_dispatches_once_and_rejects_stale_alias(monkeypatch):
     with pytest.raises(ValueError):
         release_module.release(existing_id=ID)
     assert len(sent) == 1
+
+
+def test_release_helper_defers_to_exact_production_status_authority(monkeypatch):
+    monkeypatch.setattr(release_module, "clean_pushed_revision", lambda: SHA)
+    monkeypatch.setattr(release_module, "verify_runtime_revision", lambda revision: None)
+    monkeypatch.setattr(release_module, "vc", lambda *args, **kw: json.dumps(production()))
+    commands = []
+
+    def fake_command(*args, **kw):
+        commands.append(args)
+        if "evalgate-production.yml/runs" in " ".join(args):
+            assert f"head_sha={SHA}" in " ".join(args)
+            return "12345"
+        return ""
+
+    monkeypatch.setattr(release_module, "command", fake_command)
+    assert release_module.release(existing_id=ID) == ID
+    assert all("--method" not in args for args in commands)
