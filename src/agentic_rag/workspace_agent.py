@@ -1894,25 +1894,26 @@ class WorkspaceAgent:
         )
 
         evidence_by_id = {item.id: item for item in evidence_items}
-        requested_names = (
-            sorted(
-                {
-                    _redact_instruction_text(item.filename)
-                    for item in evidence_items
-                    if item.document_id in required_document_ids and item.filename
-                }
-            )
-            if required_document_ids
-            else []
-        )
-        if requested_names:
+        requested_groups: dict[str, dict[str, Any]] = {}
+        if required_document_ids:
+            for item in evidence_items:
+                if item.document_id not in required_document_ids:
+                    continue
+                group = requested_groups.setdefault(
+                    item.document_id,
+                    {
+                        "filename": _redact_instruction_text(item.filename or "Unnamed document"),
+                        "evidence_ids": [],
+                    },
+                )
+                group["evidence_ids"].append(item.id)
+        if requested_groups:
             user_prompt += (
-                f"\n\nSelected documents ({len(requested_names)}): "
-                + json.dumps(requested_names, ensure_ascii=False)
+                f"\n\nSelected documents ({len(requested_groups)}): "
+                + json.dumps(list(requested_groups.values()), ensure_ascii=False)
                 .replace("<", r"\u003c")
                 .replace(">", r"\u003e")
-                + " (note: evidence_id labels like doc-1 identify individual excerpts, "
-                "not distinct documents)."
+                + " (each entry identifies one distinct document; evidence_ids identify its excerpts)."
             )
         while True:
             feedback = ""
@@ -1922,8 +1923,9 @@ class WorkspaceAgent:
                     "\nSummarize every requested document, with a verified citation for each; "
                     "do not silently omit a document. If that is not possible, abstain explicitly. "
                     "The evidence_id labels (doc-1, doc-2, ...) identify individual excerpts, NOT "
-                    "distinct documents; group your summary by exact filename (do not number "
-                    "excerpts as 'Document 1', 'Document 2', etc.) and cover the major sections "
+                    "distinct documents; group your summary by each selected document entry "
+                    "and its evidence IDs, even when filenames match; do not number "
+                    "excerpts as 'Document 1', 'Document 2', etc. Cover the major sections "
                     "provided for each file."
                 )
             if identifier_missing_only:
@@ -2679,13 +2681,16 @@ class WorkspaceAgent:
             except StopIteration:
                 continue
 
-            has_prior_substantive = any(
-                (candidate := hydrated.get(chunk["id"])) is not None
-                and candidate.document_id == doc_id
-                and _substantive_units(candidate)
-                for chunk in ordered[:stub_idx]
+            # Only a document's first chunk is eligible for broad opening
+            # expansion. A later heading cannot borrow unrelated sibling text.
+            section_path = hit.heading_path or hit.section
+            opening_title = (
+                stub_idx == 0
+                and hit.format == "txt"
+                and hit.text.strip().isupper()
+                and not hit.text.lstrip().startswith("=")
             )
-            limit_for_stub = 2 if has_prior_substantive else opening_cap
+            limit_for_stub = opening_cap if opening_title else 2
             added_for_stub = 0
             for chunk in ordered[stub_idx + 1 :]:
                 if added_for_stub >= limit_for_stub or len(expanded) >= total_cap:
@@ -2693,6 +2698,17 @@ class WorkspaceAgent:
                 candidate = hydrated.get(chunk["id"])
                 if candidate is None or candidate.document_id != doc_id:
                     continue
+                if not opening_title:
+                    candidate_path = candidate.heading_path or candidate.section
+                    if (
+                        not section_path
+                        or not candidate_path
+                        or (
+                            candidate_path != section_path
+                            and not candidate_path.startswith(section_path + " > ")
+                        )
+                    ):
+                        break
                 if not _substantive_units(candidate) or candidate.chunk_id in seen_ids:
                     continue
                 expanded.append(

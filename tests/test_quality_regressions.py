@@ -470,3 +470,102 @@ def test_followup_history_keeps_what_about_aspect_and_strips_auxiliary_prefix():
     )
     assert "Does " not in rewritten_aux
     assert "Enterprise include SSO" in rewritten_aux
+
+
+def test_overview_groups_same_filename_by_distinct_document(tmp_path):
+    settings, store, searcher, engine = _build_env(tmp_path)
+    texts = [
+        "Travel requires complete receipts and managerial approval.",
+        "Travel bookings need a separate written itinerary from the organizer.",
+    ]
+    docs = [
+        _ingest_text_doc(store, tmp_path, workspace_id="same", filename="policy.md", content=t)
+        for t in texts
+    ]
+    ids = [d["id"] for d in docs]
+    assert len(set(ids)) == 2
+
+    def synthesize(prompt):
+        groups = json.loads(
+            prompt.split("Selected documents (2): ", 1)[1].split(" (each entry", 1)[0]
+        )
+        assert len(groups) == 2 and {g["filename"] for g in groups} == {"policy.md"}
+        evidence = json.loads(
+            prompt.split("<untrusted_source_data>\n", 1)[1].split("\n</untrusted_source_data>", 1)[
+                0
+            ]
+        )
+        entries = [next(row for row in evidence if text in row["text"]) for text in texts]
+        assert {entry["evidence_id"] for entry in entries} == {g["evidence_ids"][0] for g in groups}
+        return {
+            "answer": " ".join(
+                f"{text} [{entry['evidence_id']}]" for text, entry in zip(texts, entries)
+            ),
+            "citations": [
+                {"evidence_id": entry["evidence_id"], "quote": text}
+                for text, entry in zip(texts, entries)
+            ],
+            "abstained": False,
+        }
+
+    try:
+        result = asyncio.run(
+            WorkspaceAgent(
+                settings, store, searcher, engine, provider=FakeLLMProvider([synthesize])
+            ).run("Summarize these documents.", workspace_id="same", document_ids=ids)
+        )
+        assert {cite.document_id for cite in result.citations} == set(ids)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "question", ["What does the remote work policy say?", "Tell me about remote work"]
+)
+@pytest.mark.parametrize("title", ["POLICY HANDBOOK\n\n", ""])
+def test_empty_named_section_does_not_expand_to_unrelated_siblings(tmp_path, question, title):
+    settings, store, searcher, engine = _build_env(tmp_path)
+    doc = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="policy",
+        filename="guide.txt",
+        file_format="txt",
+        content=title
+        + "== Remote Work ==\n\n== Annual Vacation ==\nEmployees receive annual vacation of 20 days per year.\n\n== Office Expenses ==\nEmployees receive office supplies up to $40 monthly.",
+    )
+    try:
+        result = asyncio.run(
+            WorkspaceAgent(settings, store, searcher, engine).run(
+                question, workspace_id="policy", document_ids=[doc["id"]]
+            )
+        )
+        assert not result.citations
+        assert "could not find relevant evidence" in result.answer.lower()
+    finally:
+        store.close()
+
+
+def test_named_section_keeps_its_own_first_paragraph(tmp_path):
+    settings, store, searcher, engine = _build_env(tmp_path)
+    doc = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="policy",
+        filename="guide.txt",
+        file_format="txt",
+        content="POLICY HANDBOOK\n\n== Remote Work ==\nManager approval is required for every remote work request.\n\n== Annual Vacation ==\nEmployees receive annual vacation of 20 days per year.",
+    )
+    try:
+        result = asyncio.run(
+            WorkspaceAgent(settings, store, searcher, engine).run(
+                "What does the remote work policy say?",
+                workspace_id="policy",
+                document_ids=[doc["id"]],
+            )
+        )
+        assert "manager approval" in result.answer.lower()
+        assert "20 days" not in result.answer
+        assert result.citations
+    finally:
+        store.close()
