@@ -22,7 +22,7 @@ from agentic_rag.answer_validation import (
     model_provenance,
     parse_live_draft,
 )
-from agentic_rag.claim_safety import has_unsupported_cited_date
+from agentic_rag.claim_safety import find_claim_support_errors
 from agentic_rag.config import Settings
 from agentic_rag.effective_schedule import resolve_schedule
 from agentic_rag.models import (
@@ -31,7 +31,7 @@ from agentic_rag.models import (
     EvidenceItem,
     ToolTrace,
 )
-from agentic_rag.numeric_grounding import cited_table_money, has_unsupported_currency_claim
+from agentic_rag.numeric_grounding import cited_table_money
 from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_identifiers import is_identifier_column
 from agentic_rag.table_text import format_evidence_row, inline_table_text
@@ -376,6 +376,56 @@ def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
         topic = re.sub(pattern, " ", topic, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", topic).strip()
     return cleaned if extract_query_terms(cleaned) else query
+
+
+def _cited_table_context(
+    citations: Sequence[Citation],
+    calcs: Sequence[dict[str, Any]],
+    row_queries: Sequence[dict[str, Any]],
+) -> str:
+    """Expose only cited calculation outputs and actual table cell values."""
+    entries: list[dict[str, Any]] = []
+    for citation in citations:
+        if not re.fullmatch(r"(?:calc|tbl)-\d+", citation.id):
+            continue
+        kind, index = citation.id.split("-")
+        payloads = calcs if kind == "calc" else row_queries
+        if not 1 <= int(index) <= len(payloads):
+            continue
+        payload = payloads[int(index) - 1]
+        if payload.get("document_id") != citation.document_id:
+            continue
+        if kind == "calc":
+            entry: dict[str, Any] = {}
+            if payload.get("result") is not None:
+                entry["result"] = payload["result"]
+            if payload.get("formula") is not None:
+                entry["formula"] = payload["formula"]
+            groups = [
+                {"result": group["result"]}
+                for group in payload.get("groups") or []
+                if isinstance(group, dict) and group.get("result") is not None
+            ]
+            if groups:
+                entry["groups"] = groups
+            inputs = [
+                row["values"]
+                for row in payload.get("inputs") or []
+                if isinstance(row, dict) and isinstance(row.get("values"), dict)
+            ]
+            if inputs:
+                entry["inputs"] = inputs
+            if entry:
+                entries.append(entry)
+        else:
+            rows = [
+                row["values"]
+                for row in payload.get("rows") or []
+                if isinstance(row, dict) and isinstance(row.get("values"), dict)
+            ]
+            if rows:
+                entries.append({"rows": rows})
+    return json.dumps(entries, ensure_ascii=False, default=str) if entries else ""
 
 
 class WorkspaceInputError(ValueError):
@@ -1737,6 +1787,7 @@ class WorkspaceAgent:
             # A bad draft gets one chance to repair its citations; transport failures are
             # already handled by the provider chain, never by a canned answer.
             for _ in range(2):
+                claim_issue = ""
                 raw = await self.provider.generate_json(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt + feedback,
@@ -1772,23 +1823,21 @@ class WorkspaceAgent:
                     )
                     if errors or not valid_citations:
                         raise ValueError("A factual answer requires verified source citations")
-                    if has_unsupported_currency_claim(
+                    claim_errors = find_claim_support_errors(
                         answer_text,
                         (citation.excerpt for citation in valid_citations),
-                        f"{question} {previous_question}"
+                        question=f"{question} {previous_question}"
                         if previous_question and self._may_reference_previous(question)
                         else question,
                         structured_money=cited_table_money(valid_citations, calcs, row_queries),
-                    ):
-                        raise ValueError(
-                            "A monetary amount lacks cited inputs or checked arithmetic"
-                        )
-                    if has_unsupported_cited_date(
-                        answer_text,
-                        (citation.excerpt for citation in valid_citations),
-                        question=question,
-                    ):
-                        raise ValueError("An explicit date is not present in the cited evidence")
+                        structured_context=_cited_table_context(
+                            valid_citations, calcs, row_queries
+                        ),
+                        allow_conflicting_sources=False,
+                    )
+                    if claim_errors:
+                        claim_issue = " ".join(claim_errors)
+                        raise ValueError(claim_issue)
                     if conflict_documents - {cite.document_id for cite in valid_citations}:
                         raise ValueError(
                             "Explicit discrepancy questions require both conflicting sources"
@@ -1835,7 +1884,9 @@ class WorkspaceAgent:
                         for quote in ranked[:2]:
                             options.append({"evidence_id": item.id, "quote": quote})
                     feedback = (
-                        "\nYour last draft could not be verified. Use only the provided evidence IDs. "
+                        "\nYour last draft could not be verified. "
+                        + (f"Claim-support error: {claim_issue} " if claim_issue else "")
+                        + "Use only the provided evidence IDs. "
                         "Copy exact original input facts into citations, never cite a derived total as a "
                         "source quote. If useful, select a relevant exact quote from these source-data "
                         "options; otherwise copy directly from the supplied evidence. "
