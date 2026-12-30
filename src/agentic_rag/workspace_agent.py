@@ -1941,6 +1941,9 @@ class WorkspaceAgent:
             return answer
 
         # Deterministic mode (no LLM provider)
+        # Use the same resolved follow-up subject for evidence ranking as retrieval.
+        # Original user context remains workspace/document-scoped by the API.
+        search_question = contextualize_named_followup(cleaned_question, previous_question)
         intents = _detect_table_intents(cleaned_question, tables, self.store, workspace_id)
         for intent in intents:
             intent_copy = dict(intent)
@@ -1966,7 +1969,7 @@ class WorkspaceAgent:
                 document_ids=document_ids,
                 action="search_documents",
                 args={
-                    "query": contextualize_named_followup(cleaned_question, previous_question),
+                    "query": search_question,
                     "limit": 8,
                 },
                 original_question=cleaned_question,
@@ -1976,7 +1979,7 @@ class WorkspaceAgent:
 
         await self._emit(on_status, "Synthesizing grounded answer...")
         answer = self._synthesize_deterministic(
-            question=cleaned_question,
+            question=search_question,
             workspace_id=workspace_id,
             hits=hits,
             calcs=calcs,

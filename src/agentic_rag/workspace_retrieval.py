@@ -29,6 +29,19 @@ _NAMED_SUBJECT_RE = re.compile(
 _FOLLOWUP_START_RE = re.compile(
     r"^\s*(?:and\b|what about\b|how about\b|its\b|their\b)", re.IGNORECASE
 )
+# A short cost question with only financial and discourse terms refers to the
+# previous topic, not a new named product or a different document.
+_PRICE_REFERENCE_TERMS = frozenset(
+    "price pricing cost costs fee fees expense expenses entire total overall "
+    "come comes up amount pay paid charge charged charges add adds monthly "
+    "annual annually yearly".split()
+)
+_PRICE_TERMS = frozenset(
+    "price pricing cost costs fee fees expense expenses pay charge charges".split()
+)
+_PRICE_REFERENCE_RE = re.compile(
+    r"\b(?:it|its|this|that|their|entire|total|overall|combined)\b", re.IGNORECASE
+)
 
 
 # Don't separate coordinates inside a quoted value or parenthesized list.
@@ -253,16 +266,35 @@ def contextualize_named_followup(question: str, previous_question: str | None) -
     Scope authorization belongs to ChatRequest; this only clarifies retrieval
     within that already validated scope. An explicitly new named subject wins.
     """
-    if not previous_question or not _FOLLOWUP_START_RE.search(question):
+    if not previous_question:
+        return question
+    price_terms = set(extract_query_terms(question))
+    dependent_price = (
+        bool(_PRICE_REFERENCE_RE.search(question))
+        and bool(price_terms & _PRICE_TERMS)
+        and price_terms <= _PRICE_REFERENCE_TERMS
+    )
+    if not (_FOLLOWUP_START_RE.search(question) or dependent_price):
         return question
     if _named_subjects(question) or _NAMED_TARGET_RE.search(question):
         return question
     prior = _named_subjects(previous_question)
-    if len(prior) != 1:
-        return question
-    name, kind = prior[0]
     followup = re.sub(r"^\s*and\s+", "", question, flags=re.IGNORECASE)
-    return f"for {name} {kind}, {followup}"
+    if len(prior) == 1:
+        name, kind = prior[0]
+        return f"for {name} {kind}, {followup}"
+    if dependent_price and not prior:
+        # Conversational lowercase subjects ("what is the enterprise of Acme
+        # looks like") need not carry a typed noun such as "plan".
+        topic = _focused_topic_query(previous_question)
+        topic = re.sub(r"^\s*what\s+(?:is|are)\s+(?:the\s+)?", "", topic, flags=re.I)
+        if (
+            2 <= len(extract_query_terms(topic)) <= 6
+            and not _COMPARISON_RE.search(topic)
+            and not re.search(r"[;,?]|\b(?:and|or)\b", topic, re.I)
+        ):
+            return f"for {topic}, {followup}"
+    return question
 
 
 def _focused_topic_query(query: str) -> str:
@@ -642,10 +674,23 @@ class WorkspaceSearcher:
             if len(subjects) == 1:
                 named_term = next(iter(subjects))
 
+        # A contextual pricing reference must retain the literal subject;
+        # another plan's rate in an equally similar chunk is not corroboration.
+        price_context = re.match(r"^for ([^,]+), (.+)$", query, re.IGNORECASE)
+        context_terms = set()
+        if price_context:
+            price_terms = set(extract_query_terms(price_context.group(2)))
+            if price_terms & _PRICE_TERMS and price_terms <= _PRICE_REFERENCE_TERMS:
+                context_terms = set(extract_query_terms(price_context.group(1)))
+
         def source_matches(hit: WorkspaceChunkHit) -> bool:
             if hit.workspace_id != workspace_id:
                 return False
             if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
+                return False
+            if context_terms and not context_terms <= set(
+                extract_query_terms(f"{hit.text} {hit.heading_path or ''} {hit.filename}")
+            ):
                 return False
             if named_term and named_term not in STOPWORDS:
                 # A compound reference such as "Acme Enterprise plan" can
