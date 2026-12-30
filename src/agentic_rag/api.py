@@ -1242,6 +1242,10 @@ def create_app(
         workspace_id = (
             parse_workspace_id(request.workspace_id) if request.workspace_id is not None else None
         )
+        if auth_user is not None and workspace_id is None:
+            raise HTTPException(
+                status_code=400, detail="workspace_id is required when accounts are enabled."
+            )
         hosted_demo = is_hosted_demo(cfg_check)
         if hosted_demo and workspace_id is None:
             workspace_id = READONLY_SAMPLE_WORKSPACE_ID
@@ -1278,15 +1282,18 @@ def create_app(
             and not use_sample
             and (sandbox_active or cfg_check.effective_uploads_enabled)
         )
+        persist_store: WorkspaceStore | None = None
+        reservation: str | None = None
         if can_persist_conversation and request.conversation_id is not None:
-            check_store = (
+            persist_store = (
                 manager.store if sandbox_active and manager is not None else get_workspace_store()
             )
-            owner_wid = await asyncio.to_thread(
-                check_store.get_conversation_workspace, request.conversation_id
-            )
-            if owner_wid is not None and owner_wid != workspace_id:
-                raise HTTPException(status_code=404, detail="Conversation not found.")
+            try:
+                reservation = await asyncio.to_thread(
+                    persist_store.reserve_conversation_turn, workspace_id, request.conversation_id
+                )
+            except ConversationScopeError as exc:
+                raise HTTPException(status_code=404, detail="Conversation not found.") from exc
 
         def _hydrate_scoped_history(
             store: WorkspaceStore, scope_id: str
@@ -1499,12 +1506,7 @@ def create_app(
                         answer_event.answer_mode = "llm"
                     if request.conversation_id and answer_event.conversation_id is None:
                         answer_event.conversation_id = request.conversation_id
-                    if can_persist_conversation and request.conversation_id is not None:
-                        persist_store = (
-                            manager.store
-                            if sandbox_active and manager is not None
-                            else get_workspace_store()
-                        )
+                    if persist_store is not None and reservation is not None:
                         try:
                             await asyncio.to_thread(
                                 persist_store.append_conversation_turn,
@@ -1513,6 +1515,7 @@ def create_app(
                                 question=request.question,
                                 answer_event=answer_event,
                                 document_ids=request.document_ids,
+                                reservation=reservation,
                             )
                         except ConversationScopeError as exc:
                             raise HTTPException(
@@ -1638,6 +1641,11 @@ def create_app(
                     elif not task.cancelled():
                         with contextlib.suppress(Exception):
                             task.result()
+                    if persist_store is not None and reservation is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(
+                                persist_store.release_conversation_turn, reservation
+                            )
 
         response = StreamingResponse(
             event_stream(),

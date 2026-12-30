@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
 
 from agentic_rag import parsers
+from agentic_rag.config import Settings
 from agentic_rag.workspace_store import StoredChunkInput
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -164,3 +167,53 @@ def test_docs_match_docker_and_pdf_parser_capabilities() -> None:
 
     assert "RAG_STORAGE_DIR" in env_example
     assert "INSTALL_INGEST" in env_example
+
+
+def test_packaging_yaml_parser_is_a_direct_dev_dependency() -> None:
+    project = tomllib.loads(_read_repo_file("pyproject.toml"))
+    assert any(dep.lower().startswith("pyyaml") for dep in project["dependency-groups"]["dev"])
+
+
+def test_compose_loads_optional_runtime_env_without_baking_secrets() -> None:
+    app = yaml.safe_load(_read_repo_file("compose.yaml"))["services"]["app"]
+    assert app["env_file"] == [{"path": ".env", "required": False}]
+    env = app["environment"]
+    for provider in ("GEMINI", "GROQ"):
+        for suffix in ("KEY_SLOT", "FALLBACK_SLOTS", "MODEL", "BASE_URL"):
+            key = f"RAG_{provider}_{suffix}"
+            assert env[key].startswith("${" + key + ":-")
+    for key in (
+        "RAG_LLM_PROVIDER",
+        "RAG_LLM_TIMEOUT_SECONDS",
+        "RAG_CHAT_TIMEOUT_SECONDS",
+        "RAG_OPENROUTER_MODEL",
+        "RAG_OPENROUTER_BASE_URL",
+    ):
+        assert env[key].startswith("${" + key + ":-")
+
+
+@pytest.mark.parametrize("provider", ["GEMINI", "GROQ"])
+@pytest.mark.parametrize("slot", [2, 3])
+@pytest.mark.parametrize("canonical", [None, "", "canonical-sentinel"])
+def test_compose_numbered_credentials_coalesce_aliases(
+    provider, slot, canonical, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = yaml.safe_load(_read_repo_file("compose.yaml"))["services"]["app"]["environment"]
+    key = f"{provider}_API_KEY_{slot}"
+    alias = f"{provider}_API_KEY{slot}"
+    expression = env[key]
+    assert expression == "${" + key + ":-${" + alias + ":-}}"
+    # These documented Compose substitutions share POSIX shell :- semantics.
+    # Evaluate only the known, asserted expression with fictional sentinel values.
+    variables = {alias: "alternate-sentinel"}
+    if canonical is not None:
+        variables[key] = canonical
+    value = subprocess.check_output(
+        ["/bin/sh", "-c", 'printf %s "' + expression + '"'], env=variables, text=True
+    )
+    assert value == (canonical or "alternate-sentinel")
+
+    monkeypatch.setenv(key, value)
+    monkeypatch.setenv(f"RAG_{provider}_KEY_SLOT", str(slot))
+    settings = Settings(_env_file=None)
+    assert settings.selected_provider_key(provider.lower()) == (canonical or "alternate-sentinel")

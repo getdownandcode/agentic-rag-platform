@@ -249,7 +249,13 @@ def _unit_claim_parts(match: re.Match[str]) -> tuple[str, str | None] | None:
     modifier = match.groupdict().get("mod")
     if family != "day":
         modifier = None
-    return family, modifier.lower() if modifier else None
+    return family, (
+        "business"
+        if modifier and modifier.lower() == "working"
+        else modifier.lower()
+        if modifier
+        else None
+    )
 
 
 def _extract_quantity_claims(text: str) -> list[_QuantityClaim]:
@@ -416,16 +422,33 @@ def unsupported_quantity_claims(
     pool: list[_QuantityClaim] = []
     for text in [*quotes, context_text]:
         pool.extend(_extract_quantity_claims(text))
+        # Unit-bearing table headers carry meaning; an unrelated bare row value
+        # must never authorize an arbitrary duration or percentage.
+        for match in re.finditer(
+            r'["\w -]*[_ ](?P<unit>seconds?|minutes?|hours?|days?|weeks?|months?|years?|percent)'
+            r'[" ]*\s*[:=]\s*[" ]*'
+            r"(?P<number>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![\w.]|,\d)",
+            text,
+            re.I,
+        ):
+            pool.extend(_extract_quantity_claims(f"{match['number']} {match['unit']}"))
     question_claims = _extract_quantity_claims(question)
-    table_rows = [
-        _ROW_PREFIX_RE.sub("", quote)
-        for quote in quotes
-        if "|" in quote or "\t" in quote or quote.lstrip().startswith("Row ")
-    ]
-    contextual_numbers = [
-        *_decimal_numbers(context_text),
-        *(_decimal_numbers("\n".join(table_rows)) if table_rows else ()),
-    ]
+    # Only calculation results can authorize a derived rounded percentage.
+    # Plain table cells have no implicit measurement dimension.
+    contextual_numbers: list[Decimal] = []
+    try:
+        calculation = json.loads(context_text)
+    except (ValueError, TypeError):
+        calculation = None
+    calculations = calculation if isinstance(calculation, list) else [calculation]
+    for item in calculations:
+        if not isinstance(item, dict):
+            continue
+        if "result" in item:
+            contextual_numbers.extend(_decimal_numbers(str(item["result"])))
+        for group in item.get("groups") or []:
+            if isinstance(group, dict) and "result" in group:
+                contextual_numbers.extend(_decimal_numbers(str(group["result"])))
     unsupported: list[str] = []
     seen: set[str] = set()
     for claim in claims:
@@ -433,7 +456,9 @@ def unsupported_quantity_claims(
             continue
         if any(_compatible_claim(claim, other) for other in pool):
             continue
-        if any(_rounded_number_match(claim.number, value) for value in contextual_numbers):
+        if claim.family in _PERCENT_FAMILIES and any(
+            _rounded_number_match(claim.number, value) for value in contextual_numbers
+        ):
             continue
         if any(_compatible_claim(claim, other) for other in question_claims) and (
             _claim_is_negated_or_contrasted(normalized_answer, claim)
@@ -639,7 +664,14 @@ _PERMISSION_WORDS = frozenset(
 def _clauses(text: str) -> list[str]:
     cleaned = re.sub(r"\[\d+\]|\[[A-Za-z]+-\d+\]", " ", text)
     cleaned = cleaned.replace("’", "'").replace("**", " ")
-    parts = re.split(r"(?<=[.!?])\s+|[;\n]+", cleaned)
+    parts = re.split(
+        r"(?<=[.!?])\s+|[;\n]+|,?\s+(?:but|while|whereas)\s+|"
+        r",\s+and\s+(?=[A-Za-z][^.!?]{0,48}\b"
+        r"(?:is|are|was|were|will|may|can|must|shall|includes?|excludes?|covers?|"
+        r"allows?|permits?|prohibits?|forbids?|requires?|remains?)\b)",
+        cleaned,
+        flags=re.I,
+    )
     return [part.strip() for part in parts if part.strip()]
 
 
@@ -666,6 +698,17 @@ def _inclusion_objects(clause: str) -> list[set[str]]:
 
 def _exclusion_objects(clause: str) -> list[set[str]]:
     objects: list[set[str]] = []
+    # Passive exclusions have their object before the predicate, not after it.
+    passive = re.search(
+        r"(?P<subj>[A-Za-z][A-Za-z\s,-]{0,80}?)\s+(?:is|are|was|were)\s+"
+        r"(?:excluded|not\s+(?:included|covered))\b",
+        clause,
+        re.I,
+    )
+    if passive:
+        tokens = _content_tokens(passive.group("subj"))
+        if tokens:
+            objects.append(tokens)
     for match in _SOURCE_EXCLUSION_RE.finditer(clause):
         tail = clause[match.end() :]
         tail = re.split(r"[,.;:!?]", tail, maxsplit=1)[0]

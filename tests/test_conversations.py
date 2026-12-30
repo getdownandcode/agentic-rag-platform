@@ -519,3 +519,173 @@ def test_chat_persists_turns_and_hydrates_scoped_history_server_side(
             "Does it cover meals?",
             "Does that include local taxes?",
         ]
+
+
+@pytest.mark.parametrize("initial_exists", [True, False])
+@pytest.mark.parametrize("recreate", [True, False])
+def test_deleted_conversation_does_not_receive_inflight_answer(
+    tmp_path: Path, initial_exists: bool, recreate: bool
+) -> None:
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentic_rag.models import AnswerEvent
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class PausedAgent:
+        async def run(self, *args, **kwargs):
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+            return AnswerEvent(answer="Completed old turn")
+
+    cfg = _make_local_settings(tmp_path)
+    app = create_app(settings=cfg, provider=None, workspace_agent=PausedAgent())
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        ws = client.post("/api/workspaces", json={"name": "Race"}).json()["workspace"]["id"]
+        cid = "conv-paused"
+        url = f"/api/workspaces/{ws}/conversations/{cid}"
+        create_url = f"/api/workspaces/{ws}/conversations"
+        if initial_exists:
+            assert client.post(create_url, json={"conversation_id": cid}).status_code == 201
+
+        future = pool.submit(
+            _post_chat,
+            client,
+            {"workspace_id": ws, "conversation_id": cid, "question": "What is a fixture?"},
+        )
+        try:
+            assert started.wait(timeout=5)
+            # A first-turn reservation is not a visible empty conversation.
+            if not initial_exists:
+                assert client.get(url).status_code == 404
+            assert client.delete(url).status_code == 200
+            assert client.get(url).status_code == 404
+            if recreate:
+                assert (
+                    client.post(
+                        create_url, json={"conversation_id": cid, "title": "Replacement"}
+                    ).status_code
+                    == 201
+                )
+        finally:
+            release.set()
+
+        status, events = future.result(timeout=5)
+        assert status == 200
+        assert any(
+            kind == "error" and msg["message"] == "Conversation not found." for kind, msg in events
+        )
+        assert not any(kind == "answer" for kind, _ in events)
+        response = client.get(url)
+        if recreate:
+            assert response.status_code == 200
+            assert response.json()["messages"] == []
+            assert response.json()["conversation"]["title"] == "Replacement"
+        else:
+            assert response.status_code == 404
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_first_turn_does_not_leave_conversation_or_reservation(
+    tmp_path: Path, timeout: bool
+) -> None:
+    import asyncio
+
+    from agentic_rag.workspace_agent import WorkspaceInputError
+
+    class FailingAgent:
+        async def run(self, *args, **kwargs):
+            if timeout:
+                await asyncio.sleep(5)
+            raise WorkspaceInputError("Fictional input rejected")
+
+    cfg = _make_local_settings(tmp_path).model_copy(
+        update={"chat_timeout_seconds": 0.05 if timeout else 5}
+    )
+    with TestClient(
+        create_app(settings=cfg, provider=None, workspace_agent=FailingAgent())
+    ) as client:
+        ws = client.post("/api/workspaces", json={"name": "Failure"}).json()["workspace"]["id"]
+        status, events = _post_chat(
+            client, {"workspace_id": ws, "conversation_id": "conv-failed", "question": "Test?"}
+        )
+        assert status == 200
+        assert any(kind == "error" for kind, _ in events)
+        assert client.get(f"/api/workspaces/{ws}/conversations/conv-failed").status_code == 404
+        store: WorkspaceStore = client.app.state.workspace_store
+        with store._connect() as conn:
+            assert (
+                conn.execute("SELECT COUNT(*) FROM conversation_turn_reservations").fetchone()[0]
+                == 0
+            )
+
+
+def test_hosted_conversation_delete_wins_snapshot_conflict(tmp_path: Path, shared_objects) -> None:
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentic_rag.models import AnswerEvent
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class PausedAgent:
+        async def run(self, *args, **kwargs):
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+            return AnswerEvent(answer="Old hosted answer")
+
+    with (
+        TestClient(
+            create_app(
+                settings=sandbox_config(tmp_path / "chat"),
+                sandbox_objects=shared_objects,
+                provider=None,
+                workspace_agent=PausedAgent(),
+            )
+        ) as chat_client,
+        TestClient(
+            create_app(
+                settings=sandbox_config(tmp_path / "delete"),
+                sandbox_objects=shared_objects,
+                provider=None,
+            )
+        ) as delete_client,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        ws = next(
+            w["id"]
+            for w in chat_client.get("/api/workspaces").json()["workspaces"]
+            if w.get("is_sandbox")
+        )
+        cid = "conv-hosted-race"
+        url = f"/api/workspaces/{ws}/conversations/{cid}"
+        assert (
+            chat_client.post(
+                f"/api/workspaces/{ws}/conversations", json={"conversation_id": cid}
+            ).status_code
+            == 201
+        )
+        delete_client.cookies.update(chat_client.cookies)
+        future = pool.submit(
+            _post_chat,
+            chat_client,
+            {"workspace_id": ws, "conversation_id": cid, "question": "Test?"},
+        )
+        try:
+            assert started.wait(timeout=5)
+            assert delete_client.delete(url).status_code == 200
+        finally:
+            release.set()
+        status, events = future.result(timeout=5)
+        assert status == 200
+        assert any(
+            kind == "error" and "changed in another request" in msg["message"]
+            for kind, msg in events
+        )
+        assert not any(kind == "answer" for kind, _ in events)
+        assert chat_client.get(url).status_code == 404

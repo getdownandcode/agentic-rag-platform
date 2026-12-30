@@ -148,9 +148,12 @@ def clear_auth_cookie(response: Response, request: Request) -> None:
 def client_ip_hash(request: Request, salt: str | bytes) -> str:
     """Hash the client IP with an app-scoped salt so raw IPs are never stored."""
     salt_bytes = salt.encode("utf-8") if isinstance(salt, str) else salt
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if os.environ.get("VERCEL") == "1":
-        forwarded = request.headers.get("x-vercel-forwarded-for", forwarded)
+    # Ordinary forwarding headers are caller-controlled unless the ASGI server
+    # has validated its proxy peer. Uvicorn then exposes the trusted client in
+    # request.client. Vercel overwrites its dedicated platform header.
+    forwarded = (
+        request.headers.get("x-vercel-forwarded-for", "") if os.environ.get("VERCEL") == "1" else ""
+    )
     if forwarded.strip():
         raw_ip = forwarded.split(",", 1)[0].strip()
     elif request.client is not None and request.client.host:

@@ -259,7 +259,7 @@ function LibraryBody({
   };
 
   const handleConfirmDeleteConv = async (convId) => {
-    if (!onDeleteConversation) return;
+    if (!onDeleteConversation || busyConvId !== null) return;
     setBusyConvId(convId);
     try {
       await onDeleteConversation(convId);
@@ -412,7 +412,7 @@ function LibraryBody({
                               <button
                                 type="button"
                                 className="kumo-btn kumo-btn-danger-ghost kumo-btn-xs"
-                                disabled={isBusy}
+                                disabled={busyConvId !== null}
                                 onClick={() => {
                                   void handleConfirmDeleteConv(conv.id);
                                 }}
@@ -443,7 +443,7 @@ function LibraryBody({
                                 type="button"
                                 className="inline-link-btn inline-link-btn-danger"
                                 aria-label={`Delete ${conv.title}`}
-                                disabled={isBusy}
+                                disabled={busyConvId !== null}
                                 onClick={() => {
                                   setEditingConvId(null);
                                   setConfirmDeleteConvId(conv.id);

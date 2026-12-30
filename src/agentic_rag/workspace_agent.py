@@ -56,6 +56,7 @@ from agentic_rag.workspace_evidence import (
     _retrieved_sources,
     _select_best_excerpt,
     _states_precedence,
+    _substantive_units,
     _table_evidence_text,
     _validate_and_renumber,
     _wrap_untrusted,
@@ -323,7 +324,7 @@ _PLURAL_DOC_REF = (
 _PLURAL_DOC_REF_RE = re.compile(_PLURAL_DOC_REF, re.IGNORECASE)
 _DOC_REF = rf"(?P<obj>{_PLURAL_DOC_REF}|{_SINGULAR_DOC_REF})"
 _POLITE_PREFIX = r"(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
-_OVERVIEW_TRAILING = r"\s*[?.!]*"
+_OVERVIEW_TRAILING = r"(?:\s+(?:in\s+detail|briefly|concisely))?\s*[?.!]*"
 _SCOPED_OVERVIEW_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Explicit summarize requests must reference the document(s), not a narrow topic.
     re.compile(
@@ -439,6 +440,37 @@ def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
         topic = re.sub(pattern, " ", topic, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", topic).strip()
     return cleaned if extract_query_terms(cleaned) else query
+
+
+def _cited_quantity_excerpts(
+    citations: Sequence[Citation], evidence_by_id: dict[str, EvidenceItem]
+) -> list[str]:
+    """Retain units from the header of an exact cited Markdown table row.
+
+    A short quote can omit a column header (e.g. ``EU | 36``). Only the
+    unambiguously matching row supplies values; other rows never authorize a claim.
+    """
+    excerpts = [citation.excerpt for citation in citations]
+    for citation in citations:
+        evidence = evidence_by_id.get(citation.id)
+        if evidence is None or "|" not in citation.excerpt:
+            continue
+        header: list[str] = []
+        candidates: list[str] = []
+        previous: list[str] = []
+        for line in evidence.text.splitlines():
+            if "|" not in line:
+                header, previous = [], []
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                header = previous
+            elif header and len(header) == len(cells) and citation.excerpt in line:
+                candidates.append(", ".join(f"{key}={value}" for key, value in zip(header, cells)))
+            previous = cells
+        if len(candidates) == 1:
+            excerpts.append(candidates[0])
+    return excerpts
 
 
 def _cited_table_context(
@@ -1370,9 +1402,11 @@ class WorkspaceAgent:
                     selected_indices.append(idx)
                     covered_norms |= hit_matches[idx]
 
-        # A direct named overview reads ordered source passages rather than
-        # lexical snippets; headline-only evidence does not describe the document.
-        if all(h.metadata.get("retrieval_method") == "document_read" for h in hits):
+        # A direct named overview or heading-expanded read covers ordered source
+        # passages rather than lexical snippets; headline-only stubs are excluded.
+        if all(
+            h.metadata.get("retrieval_method") in {"document_read", "section_expand"} for h in hits
+        ):
             for idx, hit in enumerate(hits):
                 if (
                     idx not in selected_indices
@@ -1664,6 +1698,7 @@ class WorkspaceAgent:
         previous_question: str | None = None,
         conversation_history: Sequence[ConversationTurnContext] | None = None,
         named_table_overview: bool = False,
+        required_document_ids: set[str] | None = None,
     ) -> AnswerEvent:
         assert self.provider is not None
         blocked_docs = {
@@ -1859,9 +1894,40 @@ class WorkspaceAgent:
         )
 
         evidence_by_id = {item.id: item for item in evidence_items}
+        requested_groups: dict[str, dict[str, Any]] = {}
+        if required_document_ids:
+            for item in evidence_items:
+                if item.document_id not in required_document_ids:
+                    continue
+                group = requested_groups.setdefault(
+                    item.document_id,
+                    {
+                        "filename": _redact_instruction_text(item.filename or "Unnamed document"),
+                        "evidence_ids": [],
+                    },
+                )
+                group["evidence_ids"].append(item.id)
+        if requested_groups:
+            user_prompt += (
+                f"\n\nSelected documents ({len(requested_groups)}): "
+                + json.dumps(list(requested_groups.values()), ensure_ascii=False)
+                .replace("<", r"\u003c")
+                .replace(">", r"\u003e")
+                + " (each entry identifies one distinct document; evidence_ids identify its excerpts)."
+            )
         while True:
             feedback = ""
             system_prompt = _SYNTH_SYSTEM_PROMPT
+            if required_document_ids:
+                system_prompt += (
+                    "\nSummarize every requested document, with a verified citation for each; "
+                    "do not silently omit a document. If that is not possible, abstain explicitly. "
+                    "The evidence_id labels (doc-1, doc-2, ...) identify individual excerpts, NOT "
+                    "distinct documents; group your summary by each selected document entry "
+                    "and its evidence IDs, even when filenames match; do not number "
+                    "excerpts as 'Document 1', 'Document 2', etc. Cover the major sections "
+                    "provided for each file."
+                )
             if identifier_missing_only:
                 system_prompt += "\nNo row matched the exact requested identifier. Abstain without citations, and ask the user to check the identifier; do not substitute a different identifier."
             if blocked_units_only:
@@ -1918,7 +1984,7 @@ class WorkspaceAgent:
                         raise ValueError("A factual answer requires verified source citations")
                     claim_errors = find_claim_support_errors(
                         answer_text,
-                        (citation.excerpt for citation in valid_citations),
+                        _cited_quantity_excerpts(valid_citations, evidence_by_id),
                         question=f"{question} {previous_question}"
                         if previous_question and self._may_reference_previous(question)
                         else question,
@@ -1930,6 +1996,13 @@ class WorkspaceAgent:
                     )
                     if claim_errors:
                         claim_issue = " ".join(claim_errors)
+                        raise ValueError(claim_issue)
+                    if required_document_ids and required_document_ids - {
+                        cite.document_id for cite in valid_citations
+                    }:
+                        claim_issue = (
+                            "The overview must summarize and cite every requested document."
+                        )
                         raise ValueError(claim_issue)
                     if conflict_documents - {cite.document_id for cite in valid_citations}:
                         raise ValueError(
@@ -2370,6 +2443,14 @@ class WorkspaceAgent:
             if prior_questions
             else question
         )
+        # A stated "what about <topic>" is a useful query in its own right.
+        # Try it before importing an older subject; related subtopics still find
+        # their own evidence, while genuine topic shifts do not inherit stale hits.
+        explicit_aspect = re.fullmatch(
+            r"\s*(?:and\s+)?(?:what|how)\s+about\s+(.+?)[?!.]*", question, re.I
+        )
+        if explicit_aspect:
+            search_question = question
         result, trace = self._execute_tool(
             workspace_id=workspace_id,
             document_ids=document_ids,
@@ -2378,6 +2459,15 @@ class WorkspaceAgent:
             original_question=question,
         )
         hits, traces = list(result or []), [trace]
+        if explicit_aspect and hits:
+            terms = set(extract_query_terms(explicit_aspect[1]))
+            matched = {
+                token
+                for hit in hits
+                for token in extract_query_terms(f"{hit.text} {hit.heading_path or ''}")
+            }
+            if terms and terms <= matched:
+                return search_question, hits, traces
         if prior_questions and any(h.metadata.get("query_corrections") for h in hits):
             ready_docs = self._ready_docs_in_scope(workspace_id, document_ids)
             for pq in reversed(prior_questions):
@@ -2503,6 +2593,151 @@ class WorkspaceAgent:
         )
         return hits, traces
 
+    def _expand_heading_only_hits(
+        self,
+        question: str,
+        workspace_id: str,
+        hits: list[WorkspaceChunkHit],
+        traces: list[ToolTrace],
+    ) -> list[WorkspaceChunkHit]:
+        """Expand heading/title-only hits when a broad query names only the heading itself.
+
+        Never expand an unmatched specific factual query into unrelated body chunks
+        (for example, asking for a missing benefit against a handbook title stub).
+        """
+        if not hits or any(_substantive_units(hit) for hit in hits):
+            return hits
+
+        broad_framing = {
+            normalize_token(term)
+            for term in (
+                "tell",
+                "tells",
+                "detail",
+                "details",
+                "overview",
+                "summary",
+                "summarize",
+                "summarise",
+                "explain",
+                "describe",
+                "cover",
+                "covers",
+                "contain",
+                "contains",
+                "say",
+                "says",
+                "information",
+                "content",
+                "contents",
+                "document",
+                "file",
+                "doc",
+                "guide",
+                "manual",
+                "handbook",
+                "policy",
+                "runbook",
+            )
+        }
+        q_terms = {normalize_token(term) for term in extract_query_terms(question)}
+
+        start = time.perf_counter()
+        expanded: list[WorkspaceChunkHit] = []
+        seen_ids: set[str] = set()
+        doc_chunks_cache: dict[str, list[dict[str, Any]]] = {}
+        doc_hydrated_cache: dict[str, dict[str, WorkspaceChunkHit]] = {}
+        added_count = 0
+        total_cap = max(self.settings.max_search_limit + 3, 8)
+        opening_cap = min(self.settings.max_search_limit, 4)
+
+        for hit in hits:
+            if hit.chunk_id not in seen_ids:
+                expanded.append(hit)
+                seen_ids.add(hit.chunk_id)
+            if len(expanded) >= total_cap:
+                continue
+
+            stub_terms = {
+                normalize_token(term)
+                for term in extract_query_terms(
+                    f"{hit.text} {hit.heading_path or ''} {hit.filename}"
+                )
+            }
+            if any(term not in stub_terms and term not in broad_framing for term in q_terms):
+                continue
+
+            doc_id = hit.document_id
+            if doc_id not in doc_chunks_cache:
+                ordered = self.store.list_document_chunks(workspace_id, doc_id)
+                doc_chunks_cache[doc_id] = ordered
+                doc_hydrated_cache[doc_id] = self.store.get_chunks_by_ids(
+                    workspace_id, [chunk["id"] for chunk in ordered]
+                )
+            ordered = doc_chunks_cache[doc_id]
+            hydrated = doc_hydrated_cache[doc_id]
+            try:
+                stub_idx = next(i for i, chunk in enumerate(ordered) if chunk["id"] == hit.chunk_id)
+            except StopIteration:
+                continue
+
+            # Only a document's first chunk is eligible for broad opening
+            # expansion. A later heading cannot borrow unrelated sibling text.
+            section_path = hit.heading_path or hit.section
+            opening_title = (
+                stub_idx == 0
+                and hit.format == "txt"
+                and hit.text.strip().isupper()
+                and not hit.text.lstrip().startswith("=")
+            )
+            limit_for_stub = opening_cap if opening_title else 2
+            added_for_stub = 0
+            for chunk in ordered[stub_idx + 1 :]:
+                if added_for_stub >= limit_for_stub or len(expanded) >= total_cap:
+                    break
+                candidate = hydrated.get(chunk["id"])
+                if candidate is None or candidate.document_id != doc_id:
+                    continue
+                if not opening_title:
+                    candidate_path = candidate.heading_path or candidate.section
+                    if (
+                        not section_path
+                        or not candidate_path
+                        or (
+                            candidate_path != section_path
+                            and not candidate_path.startswith(section_path + " > ")
+                        )
+                    ):
+                        break
+                if not _substantive_units(candidate) or candidate.chunk_id in seen_ids:
+                    continue
+                expanded.append(
+                    replace(
+                        candidate,
+                        score=hit.score,
+                        metadata={
+                            **candidate.metadata,
+                            "retrieval_method": "section_expand",
+                            "expanded_from_chunk_id": hit.chunk_id,
+                        },
+                    )
+                )
+                seen_ids.add(candidate.chunk_id)
+                added_for_stub += 1
+                added_count += 1
+
+        if added_count:
+            traces.append(
+                ToolTrace(
+                    name="expand_heading_context",
+                    input={"expanded_from": added_count},
+                    status="ok",
+                    summary=f"Expanded {added_count} substantive chunk(s) from heading-only hit(s).",
+                    duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                )
+            )
+        return expanded
+
     async def _answer_document_overview(
         self,
         *,
@@ -2576,11 +2811,12 @@ class WorkspaceAgent:
         """Read bounded representative evidence across every selected ready document."""
         await self._emit(on_status, f"Reading {len(docs)} selected documents...")
         doc_count = len(docs)
-        total_budget = min(24, max(self.settings.max_search_limit, doc_count * 2))
+        total_budget = min(24, max(self.settings.max_search_limit, doc_count * 4))
         per_doc_cap = max(1, total_budget // doc_count)
         doc_chunks: dict[str, list[dict[str, Any]]] = {}
         csv_queries: list[dict[str, Any]] = []
         prose_docs: list[dict[str, Any]] = []
+        hydrated_by_doc: dict[str, dict[str, WorkspaceChunkHit]] = {}
         for doc in docs:
             doc_id = doc["id"]
             if doc["format"] == "csv":
@@ -2596,8 +2832,19 @@ class WorkspaceAgent:
                 continue
             prose_docs.append(doc)
             chunks = self.store.list_document_chunks(workspace_id, doc_id)
-            # Prefer substantive passages over standalone headings while keeping source order.
-            substantive = [chunk for chunk in chunks if len(chunk["text"].split()) >= 4]
+            hydrated_doc = self.store.get_chunks_by_ids(
+                workspace_id, [chunk["id"] for chunk in chunks]
+            )
+            hydrated_by_doc[doc_id] = hydrated_doc
+            # Skip title/heading-only stubs using the same check as citation eligibility
+            # so they never consume overview slots or hide later substantive sections.
+            substantive = [
+                chunk
+                for chunk in chunks
+                if (candidate := hydrated_doc.get(chunk["id"])) is not None
+                and candidate.document_id == doc_id
+                and _substantive_units(candidate)
+            ]
             doc_chunks[doc_id] = substantive or chunks
 
         prose_budget = max(1, total_budget - len(csv_queries)) if prose_docs else 0
@@ -2613,13 +2860,11 @@ class WorkspaceAgent:
                 break
 
         start = time.perf_counter()
-        hydrated = self.store.get_chunks_by_ids(
-            workspace_id, [chunk["id"] for _, chunk in selected]
-        )
         hits = [
             replace(hit, metadata={**hit.metadata, "retrieval_method": "document_read"})
             for doc_id, chunk in selected
-            if (hit := hydrated.get(chunk["id"])) is not None and hit.document_id == doc_id
+            if (hit := hydrated_by_doc.get(doc_id, {}).get(chunk["id"])) is not None
+            and hit.document_id == doc_id
         ]
         if prose_docs:
             traces.append(
@@ -2646,7 +2891,9 @@ class WorkspaceAgent:
         await self._emit(on_status, "Synthesizing grounded overview...")
         if self.provider is not None:
             answer = await self._synthesize_with_llm(
-                **kwargs, named_table_overview=bool(csv_queries)
+                **kwargs,
+                named_table_overview=bool(csv_queries),
+                required_document_ids={doc["id"] for doc in docs},
             )
         else:
             answer = self._synthesize_multi_doc_overview(
@@ -2805,6 +3052,7 @@ class WorkspaceAgent:
                 on_status=on_status,
             )
             traces.extend(search_traces)
+            hits = self._expand_heading_only_hits(cleaned_question, workspace_id, hits, traces)
             if self._needs_table_planning(
                 cleaned_question, workspace_id, tables, ready_docs, hits, prior_questions
             ):
@@ -2910,7 +3158,9 @@ class WorkspaceAgent:
                 on_status=on_status,
             )
             traces.extend(search_traces)
-            hits.extend(found_hits)
+            hits.extend(
+                self._expand_heading_only_hits(cleaned_question, workspace_id, found_hits, traces)
+            )
 
         await self._emit(on_status, "Synthesizing grounded answer...")
         answer = self._synthesize_deterministic(
