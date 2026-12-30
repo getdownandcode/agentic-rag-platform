@@ -34,6 +34,7 @@ from agentic_rag.models import (
 from agentic_rag.numeric_grounding import cited_table_money, has_unsupported_currency_claim
 from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_identifiers import is_identifier_column
+from agentic_rag.table_text import format_evidence_row, inline_table_text
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.table_units import UNIT_AGGREGATION_WARNING
 from agentic_rag.workspace_evidence import (
@@ -204,6 +205,11 @@ _OVERVIEW_RE = re.compile(
     re.IGNORECASE,
 )
 _FILENAME_METADATA_RE = re.compile(r"(?:q[1-4]|fy\d+|v\d+|\d{1,4})$", re.IGNORECASE)
+_NARROW_TOPIC_RE = re.compile(
+    r"\b(?:say|says|said|state|states|mention|mentions|cover|covers|contain|contains|"
+    r"discuss|discusses|include|includes)\s+(?:about|regarding)\b",
+    re.IGNORECASE,
+)
 
 
 def _named_overview_document(
@@ -220,7 +226,7 @@ def _named_overview_document(
         "tell" in qwords
         and any(SequenceMatcher(None, token, "about").ratio() >= 0.8 for token in qwords)
     )
-    if not overview or _detect_calc_ops(question):
+    if not overview or _detect_calc_ops(question) or _NARROW_TOPIC_RE.search(question):
         return None
     exact = _find_mentioned_docs(question, ready_docs)
     if exact:
@@ -240,6 +246,114 @@ def _named_overview_document(
         ):
             matches.append(doc)
     return matches[0] if len(matches) == 1 else None
+
+
+_SINGULAR_DOC_REF = (
+    r"(?:(?:this|that|the|my|the\s+selected|selected|the\s+uploaded|uploaded)\s+"
+    r"(?:document|doc|file|source|pdf|csv|spreadsheet|report|paper))"
+)
+_PLURAL_DOC_REF = (
+    r"(?:(?:(?:these|those|all|both)\s+(?:the\s+|selected\s+)?|"
+    r"(?:the|selected)\s+(?:selected\s+)?)"
+    r"(?:documents|docs|files|sources|pdfs|csvs|spreadsheets|reports|papers))"
+)
+_PLURAL_DOC_REF_RE = re.compile(_PLURAL_DOC_REF, re.IGNORECASE)
+_DOC_REF = rf"(?P<obj>{_PLURAL_DOC_REF}|{_SINGULAR_DOC_REF})"
+_POLITE_PREFIX = r"(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
+_OVERVIEW_TRAILING = r"\s*[?.!]*"
+_SCOPED_OVERVIEW_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Explicit summarize requests must reference the document(s), not a narrow topic.
+    re.compile(
+        rf"{_POLITE_PREFIX}summari[sz]e"
+        rf"(?:\s+(?:the\s+)?(?:contents?\s+of\s+)?{_DOC_REF})?{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_POLITE_PREFIX}(?:give|show|provide|get|tell)\s+(?:me\s+)?"
+        rf"(?:a\s+|an\s+|the\s+)?(?:(?:brief|short|concise|quick|general|high[- ]level)\s+)?"
+        rf"(?:summary|overview|description)"
+        rf"(?:\s+(?:of|for)\s+{_DOC_REF})?{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_POLITE_PREFIX}(?:summary|overview|description)\s+(?:of|for)\s+{_DOC_REF}"
+        rf"{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(rf"{_POLITE_PREFIX}(?:summary|overview){_OVERVIEW_TRAILING}", re.IGNORECASE),
+    re.compile(
+        rf"{_POLITE_PREFIX}(?:(?:list|give|show|provide)\s+(?:me\s+)?(?:the\s+)?|"
+        rf"what\s+(?:are|is)\s+(?:the\s+)?)?"
+        rf"(?:key|main)\s+(?:points?|takeaways?|findings|highlights)"
+        rf"(?:\s+(?:of|from|in)\s+{_DOC_REF})?{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what(?:'s|\s+is)\s+(?P<obj>{_SINGULAR_DOC_REF})\s+about{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what\s+are\s+(?P<obj>{_PLURAL_DOC_REF})\s+about{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what(?:'s|\s+is)\s+(?P<obj>{_SINGULAR_DOC_REF}){_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what\s+are\s+(?P<obj>{_PLURAL_DOC_REF}){_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what\s+does\s+(?P<obj>{_SINGULAR_DOC_REF})\s+"
+        rf"(?:cover|contain|include|discuss|say){_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what\s+do\s+(?P<obj>{_PLURAL_DOC_REF})\s+"
+        rf"(?:cover|contain|include|discuss){_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what(?:'s|\s+is|\s+are)(?:\s+there)?\s+in\s+{_DOC_REF}{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"what\s+(?:are|is)\s+the\s+(?:contents|content)\s+of\s+{_DOC_REF}"
+        rf"{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_POLITE_PREFIX}(?:describe|explain|outline)\s+{_DOC_REF}{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_POLITE_PREFIX}tell\s+me\s+about\s+{_DOC_REF}{_OVERVIEW_TRAILING}",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _scoped_overview_scope(question: str) -> str | None:
+    """Classify an explicit deictic/scoped document overview request.
+
+    Returns ``"singular"`` or ``"plural"`` when the question refers to the
+    selected document(s) deictically, ``"any"`` for a scope-neutral overview
+    request, and ``None`` for factual, calculation, comparison or narrow-topic
+    questions that must use normal retrieval.
+    """
+    cleaned = re.sub(r"\s+", " ", question.strip())
+    if not cleaned or _detect_calc_ops(cleaned) or _COMPARISON_TERMS_RE.search(cleaned):
+        return None
+    for pattern in _SCOPED_OVERVIEW_PATTERNS:
+        match = pattern.fullmatch(cleaned)
+        if match is None:
+            continue
+        doc_ref = match.groupdict().get("obj")
+        if not doc_ref:
+            return "any"
+        return "plural" if _PLURAL_DOC_REF_RE.fullmatch(doc_ref) else "singular"
+    return None
 
 
 def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
@@ -1305,6 +1419,116 @@ class WorkspaceAgent:
             tools=traces,
         )
 
+    def _synthesize_multi_doc_overview(
+        self,
+        *,
+        question: str,
+        workspace_id: str,
+        docs: Sequence[dict[str, Any]],
+        hits: list[WorkspaceChunkHit],
+        row_queries: list[dict[str, Any]],
+        traces: list[ToolTrace],
+    ) -> AnswerEvent:
+        """Deterministically summarize representative evidence from each selected document."""
+        hits = [hit for hit in hits if not hit.metadata.get("semantic_rescue")]
+        citations: list[Citation] = []
+        bullet_lines: list[str] = []
+        for doc in docs:
+            doc_id = doc["id"]
+            if doc["format"] == "csv":
+                query = next(
+                    (item for item in row_queries if item.get("document_id") == doc_id),
+                    None,
+                )
+                if query is None:
+                    continue
+                ev = self._make_table_evidence(
+                    workspace_id, query, len(citations) + 1, is_calc=False
+                )
+                columns = ", ".join(inline_table_text(column) for column in query["columns"])
+                excerpt = (
+                    f"Columns: {columns}. Total rows: {query['total_rows']}. "
+                    f"Showing {query['returned_rows']} representative row(s)."
+                )
+                sample_rows = query.get("rows", [])[:2]
+                if sample_rows:
+                    sample = "; ".join(
+                        format_evidence_row(row["row_number"], row["values"]) for row in sample_rows
+                    )
+                    excerpt = f"{excerpt} {sample}."
+                cite_num = len(citations) + 1
+                citations.append(
+                    Citation(
+                        id=str(cite_num),
+                        kind="table",
+                        title=ev.title,
+                        excerpt=excerpt,
+                        url=ev.url,
+                        document_id=ev.document_id,
+                        filename=ev.filename,
+                        location=ev.location,
+                        row_start=ev.row_start,
+                        row_end=ev.row_end,
+                        format="csv",
+                    )
+                )
+                loc_suffix = (
+                    f" ({ev.location})" if ev.location and ev.location != ev.filename else ""
+                )
+                bullet_lines.append(f"- **{ev.filename}**{loc_suffix}: {excerpt} [{cite_num}]")
+                continue
+            doc_hits = [hit for hit in hits if hit.document_id == doc_id]
+            eligible = _eligible_evidence_hits(question, doc_hits)
+            substantive = [hit for hit in eligible if len(hit.text.split()) >= 6] or eligible
+            for hit in substantive[:2]:
+                ev = self._make_doc_evidence(hit, len(citations) + 1)
+                excerpt = _select_best_excerpt(question, hit.text)
+                if not excerpt or excerpt not in ev.text:
+                    excerpt = ev.text[:300].strip()
+                cite_num = len(citations) + 1
+                citations.append(
+                    Citation(
+                        id=str(cite_num),
+                        kind=ev.kind,
+                        title=ev.title,
+                        excerpt=excerpt,
+                        url=ev.url,
+                        page=ev.page,
+                        document_id=ev.document_id,
+                        filename=ev.filename,
+                        section=ev.section,
+                        location=ev.location,
+                        row_start=ev.row_start,
+                        row_end=ev.row_end,
+                        format=ev.format,
+                    )
+                )
+                loc_suffix = (
+                    f" ({ev.location})" if ev.location and ev.location != ev.filename else ""
+                )
+                bullet_lines.append(f"- **{ev.filename}**{loc_suffix}: {excerpt} [{cite_num}]")
+        if not citations:
+            return AnswerEvent(
+                answer=(
+                    "I could not find relevant evidence in the selected workspace documents "
+                    "to answer this question. Try broadening your selection or rephrasing."
+                ),
+                citations=[],
+                tools=traces,
+                abstained=True,
+            )
+        distinct_files = list(dict.fromkeys(c.filename for c in citations if c.filename))
+        intro = (
+            f"Based on {len(distinct_files)} selected documents:"
+            if len(distinct_files) > 1
+            else f"Based on **{distinct_files[0]}**:"
+        )
+        return AnswerEvent(
+            answer="\n".join([intro, "", "\n".join(bullet_lines)]),
+            citations=citations,
+            tools=traces,
+        )
+
     async def _synthesize_with_llm(
         self,
         *,
@@ -2078,6 +2302,102 @@ class WorkspaceAgent:
         answer.retrieved_sources = _retrieved_sources(hits)
         return answer
 
+    async def _answer_documents_overview(
+        self,
+        *,
+        question: str,
+        workspace_id: str,
+        docs: Sequence[dict[str, Any]],
+        traces: list[ToolTrace],
+        on_status: StatusCallback | None,
+    ) -> AnswerEvent:
+        """Read bounded representative evidence across every selected ready document."""
+        await self._emit(on_status, f"Reading {len(docs)} selected documents...")
+        doc_count = len(docs)
+        total_budget = min(24, max(self.settings.max_search_limit, doc_count * 2))
+        per_doc_cap = max(1, total_budget // doc_count)
+        doc_chunks: dict[str, list[dict[str, Any]]] = {}
+        csv_queries: list[dict[str, Any]] = []
+        prose_docs: list[dict[str, Any]] = []
+        for doc in docs:
+            doc_id = doc["id"]
+            if doc["format"] == "csv":
+                rows, trace = self._execute_tool(
+                    workspace_id=workspace_id,
+                    document_ids=[doc_id],
+                    action="query_table_rows",
+                    args={"document_id": doc_id, "limit": 5},
+                )
+                traces.append(trace)
+                if rows is not None:
+                    csv_queries.append(rows)
+                continue
+            prose_docs.append(doc)
+            chunks = self.store.list_document_chunks(workspace_id, doc_id)
+            # Prefer substantive passages over standalone headings while keeping source order.
+            substantive = [chunk for chunk in chunks if len(chunk["text"].split()) >= 4]
+            doc_chunks[doc_id] = substantive or chunks
+
+        prose_budget = max(1, total_budget - len(csv_queries)) if prose_docs else 0
+        selected: list[tuple[str, dict[str, Any]]] = []
+        for round_idx in range(per_doc_cap):
+            for doc in prose_docs:
+                if len(selected) >= prose_budget:
+                    break
+                chunks = doc_chunks.get(doc["id"], [])
+                if round_idx < len(chunks):
+                    selected.append((doc["id"], chunks[round_idx]))
+            if len(selected) >= prose_budget:
+                break
+
+        start = time.perf_counter()
+        hydrated = self.store.get_chunks_by_ids(
+            workspace_id, [chunk["id"] for _, chunk in selected]
+        )
+        hits = [
+            replace(hit, metadata={**hit.metadata, "retrieval_method": "document_read"})
+            for doc_id, chunk in selected
+            if (hit := hydrated.get(chunk["id"])) is not None and hit.document_id == doc_id
+        ]
+        if prose_docs:
+            traces.append(
+                ToolTrace(
+                    name="read_document_overview",
+                    input={"document_ids": [doc["id"] for doc in prose_docs]},
+                    status="ok" if hits else "empty",
+                    summary=(
+                        f"Read {len(hits)} representative chunk(s) across "
+                        f"{len({hit.document_id for hit in hits})} document(s)."
+                    ),
+                    duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                )
+            )
+
+        kwargs = dict(
+            question=question,
+            workspace_id=workspace_id,
+            hits=hits,
+            calcs=[],
+            row_queries=csv_queries,
+            traces=traces,
+        )
+        await self._emit(on_status, "Synthesizing grounded overview...")
+        if self.provider is not None:
+            answer = await self._synthesize_with_llm(
+                **kwargs, named_table_overview=bool(csv_queries)
+            )
+        else:
+            answer = self._synthesize_multi_doc_overview(
+                question=question,
+                workspace_id=workspace_id,
+                docs=docs,
+                hits=hits,
+                row_queries=csv_queries,
+                traces=traces,
+            )
+        answer.retrieved_sources = _retrieved_sources(hits)
+        return answer
+
     async def run(
         self,
         question: str,
@@ -2141,6 +2461,37 @@ class WorkspaceAgent:
                 question=cleaned_question,
                 workspace_id=workspace_id,
                 doc=overview_doc,
+                traces=traces,
+                on_status=on_status,
+            )
+        overview_scope = _scoped_overview_scope(cleaned_question)
+        if overview_scope is not None:
+            if len(ready_docs) == 1:
+                return await self._answer_document_overview(
+                    question=cleaned_question,
+                    workspace_id=workspace_id,
+                    doc=ready_docs[0],
+                    traces=traces,
+                    on_status=on_status,
+                )
+            if overview_scope == "singular":
+                filenames = ", ".join(str(doc["filename"]) for doc in ready_docs)
+                message = (
+                    "Multiple documents are selected. Which document would you like "
+                    f"an overview of? Selected documents: {filenames}."
+                )
+                if self.provider is not None:
+                    raise WorkspaceInputError(message)
+                return AnswerEvent(
+                    answer=message,
+                    citations=[],
+                    tools=traces,
+                    abstained=True,
+                )
+            return await self._answer_documents_overview(
+                question=cleaned_question,
+                workspace_id=workspace_id,
+                docs=ready_docs,
                 traces=traces,
                 on_status=on_status,
             )
