@@ -859,6 +859,55 @@ def _detect_contradictions(
     return results
 
 
+_GOVERNING_TERMS_FOLLOWUP_RE = re.compile(
+    r"^which\s+(?:terms?|rules?|policy|policies|provisions?)\s+"
+    r"(?:govern|apply\s+to)\s+(?P<subject>[^.!?]+)[?!.]*$",
+    re.IGNORECASE,
+)
+
+
+def _focus_explicit_comparison(
+    question: str, hits: list[WorkspaceChunkHit]
+) -> list[WorkspaceChunkHit]:
+    """Keep explicit comparison evidence focused on its requested subject.
+
+    A follow-up asking which rules govern an already named subject resolves
+    the comparison; it does not separately request every term of its contract.
+    Only prune when conflicting sources cover every concrete comparison term.
+    Independent questions, uncertain scope, and broad overviews keep all hits.
+    """
+    focus = _evidence_focus_question(question)
+    followup = _QUESTION_BOUNDARY_RE.search(focus)
+    if followup:
+        tail = _GOVERNING_TERMS_FOLLOWUP_RE.fullmatch(focus[followup.end() :])
+        if not tail:
+            return hits
+        head = focus[: followup.start()]
+        # Any new named subject/property means the question may be multi-topic.
+        if not set(extract_query_terms(tail["subject"])) <= set(extract_query_terms(head)):
+            return hits
+        focus = head
+    if not _CONTRAST_REQUEST_RE.search(focus):
+        return hits
+
+    conflicts = _detect_contradictions(focus, hits)
+    if not any(_explicit_precedence(conflict) for conflict in conflicts):
+        return hits
+    paired = {
+        claim.evidence_index
+        for conflict in conflicts
+        for claim in (conflict.claim_a, conflict.claim_b)
+    }
+    terms = {normalize_token(term) for term in extract_query_terms(focus)}
+    covered = set().union(*(_body_query_matches(terms, hits[idx]) for idx in paired))
+    if terms - covered:
+        return hits
+    anchors = {term for conflict in conflicts for term in conflict.shared_terms}
+    return [
+        hit for idx, hit in enumerate(hits) if idx in paired or _body_query_matches(anchors, hit)
+    ]
+
+
 def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
     header = ["Row", *(inline_table_text(column).replace("|", "\\|") for column in columns)]
     lines = [

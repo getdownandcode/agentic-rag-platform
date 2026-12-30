@@ -513,6 +513,34 @@ def _detect_table_intents(
     )
 
 
+def _authoritative_table_intent(
+    question: str, intents: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Choose only one unambiguous checked extremum or exact row projection."""
+    if len(intents) != 1:
+        return None
+    intent = intents[0]
+    if (
+        intent["tool"] == "calculate_from_table"
+        and intent.get("operation") in {"min", "max"}
+        and not intent.get("group_by")
+        and not intent.get("group_column")
+    ):
+        return intent
+    if (
+        intent["tool"] == "query_table_rows"
+        and intent.get("filters")
+        and _ROW_PROJECTION_RE.search(question)
+        and not re.search(
+            r"\b(?:substring|starts? with|begins? with|ends? with|partial|prefix|suffix|contains?)\b",
+            question,
+            re.I,
+        )
+    ):
+        return intent
+    return None
+
+
 def _detect_table_intent(
     question: str,
     tables: Sequence[dict[str, Any]],

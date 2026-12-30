@@ -707,3 +707,111 @@ def test_as_of_request_date_is_context_never_an_uncited_cutoff(
     else:
         assert len(provider.prompts) == 2
         assert not any(tag == "answer" for tag, _ in result)
+
+
+ESCALATION_QUESTION = (
+    "Compare standard and Enterprise initial escalation targets for Severity 1 outages. "
+    "Which terms govern Enterprise?"
+)
+STANDARD_ESCALATION = (
+    "Severity 1 (complete production outage): initial escalation response within 2 hours."
+)
+ENTERPRISE_ESCALATION = (
+    "For Enterprise contracts, Severity 1 complete production outages receive an initial "
+    "escalation response within 30 minutes (overriding the standard 2 hours target)."
+)
+UNRELATED_SUBSCRIPTION = (
+    "Enterprise Plan: $180 per seat per month, minimum 100 seats, annual contract.\n"
+    "All annual contracts automatically renew for 12-month terms unless the customer\n"
+    "provides 45 days written cancellation notice before the renewal date."
+)
+
+
+def escalation_draft(prompt, *, include_unrelated=True):
+    items = evidence(prompt)
+    preferred = next(i["evidence_id"] for i in items if ENTERPRISE_ESCALATION in i["text"])
+    standard = next(i["evidence_id"] for i in items if STANDARD_ESCALATION in i["text"])
+    # Replay the observed production draft, with dynamic evidence IDs.
+    answer = (
+        f"The standard initial escalation target for Severity 1 complete production outages is within 2 hours [{standard}]. "
+        f"For Enterprise contracts, the initial escalation response target is within 30 minutes [{preferred}]. "
+        f"The 30-minute Enterprise response target explicitly overrides the standard 2 hours target [{preferred}], "
+        f'as stated: "{ENTERPRISE_ESCALATION}" [{preferred}].'
+    )
+    citations = [
+        {"evidence_id": standard, "quote": STANDARD_ESCALATION},
+        {"evidence_id": preferred, "quote": ENTERPRISE_ESCALATION},
+    ]
+    if include_unrelated:
+        unrelated = next(
+            (i["evidence_id"] for i in items if "$180" in i["text"]),
+            "doc-3",
+        )
+        answer += (
+            " Enterprise plans are governed by the terms: $180 per seat per month, minimum 100 seats, "
+            "annual contract, and all annual contracts automatically renew for 12-month terms unless "
+            f"the customer provides 45 days written cancellation notice before the renewal date [{unrelated}]."
+        )
+        citations.append({"evidence_id": unrelated, "quote": UNRELATED_SUBSCRIPTION})
+    return {"answer": answer, "citations": citations, "abstained": False}
+
+
+def test_escalation_comparison_rejects_unrelated_subscription_terms(tmp_path, monkeypatch):
+    calls = []
+
+    def model_response(prompt):
+        calls.append(prompt)
+        return escalation_draft(prompt, include_unrelated=len(calls) == 1)
+
+    client, _ = make_client(tmp_path, monkeypatch, model_response)
+    with client:
+        result = ask(client, ESCALATION_QUESTION, CANCELLATION_DOCS)
+    assert result[-1][0] == "answer"
+    assert len(calls) == 2
+    assert "45 days" not in result[-1][1]["answer"]
+    assert len(result[-1][1]["citations"]) == 2
+    assert all("$180" not in i["text"] for i in evidence(calls[0]))
+    assert any(
+        source.get("section") == "1. Subscription Plans"
+        for source in result[-1][1]["retrieved_sources"]
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Compare standard and Enterprise initial escalation targets for Severity 1 outages. "
+        "What is the Enterprise Plan subscription price per seat each month?",
+        "Compare standard and Enterprise initial escalation targets for Severity 1 outages "
+        "and tell me the Enterprise Plan subscription price per seat each month.",
+    ],
+)
+def test_comparison_retains_evidence_for_an_independent_requested_topic(
+    tmp_path, monkeypatch, question
+):
+    def model_response(prompt):
+        draft = escalation_draft(prompt, include_unrelated=False)
+        price = next(i["evidence_id"] for i in evidence(prompt) if PRICE_QUOTE in i["text"])
+        draft["answer"] += f" Enterprise also costs $180 per seat per month [{price}]."
+        draft["citations"].append({"evidence_id": price, "quote": PRICE_QUOTE})
+        return draft
+
+    client, provider = make_client(tmp_path, monkeypatch, model_response)
+    with client:
+        result = ask(client, question, CANCELLATION_DOCS)
+    assert result[-1][0] == "answer"
+    assert "$180 per seat per month" in result[-1][1]["answer"]
+    assert len(provider.prompts) == 1
+    assert len(result[-1][1]["citations"]) == 3
+
+
+def test_broad_plan_overview_can_cite_subscription_price(tmp_path, monkeypatch):
+    client, _ = make_client(
+        tmp_path,
+        monkeypatch,
+        lambda p: price_draft(p, "Enterprise costs $180 per seat [SOURCE_ID]."),
+    )
+    with client:
+        result = ask(client, "Describe the Enterprise Plan.", CANCELLATION_DOCS)
+    assert result[-1][0] == "answer"
+    assert "$180 per seat" in result[-1][1]["answer"]

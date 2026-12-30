@@ -289,3 +289,148 @@ def test_explicit_substring_filter_is_not_narrowed_to_exact_category(tmp_path):
         ]["op"]
         == "contains"
     )
+
+
+def test_explicit_extremum_survives_model_only_querying_rows(tmp_path, shared_objects):
+    def answer(items):
+        calc = next((i for i in items if i["kind"] == "calculation"), None)
+        item = calc or next(i for i in items if i["kind"] == "table")
+        return {
+            "answer": f"postgres-primary costs $3100.00 [{item['evidence_id']}].",
+            "citations": [{"evidence_id": item["evidence_id"], "quote": quote_row(item, 4)}],
+            "abstained": False,
+        }
+
+    provider = ScriptedTableProvider(
+        [
+            {"action": "query_table_rows", "document_id": DOC},
+            {
+                "action": "query_table_rows",
+                "document_id": DOC,
+                "filters": [{"column": "region", "op": "eq", "value": "us-east"}],
+            },
+        ],
+        answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as c:
+        result = result_event(
+            c, "Which service has the largest monthly cost and how much does it cost?"
+        )
+    assert any(
+        t["name"] == "calculate_from_table"
+        and t["status"] == "ok"
+        and t["input"]["operation"] == "max"
+        and t["input"]["column"] == "monthly_cost_usd"
+        for t in result["tools"]
+    )
+    assert len(result["tools"]) <= 6
+    assert all(c["row_start"] == c["row_end"] == 4 for c in result["citations"])
+    assert "$3100.00" in result["answer"]
+
+
+def test_explicit_row_projection_reconciles_planner_filter_and_displays_checked_fields(
+    tmp_path, shared_objects
+):
+    def answer(items):
+        row = next(i for i in items if i["evidence_id"].startswith("tbl-"))
+        return {
+            "answer": f"postgres-primary is in US-EAST, costs $3100.00 and has a node count of 2 [{row['evidence_id']}].",
+            "citations": [{"evidence_id": row["evidence_id"], "quote": quote_row(row, 4)}],
+            "abstained": False,
+        }
+
+    provider = ScriptedTableProvider(
+        [
+            {
+                "action": "query_table_rows",
+                "document_id": DOC,
+                "filters": [{"column": "service", "op": "contains", "value": "postgres-primary"}],
+            }
+        ],
+        answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as c:
+        result = result_event(
+            c,
+            "Show the postgres-primary row with service, region, monthly_cost_usd and node count.",
+        )
+    assert any(
+        t["name"] == "query_table_rows"
+        and t["input"]["filters"]
+        == [{"column": "service", "op": "eq", "value": "postgres-primary"}]
+        for t in result["tools"]
+    )
+    assert "| 2 |" in result["answer"] and "US-EAST" in result["answer"]
+    assert all(c["row_start"] == c["row_end"] == 4 for c in result["citations"])
+
+
+def test_contextual_search_reserves_total_authoritative_tool_budget(tmp_path, shared_objects):
+    def answer(items):
+        calc = next(i for i in items if i["kind"] == "calculation")
+        return {
+            "answer": f"postgres-primary costs $3100.00 [{calc['evidence_id']}].",
+            "citations": [{"evidence_id": calc["evidence_id"], "quote": quote_row(calc, 4)}],
+            "abstained": False,
+        }
+
+    provider = ScriptedTableProvider(
+        [{"action": "query_table_rows", "document_id": DOC, "limit": n} for n in range(1, 5)],
+        answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as client:
+        response = client.post(
+            "/api/chat",
+            json={
+                "workspace_id": "sample",
+                "document_ids": [DOC],
+                "question": "Which service has the largest monthly cost and how much does it cost?",
+                "previous_context": {
+                    "workspace_id": "sample",
+                    "document_ids": [DOC],
+                    "question": "What regions are listed?",
+                },
+            },
+        )
+    assert "event: answer" in response.text
+    result = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ][-1]
+    assert sum(t["name"] == "search_documents" for t in result["tools"]) == 2
+    assert len(result["tools"]) <= 6
+    assert any(t["name"] == "calculate_from_table" and t["status"] == "ok" for t in result["tools"])
+
+
+def test_multirow_projection_citation_covers_all_verified_display_rows(tmp_path, shared_objects):
+    def answer(items):
+        item = next(i for i in items if i["evidence_id"].startswith("tbl-"))
+        return {
+            "answer": f"The us-east rows include compute-api [{item['evidence_id']}].",
+            "citations": [{"evidence_id": item["evidence_id"], "quote": quote_row(item, 2)}],
+            "abstained": False,
+        }
+
+    provider = ScriptedTableProvider(
+        [
+            {
+                "action": "query_table_rows",
+                "document_id": DOC,
+                "filters": [{"column": "region", "op": "eq", "value": "us-east"}],
+            }
+        ],
+        answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as c:
+        result = result_event(
+            c, "Show the us-east rows with service, region, monthly_cost_usd and node count."
+        )
+    assert "Matched rows" in result["answer"]
+    assert any(c["row_start"] == 2 and c["row_end"] == 2 for c in result["citations"])
+    assert any(c["row_start"] == 2 and c["row_end"] > 2 for c in result["citations"])

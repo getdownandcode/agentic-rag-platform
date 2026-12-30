@@ -45,6 +45,7 @@ from agentic_rag.workspace_evidence import (
     _expand_reused_document_excerpts,
     _explicit_precedence,
     _explicit_unit_table_summary,
+    _focus_explicit_comparison,
     _format_hit_location,
     _format_markdown_table,
     _quantity_mentioned,
@@ -66,10 +67,12 @@ from agentic_rag.workspace_retrieval import (
 )
 from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
 from agentic_rag.workspace_table_intents import (
+    _authoritative_table_intent,
     _count_has_record_target,
     _detect_calc_ops,
     _detect_table_intent,
     _detect_table_intents,
+    _match_columns_in_question,
     _normalize_col_text,
     _pick_best_table_for_question,
 )
@@ -139,6 +142,9 @@ _SYNTH_SYSTEM_PROMPT = (
     "'doc-1 and doc-2').\n"
     "Answer every independently requested part; cite its supporting evidence and explicitly "
     "identify any part not supported by the available sources. "
+    "In a comparison, a question about which terms govern an already named party means which "
+    "of the compared terms governs that party, not every unrelated clause in their agreement. "
+    "Do not volunteer unrelated facts even when other retrieved sources contain them. "
     "Answer directly and concisely, with only inline citation markers after supported claims. "
     "Do not append any separate Sources, References, bibliography, evidence list or quote dump "
     "to the answer. The interface displays source details separately from the citations field. "
@@ -724,6 +730,7 @@ class WorkspaceAgent:
         tables: list[dict[str, Any]],
         on_status: StatusCallback | None,
         previous_question: str | None = None,
+        prior_tool_calls: int = 0,
     ) -> tuple[
         list[WorkspaceChunkHit], list[dict[str, Any]], list[dict[str, Any]], list[ToolTrace]
     ]:
@@ -739,7 +746,15 @@ class WorkspaceAgent:
 
         # Leave room for deterministic reconciliation if the planner skips a
         # clear grouped comparison entirely; do not exceed the normal step budget.
-        planner_steps = max(0, self.settings.max_steps - len(group_intents))
+        required = _authoritative_table_intent(question, explicit_intents)
+        reserved = len(group_intents) + int(required is not None)
+        planner_steps = max(
+            0,
+            min(
+                self.settings.max_steps - reserved,
+                self.settings.max_tool_calls - prior_tool_calls - reserved,
+            ),
+        )
         for _ in range(planner_steps):
             if len(traces) >= self.settings.max_tool_calls:
                 break
@@ -1319,7 +1334,12 @@ class WorkspaceAgent:
                 for f in item.get("filters", [])
             )
         }
-        scoped_docs = blocked_docs | identifier_docs
+        verified_table_docs = {
+            item["document_id"]
+            for item in [*calcs, *row_queries]
+            if item.get("authoritative_intent")
+        }
+        scoped_docs = blocked_docs | identifier_docs | verified_table_docs
         if scoped_docs:
             hits = [hit for hit in hits if hit.document_id not in scoped_docs]
         identifier_missing_only = (
@@ -1345,6 +1365,8 @@ class WorkspaceAgent:
             # The deterministic tool has already established why no total is safe.
             hits = []
         hits = _eligible_evidence_hits(question, hits)
+        if not (previous_question or calcs or row_queries or named_table_overview):
+            hits = _focus_explicit_comparison(question, hits)
         evidence_items: list[EvidenceItem] = []
         for idx, calc in enumerate(calcs, start=1):
             evidence_items.append(self._make_table_evidence(workspace_id, calc, idx, is_calc=True))
@@ -1673,6 +1695,73 @@ class WorkspaceAgent:
             elif not marker_present:
                 answer_text = f"{answer_text} [{cite_num}]".strip()
 
+        for index, query in enumerate(row_queries, start=1):
+            if query.get("authoritative_intent") != "projection" or not query["rows"]:
+                continue
+            # Display only the explicitly requested columns, from the actual
+            # filtered table rows. The preceding natural-language answer is LLM-generated.
+            requested_columns = {
+                col
+                for score, col in _match_columns_in_question(question, query["columns"])
+                if score >= 60
+            }
+            # The field label "node count" (or "number of nodes") is a
+            # projection of the numeric `nodes` column, not a record count.
+            for column in query["columns"]:
+                label = _normalize_col_text(column)
+                if label.endswith("s") and not label.endswith(("ss", "us", "is")):
+                    singular = re.escape(label[:-1])
+                    if re.search(
+                        rf"\b(?:{singular}\s+count|number\s+of\s+{singular}s?)\b", question, re.I
+                    ):
+                        requested_columns.add(column)
+            columns = [col for col in query["columns"] if col in requested_columns]
+            if not columns:
+                continue
+            rows = [
+                {
+                    "row_number": row["row_number"],
+                    "values": {
+                        col: _redact_instruction_text(str(row["values"].get(col, "")))
+                        for col in columns
+                    },
+                }
+                for row in query["rows"]
+            ]
+            table = _format_markdown_table(columns, rows)
+            if table in answer_text:
+                continue
+            ev_id = f"tbl-{index}"
+            ev = evidence_by_id[ev_id]
+            cite_num = next(
+                (
+                    i
+                    for i, cite in enumerate(valid_citations, start=1)
+                    if cite.id == ev_id
+                    and cite.row_start == ev.row_start
+                    and cite.row_end == ev.row_end
+                ),
+                None,
+            )
+            if cite_num is None:
+                valid_citations.append(
+                    Citation(
+                        id=ev_id,
+                        kind="table",
+                        title=ev.title,
+                        excerpt=f"Matched rows: {query['matched_rows']}",
+                        url=ev.url,
+                        document_id=ev.document_id,
+                        filename=ev.filename,
+                        location=ev.location,
+                        row_start=ev.row_start,
+                        row_end=ev.row_end,
+                        format="csv",
+                    )
+                )
+                cite_num = len(valid_citations)
+            answer_text += f"\n\n**Matched rows** [{cite_num}]:\n{table}"
+
         for idx, citation in enumerate(valid_citations, start=1):
             citation.id = str(idx)
 
@@ -1698,6 +1787,75 @@ class WorkspaceAgent:
             )
             or len(extract_query_terms(question)) <= 3
         )
+
+    def _reconcile_authoritative_table(
+        self,
+        question: str,
+        workspace_id: str,
+        document_ids: Sequence[str] | None,
+        tables: list[dict[str, Any]],
+        calcs: list[dict[str, Any]],
+        row_queries: list[dict[str, Any]],
+        traces: list[ToolTrace],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        intent = _authoritative_table_intent(
+            question, _detect_table_intents(question, tables, self.store, workspace_id)
+        )
+        if intent is None:
+            return calcs, row_queries
+        action = intent["tool"]
+        doc_id = intent["document_id"]
+        is_calc = action == "calculate_from_table"
+        expected = calcs if is_calc else row_queries
+        match = next(
+            (
+                item
+                for item in expected
+                if item["document_id"] == doc_id
+                and (item.get("filters") or []) == (intent.get("filters") or [])
+                and (
+                    item.get("operation") == intent.get("operation")
+                    and item.get("column") == intent.get("column")
+                    and not item.get("group_by")
+                    if is_calc
+                    else item["returned_rows"] >= min(item["matched_rows"], intent.get("limit", 25))
+                )
+            ),
+            None,
+        )
+        if match is None:
+            if len(traces) >= self.settings.max_tool_calls:
+                raise WorkspaceInputError(
+                    "The requested table result could not be checked within the tool budget. Try a simpler question."
+                )
+            match, trace = self._execute_tool(
+                workspace_id=workspace_id,
+                document_ids=document_ids,
+                action=action,
+                args={k: v for k, v in intent.items() if k != "tool"},
+            )
+            traces.append(trace)
+        if match is None:
+            return calcs, row_queries
+        if is_calc:
+            match["authoritative_intent"] = "extremum"
+            ev = self._make_table_evidence(workspace_id, match, 1, is_calc=True)
+            _, winners, _, _, _, _, _ = self._resolve_calc_display(workspace_id, match, ev)
+            winning_rows = {row["row_number"] for row in winners}
+            # Retain an existing exact winning-row query, but never unfiltered rows
+            # as substitute evidence for the checked extremum.
+            row_queries = [
+                rq
+                for rq in row_queries
+                if rq["document_id"] != doc_id
+                or (rq["rows"] and all(row["row_number"] in winning_rows for row in rq["rows"]))
+            ]
+            calcs = [calc for calc in calcs if calc["document_id"] != doc_id] + [match]
+        else:
+            match["authoritative_intent"] = "projection"
+            row_queries = [rq for rq in row_queries if rq["document_id"] != doc_id] + [match]
+            calcs = [calc for calc in calcs if calc["document_id"] != doc_id]
+        return calcs, row_queries
 
     def _enforce_requested_units(
         self,
@@ -2009,6 +2167,7 @@ class WorkspaceAgent:
                     document_ids=document_ids,
                     tables=tables,
                     on_status=on_status,
+                    prior_tool_calls=len(traces),
                 )
                 seen = {hit.chunk_id for hit in hits}
                 hits.extend(hit for hit in llm_hits if hit.chunk_id not in seen)
@@ -2021,7 +2180,7 @@ class WorkspaceAgent:
                     intent = _detect_table_intent(
                         cleaned_question, tables, self.store, workspace_id
                     )
-                    if intent is not None:
+                    if intent is not None and len(traces) < self.settings.max_tool_calls:
                         action = intent.pop("tool")
                         res, tr = self._execute_tool(
                             workspace_id=workspace_id,
@@ -2036,6 +2195,9 @@ class WorkspaceAgent:
                             else:
                                 row_queries.append(res)
 
+            calcs, row_queries = self._reconcile_authoritative_table(
+                cleaned_question, workspace_id, document_ids, tables, calcs, row_queries, traces
+            )
             calcs, row_queries = self._enforce_requested_units(
                 question=cleaned_question,
                 workspace_id=workspace_id,
