@@ -1158,15 +1158,13 @@ export default function App() {
             tools,
           }) => {
             const resolvedConvId = responseConversationId || conversationId;
-            if (resolvedConvId) {
+            if (resolvedConvId && isCurrent()) {
               conversationIdsRef.current[targetWorkspaceId] = resolvedConvId;
-              if (mountedRef.current) {
-                setActiveConversationIdByWorkspace((prev) => ({
-                  ...prev,
-                  [targetWorkspaceId]: resolvedConvId,
-                }));
-                writeActiveConversationId(getBrowserStorage(), targetWorkspaceId, resolvedConvId);
-              }
+              setActiveConversationIdByWorkspace((prev) => ({
+                ...prev,
+                [targetWorkspaceId]: resolvedConvId,
+              }));
+              writeActiveConversationId(getBrowserStorage(), targetWorkspaceId, resolvedConvId);
             }
             if (answerMode !== 'extractive' && matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
                 && citations.length > 0 && isCurrent()) {
@@ -1202,6 +1200,7 @@ export default function App() {
                   documentIds: requestDocIds,
                   citations,
                   tools,
+                  setActive: isCurrent(),
                 },
               );
               writeSampleConversationState(getBrowserStorage(), nextSample);

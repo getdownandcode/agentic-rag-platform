@@ -163,4 +163,17 @@ test('sample conversation storage round-trips, renames, deletes, and handles cor
   assert.equal(afterDelete.conversations.length, 0);
   assert.equal(afterDelete.activeId, '');
   assert.equal(deriveConversationTitle('   '), 'New chat');
+
+  // setActive: false preserves current activeId when a background turn finishes
+  const seeded = upsertSampleConversationTurn(
+    { conversations: [], messagesById: {}, activeId: '' },
+    { conversationId: 'conv-current', question: 'Q1?', answer: 'A1.' },
+  );
+  const background = upsertSampleConversationTurn(seeded, {
+    conversationId: 'conv-other',
+    question: 'Q2?',
+    answer: 'A2.',
+    setActive: false,
+  });
+  assert.equal(background.activeId, 'conv-current');
 });

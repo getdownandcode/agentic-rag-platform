@@ -291,13 +291,15 @@ export function upsertSampleConversationTurn(state, turnPayload) {
     ...base.conversations.filter((c) => c.id !== id),
   ].slice(0, MAX_SAMPLE_CONVERSATIONS);
 
+  const setActive = turnPayload.setActive !== false;
+
   return {
     conversations,
     messagesById: {
       ...base.messagesById,
       [id]: nextMsgs,
     },
-    activeId: id,
+    activeId: setActive ? id : (base.activeId || ''),
   };
 }
 
