@@ -7,15 +7,45 @@ import os
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from agentic_rag.auth import normalize_email, validate_password
 from agentic_rag.config import Settings
 from agentic_rag.models import DocumentIdentifier
 from agentic_rag.samples import READONLY_SAMPLE_WORKSPACE_ID
-from agentic_rag.workspace_store import validate_conversation_id, validate_workspace_id
+from agentic_rag.workspace_store import (
+    WorkspaceStore,
+    validate_conversation_id,
+    validate_workspace_id,
+)
 
 MAX_METADATA_CHARS = 16_384
 _MAX_METADATA_DEPTH = 32
+
+
+class RegisterRequest(BaseModel):
+    """Request body accepted by POST /api/auth/register."""
+
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=8, max_length=256)
+    display_name: str | None = Field(default=None, max_length=120)
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password(value)
+
+
+class LoginRequest(BaseModel):
+    """Request body accepted by POST /api/auth/login."""
+
+    email: str = Field(..., min_length=1, max_length=254)
+    password: str = Field(..., min_length=1, max_length=512)
 
 
 class CreateWorkspaceRequest(BaseModel):
@@ -71,6 +101,8 @@ def parse_conversation_id(raw_conversation_id: str) -> str:
 
 
 def is_sandbox_mode(cfg: Settings) -> bool:
+    if cfg.auth_enabled:
+        return False
     return (
         not cfg.effective_uploads_enabled
         and cfg.effective_sandbox_mode
@@ -93,6 +125,17 @@ def is_hosted_demo(cfg: Settings) -> bool:
 def require_writable_workspace(cfg: Settings, workspace_id: str) -> None:
     if is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
         raise HTTPException(status_code=403, detail="Sample workspace is read-only.")
+
+
+def require_owned_workspace(
+    store: WorkspaceStore,
+    workspace_id: str,
+    user_id: str,
+    *,
+    not_found: str = "Workspace not found.",
+) -> None:
+    if store.get_workspace_owner(workspace_id) != user_id:
+        raise HTTPException(status_code=404, detail=not_found)
 
 
 def parse_upload_metadata(raw: str | None) -> dict[str, Any] | None:

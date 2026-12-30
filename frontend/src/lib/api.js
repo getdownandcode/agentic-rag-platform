@@ -82,6 +82,60 @@ export async function getConfig(options = {}) {
   return data;
 }
 
+export async function authMe(options = {}) {
+  const { data } = await requestJson('/api/auth/me', options);
+  if (!data || typeof data !== 'object' || !data.user) {
+    throw new ChatRequestError('The server returned an invalid user session.', {
+      code: 'INVALID_AUTH',
+    });
+  }
+  return data;
+}
+
+export async function authLogin({ email, password }, options = {}) {
+  const { data } = await requestJson('/api/auth/login', {
+    ...options,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: JSON.stringify({
+      email: typeof email === 'string' ? email.trim() : '',
+      password: typeof password === 'string' ? password : '',
+    }),
+  });
+  return data;
+}
+
+export async function authRegister({ email, password, display_name }, options = {}) {
+  const payload = {
+    email: typeof email === 'string' ? email.trim() : '',
+    password: typeof password === 'string' ? password : '',
+  };
+  if (typeof display_name === 'string' && display_name.trim()) {
+    payload.display_name = display_name.trim();
+  }
+  const { data } = await requestJson('/api/auth/register', {
+    ...options,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  return data;
+}
+
+export async function authLogout(options = {}) {
+  const { data } = await requestJson('/api/auth/logout', {
+    ...options,
+    method: 'POST',
+  });
+  return data;
+}
+
 export async function listWorkspaces(options = {}) {
   const { data } = await requestJson('/api/workspaces', options);
   if (!Array.isArray(data?.workspaces)) {

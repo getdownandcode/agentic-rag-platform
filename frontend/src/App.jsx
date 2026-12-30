@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AuthGate } from './components/AuthGate.jsx';
 import { Composer } from './components/Composer.jsx';
 import { EmptyState } from './components/EmptyState.jsx';
 import { Header } from './components/Header.jsx';
@@ -6,6 +7,8 @@ import { LibrarySidebar } from './components/LibrarySidebar.jsx';
 import { MessageTurn } from './components/MessageTurn.jsx';
 import { SourcesPanel } from './components/SourcesPanel.jsx';
 import {
+  authLogout,
+  authMe,
   createWorkspace,
   deleteConversation,
   deleteDocument,
@@ -21,6 +24,7 @@ import {
   uploadDocument,
 } from './lib/api.js';
 import {
+  clearAllConversationStorage,
   clearWorkspaceConversationStorage,
   createConversationId,
   deleteSampleConversation,
@@ -105,6 +109,9 @@ function useIsDesktop() {
 export default function App() {
   const isDesktop = useIsDesktop();
   const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authError, setAuthError] = useState('');
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const [workspaces, setWorkspaces] = useState([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState('');
   const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
@@ -212,10 +219,12 @@ export default function App() {
   const mountedRef = useRef(true);
   const activeWorkspaceRef = useRef('');
   const workspacesRef = useRef([]);
+  const configRef = useRef(config);
   const preserveUploadMessageRef = useRef(false);
 
   activeWorkspaceRef.current = activeWorkspaceId;
   workspacesRef.current = workspaces;
+  configRef.current = config;
 
   const documents = documentList.workspaceId === activeWorkspaceId ? documentList.documents : NO_DOCUMENTS;
   const conversations = activeWorkspaceId
@@ -317,93 +326,178 @@ export default function App() {
     prevIsDesktopRef.current = isDesktop;
   }, [isDesktop]);
 
-  const refreshWorkspaces = useCallback(async (preferredId = '') => {
-    const request = ++workspaceRequestRef.current;
-    const data = await listWorkspaces();
-    if (!mountedRef.current || workspaceRequestRef.current !== request) return null;
-    const list = Array.isArray(data?.workspaces) ? data.workspaces : [];
-    setWorkspaces(list);
-    if (preferredId && list.some((ws) => ws.id === preferredId)) {
-      setActiveWorkspaceId(preferredId);
-      return list;
-    }
-    const nextId =
-      (data?.default_workspace_id && list.some((ws) => ws.id === data.default_workspace_id)
-        ? data.default_workspace_id
-        : list[0]?.id) || '';
-    setActiveWorkspaceId((current) => {
-      if (current && list.some((ws) => ws.id === current)) {
-        return current;
-      }
-      return nextId;
-    });
-    return list;
+  const clearSessionState = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    documentRequestRef.current += 1;
+    conversationRequestRef.current += 1;
+    workspaceRequestRef.current += 1;
+    activeWorkspaceRef.current = '';
+    workspacesRef.current = [];
+    conversationIdsRef.current = {};
+    followUpRef.current = null;
+    lastTriggerRef.current = null;
+    clearAllConversationStorage(getBrowserStorage());
+    setIsStreaming(false);
+    setWorkspaces([]);
+    setActiveWorkspaceId('');
+    setDocumentList({ workspaceId: '', documents: NO_DOCUMENTS });
+    setSelectedDocIds([]);
+    setTurnsByWorkspace({});
+    setConversationsByWorkspace({});
+    setActiveConversationIdByWorkspace({});
+    setDraftsByWorkspace({});
+    setDocsError('');
+    setConversationsError('');
+    setUploadMessage(null);
+    setInputError('');
+    setSelectedTurnId(null);
+    setActiveCitationId(null);
+    setHasJumpBackTarget(false);
+    setSourcesOpen(false);
+    setConfirmingClearThread(false);
   }, []);
 
-  const refreshDocuments = useCallback(async (workspaceId, { silent = false } = {}) => {
-    if (workspaceId && activeWorkspaceRef.current !== workspaceId) return [];
-    const requestId = ++documentRequestRef.current;
-    const isCurrent = () => mountedRef.current && activeWorkspaceRef.current === workspaceId
-      && documentRequestRef.current === requestId;
-    if (!workspaceId) {
-      setDocumentList({ workspaceId: '', documents: NO_DOCUMENTS });
-      setDocsError('');
-      return [];
-    }
-    if (!silent) {
-      setIsLoadingDocs(true);
-      setDocsError('');
-    }
-    try {
-      const data = await listDocuments(workspaceId);
-      if (!isCurrent()) {
-        return [];
+  const handleUnauthorized = useCallback(
+    (message = 'Your session expired. Sign in again to continue.') => {
+      if (!configRef.current?.auth_enabled) {
+        return false;
       }
-      const nextDocs = Array.isArray(data?.documents) ? data.documents : [];
-      setDocumentList({ workspaceId, documents: nextDocs });
-      setDocsError('');
-      // Drop selected IDs that no longer exist or are no longer ready.
-      const readySet = new Set(
-        nextDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id),
-      );
-      setSelectedDocIds((prev) => {
-        const filtered = prev.filter((id) => readySet.has(id));
-        return filtered.length === prev.length ? prev : filtered;
-      });
-      // Keep workspace document count in sync in header dropdown.
-      setWorkspaces((prev) =>
-        prev.map((ws) =>
-          ws.id === workspaceId ? { ...ws, document_count: nextDocs.length } : ws,
-        ),
-      );
-      return nextDocs;
-    } catch (error) {
-      if (!isCurrent()) {
-        return [];
-      }
-      setDocsError(error?.message || 'Unable to load workspace documents.');
-      return [];
-    } finally {
-      if (isCurrent()) {
-        setIsLoadingDocs(false);
-      }
-    }
-  }, []);
+      clearSessionState();
+      setCurrentUser(null);
+      setAuthError(message);
+      return true;
+    },
+    [clearSessionState],
+  );
 
-  // Config and workspace discovery must both succeed. Do not silently fall back
-  // to misleading provider/upload settings after an API error.
+  const refreshWorkspaces = useCallback(
+    async (preferredId = '') => {
+      const request = ++workspaceRequestRef.current;
+      try {
+        const data = await listWorkspaces();
+        if (!mountedRef.current || workspaceRequestRef.current !== request) return null;
+        const list = Array.isArray(data?.workspaces) ? data.workspaces : [];
+        setWorkspaces(list);
+        if (preferredId && list.some((ws) => ws.id === preferredId)) {
+          setActiveWorkspaceId(preferredId);
+          return list;
+        }
+        const nextId =
+          (data?.default_workspace_id && list.some((ws) => ws.id === data.default_workspace_id)
+            ? data.default_workspace_id
+            : list[0]?.id) || '';
+        setActiveWorkspaceId((current) => {
+          if (current && list.some((ws) => ws.id === current)) {
+            return current;
+          }
+          return nextId;
+        });
+        return list;
+      } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    [handleUnauthorized],
+  );
+
+  const refreshDocuments = useCallback(
+    async (workspaceId, { silent = false } = {}) => {
+      if (workspaceId && activeWorkspaceRef.current !== workspaceId) return [];
+      const requestId = ++documentRequestRef.current;
+      const isCurrent = () =>
+        mountedRef.current &&
+        activeWorkspaceRef.current === workspaceId &&
+        documentRequestRef.current === requestId;
+      if (!workspaceId) {
+        setDocumentList({ workspaceId: '', documents: NO_DOCUMENTS });
+        setDocsError('');
+        return [];
+      }
+      if (!silent) {
+        setIsLoadingDocs(true);
+        setDocsError('');
+      }
+      try {
+        const data = await listDocuments(workspaceId);
+        if (!isCurrent()) {
+          return [];
+        }
+        const nextDocs = Array.isArray(data?.documents) ? data.documents : [];
+        setDocumentList({ workspaceId, documents: nextDocs });
+        setDocsError('');
+        // Drop selected IDs that no longer exist or are no longer ready.
+        const readySet = new Set(
+          nextDocs.filter((doc) => doc.status === 'ready').map((doc) => doc.id),
+        );
+        setSelectedDocIds((prev) => {
+          const filtered = prev.filter((id) => readySet.has(id));
+          return filtered.length === prev.length ? prev : filtered;
+        });
+        // Keep workspace document count in sync in header dropdown.
+        setWorkspaces((prev) =>
+          prev.map((ws) =>
+            ws.id === workspaceId ? { ...ws, document_count: nextDocs.length } : ws,
+          ),
+        );
+        return nextDocs;
+      } catch (error) {
+        if (!isCurrent()) {
+          return [];
+        }
+        if (error?.status === 401 && handleUnauthorized()) {
+          return [];
+        }
+        setDocsError(error?.message || 'Unable to load workspace documents.');
+        return [];
+      } finally {
+        if (isCurrent()) {
+          setIsLoadingDocs(false);
+        }
+      }
+    },
+    [handleUnauthorized],
+  );
+
+  // Config, optional auth check, and workspace discovery must succeed. Do not silently
+  // fall back to misleading provider/upload settings after an API error.
   useEffect(() => {
     const controller = new AbortController();
     setIsInitializing(true);
     setBootstrapError('');
     (async () => {
+      let authActive = false;
       try {
-        const [configData, wsData] = await Promise.all([
-          getConfig({ signal: controller.signal }),
-          listWorkspaces({ signal: controller.signal }),
-        ]);
+        const configData = await getConfig({ signal: controller.signal });
         if (controller.signal.aborted || !mountedRef.current) return;
-        setConfig({ ...DEFAULT_CONFIG, ...configData });
+        const nextConfig = { ...DEFAULT_CONFIG, ...configData };
+        setConfig(nextConfig);
+        authActive = Boolean(nextConfig.auth_enabled);
+
+        if (authActive) {
+          try {
+            const meData = await authMe({ signal: controller.signal });
+            if (controller.signal.aborted || !mountedRef.current) return;
+            setCurrentUser(meData?.user ?? null);
+          } catch (error) {
+            if (controller.signal.aborted || !mountedRef.current) return;
+            if (error?.status === 401) {
+              setCurrentUser(null);
+              setWorkspaces([]);
+              setActiveWorkspaceId('');
+              return;
+            }
+            throw error;
+          }
+        } else {
+          setCurrentUser(null);
+        }
+
+        const wsData = await listWorkspaces({ signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current) return;
         const list = wsData.workspaces;
         setWorkspaces(list);
         const initialId =
@@ -413,6 +507,12 @@ export default function App() {
         setActiveWorkspaceId(initialId);
       } catch (error) {
         if (!controller.signal.aborted && mountedRef.current) {
+          if (authActive && error?.status === 401) {
+            setCurrentUser(null);
+            setWorkspaces([]);
+            setActiveWorkspaceId('');
+            return;
+          }
           setBootstrapError(error?.message || 'Unable to connect to the backend API.');
         }
       } finally {
@@ -421,6 +521,44 @@ export default function App() {
     })();
     return () => controller.abort();
   }, [bootstrapAttempt]);
+
+  const handleAuthenticated = useCallback(
+    async (user) => {
+      clearSessionState();
+      setAuthError('');
+      setBootstrapError('');
+      setCurrentUser(user);
+      setIsInitializing(true);
+      try {
+        await refreshWorkspaces();
+      } catch (error) {
+        if (mountedRef.current && error?.status !== 401) {
+          setBootstrapError(error?.message || 'Unable to load your workspaces.');
+        }
+      } finally {
+        if (mountedRef.current) {
+          setIsInitializing(false);
+        }
+      }
+    },
+    [clearSessionState, refreshWorkspaces],
+  );
+
+  const handleLogout = useCallback(async () => {
+    setIsSigningOut(true);
+    clearSessionState();
+    try {
+      await authLogout();
+    } catch {
+      // Clear local session state even if the network request fails.
+    } finally {
+      if (mountedRef.current) {
+        setCurrentUser(null);
+        setAuthError('');
+        setIsSigningOut(false);
+      }
+    }
+  }, [clearSessionState]);
 
   const handleRetryLoad = useCallback(() => {
     setInputError('');
@@ -546,6 +684,9 @@ export default function App() {
         if (!isCurrentConvLoad()) return;
         const docs = docsResult.status === 'fulfilled' ? docsResult.value : [];
         if (convListResult.status === 'rejected') {
+          if (convListResult.reason?.status === 401 && handleUnauthorized()) {
+            return;
+          }
           setConversationsError(convListResult.reason?.message || 'Unable to load saved chats.');
           return;
         }
@@ -562,6 +703,7 @@ export default function App() {
             applyRestoredConversation(wid, detail.conversation, detail.messages, docs);
           } catch (error) {
             if (!isCurrentConvLoad()) return;
+            if (error?.status === 401 && handleUnauthorized()) return;
             setConversationsError(error?.message || 'Unable to restore saved conversation.');
           }
         } else {
@@ -576,7 +718,13 @@ export default function App() {
         }
       }
     })();
-  }, [activeWorkspaceId, applyRestoredConversation, isWorkspaceReadOnly, refreshDocuments]);
+  }, [
+    activeWorkspaceId,
+    applyRestoredConversation,
+    handleUnauthorized,
+    isWorkspaceReadOnly,
+    refreshDocuments,
+  ]);
 
   // Refresh sandbox remaining time every 30 seconds while active.
   useEffect(() => {
@@ -725,6 +873,9 @@ export default function App() {
         }
         return null;
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) {
+          return null;
+        }
         setAnnouncement(error?.message || 'Failed to create workspace.');
         return null;
       } finally {
@@ -733,7 +884,7 @@ export default function App() {
         }
       }
     },
-    [handleStop, refreshWorkspaces],
+    [handleStop, handleUnauthorized, refreshWorkspaces],
   );
 
   const handleUploadFiles = useCallback(
@@ -779,6 +930,12 @@ export default function App() {
             uploaded += 1;
           }
         } catch (error) {
+          if (error?.status === 401 && handleUnauthorized()) {
+            if (mountedRef.current) {
+              setIsUploading(false);
+            }
+            return;
+          }
           lastError = error?.message || `Failed to upload ${file.name}.`;
         }
       }
@@ -921,13 +1078,14 @@ export default function App() {
         if (isSandboxMode) await refreshWorkspaces().catch(() => null);
         if (activeWorkspaceRef.current === activeWorkspaceId) setAnnouncement('Document queued for reindexing.');
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) return;
         setUploadMessage({
           tone: 'error',
           text: error?.message || 'Unable to reindex document.',
         });
       }
     },
-    [activeWorkspaceId, refreshDocuments, refreshWorkspaces, isSandboxMode],
+    [activeWorkspaceId, handleUnauthorized, refreshDocuments, refreshWorkspaces, isSandboxMode],
   );
 
   const handleDeleteDoc = useCallback(
@@ -943,13 +1101,14 @@ export default function App() {
         if (isSandboxMode) await refreshWorkspaces().catch(() => null);
         if (activeWorkspaceRef.current === activeWorkspaceId) setAnnouncement('Document deleted.');
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) return;
         setUploadMessage({
           tone: 'error',
           text: error?.message || 'Unable to delete document.',
         });
       }
     },
-    [activeWorkspaceId, refreshDocuments, refreshWorkspaces, isSandboxMode],
+    [activeWorkspaceId, handleUnauthorized, refreshDocuments, refreshWorkspaces, isSandboxMode],
   );
 
   const handleLoadSample = useCallback(async () => {
@@ -976,6 +1135,7 @@ export default function App() {
       });
       setAnnouncement(text);
     } catch (error) {
+      if (error?.status === 401 && handleUnauthorized()) return;
       if (activeWorkspaceRef.current !== activeWorkspaceId) return;
       const text = error?.message || 'Unable to load the HarborDesk sample.';
       setUploadMessage({
@@ -988,7 +1148,15 @@ export default function App() {
         setIsLoadingSample(false);
       }
     }
-  }, [activeWorkspaceId, canLoadSample, canOpenSample, handleSelectWorkspace, refreshDocuments, sampleWorkspace]);
+  }, [
+    activeWorkspaceId,
+    canLoadSample,
+    canOpenSample,
+    handleSelectWorkspace,
+    handleUnauthorized,
+    refreshDocuments,
+    sampleWorkspace,
+  ]);
 
   const handleToggleDoc = useCallback((docId) => {
     setSelectedDocIds((prev) =>
@@ -1259,6 +1427,9 @@ export default function App() {
         if (!mountedRef.current) {
           return;
         }
+        if (error?.status === 401 && handleUnauthorized()) {
+          return;
+        }
         const message =
           error instanceof ChatRequestError
             ? error.message
@@ -1381,6 +1552,9 @@ export default function App() {
         applyRestoredConversation(wid, detail.conversation, detail.messages, documents);
         setAnnouncement(`Loaded conversation ${detail.conversation.title}.`);
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) {
+          return;
+        }
         if (
           mountedRef.current &&
           activeWorkspaceRef.current === wid &&
@@ -1433,12 +1607,15 @@ export default function App() {
           setAnnouncement('Conversation renamed.');
         }
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) {
+          return;
+        }
         if (mountedRef.current) {
           setConversationsError(error?.message || 'Unable to rename conversation.');
         }
       }
     },
-    [activeWorkspaceId, isWorkspaceReadOnly],
+    [activeWorkspaceId, handleUnauthorized, isWorkspaceReadOnly],
   );
 
   const handleDeleteConversation = useCallback(
@@ -1504,6 +1681,9 @@ export default function App() {
         }
         setAnnouncement('Conversation deleted.');
       } catch (error) {
+        if (error?.status === 401 && handleUnauthorized()) {
+          return;
+        }
         if (mountedRef.current) {
           setConversationsError(error?.message || 'Unable to delete conversation.');
         }
@@ -1517,6 +1697,7 @@ export default function App() {
       documents,
       handleNewConversation,
       handleStop,
+      handleUnauthorized,
       isWorkspaceReadOnly,
     ],
   );
@@ -1601,6 +1782,16 @@ export default function App() {
       activeCitationId,
   );
 
+  if (config.auth_enabled && !isInitializing && !bootstrapError && !currentUser) {
+    return (
+      <AuthGate
+        allowRegistration={config.allow_registration !== false}
+        initialError={authError}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <a className="skip-link" href="#question-input" inert={modalOpen}>
@@ -1619,6 +1810,9 @@ export default function App() {
         onCreateWorkspace={handleCreateWorkspace}
         isCreatingWorkspace={isCreatingWorkspace}
         config={config}
+        currentUser={config.auth_enabled ? currentUser : null}
+        onLogout={handleLogout}
+        isSigningOut={isSigningOut}
         totalDocCount={documents.length}
         selectedDocCount={selectedReadyDocs.length}
         libraryOpen={libraryOpen}
@@ -1837,6 +2031,7 @@ export default function App() {
           onSelectCitationCard={handleSelectCitationCard}
           onJumpBack={handleJumpBack}
           onClose={handleCloseSources}
+          onUnauthorized={() => handleUnauthorized()}
         />
       </div>
     </div>

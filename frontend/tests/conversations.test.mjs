@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ACTIVE_CONVERSATIONS_KEY,
   SAMPLE_CONVERSATIONS_KEY,
+  clearAllConversationStorage,
   clearWorkspaceConversationStorage,
   deleteSampleConversation,
   deriveConversationTitle,
@@ -24,6 +25,9 @@ function createMemoryStorage(initial = {}) {
     },
     setItem(key, value) {
       store.set(key, String(value));
+    },
+    removeItem(key) {
+      store.delete(key);
     },
     _dump() {
       return Object.fromEntries(store.entries());
@@ -176,4 +180,13 @@ test('sample conversation storage round-trips, renames, deletes, and handles cor
     setActive: false,
   });
   assert.equal(background.activeId, 'conv-current');
+
+  writeActiveConversationId(storage, 'ws-1', 'conv-1');
+  clearAllConversationStorage(storage);
+  assert.equal(readActiveConversationId(storage, 'ws-1'), '');
+  assert.deepEqual(readSampleConversationState(storage), {
+    conversations: [],
+    messagesById: {},
+    activeId: '',
+  });
 });

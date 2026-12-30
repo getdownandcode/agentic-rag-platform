@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
@@ -20,20 +21,37 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
 from agentic_rag.agent import FinancialAgent, Searcher, load_searcher
 from agentic_rag.api_policy import (
     CreateConversationRequest,
     CreateWorkspaceRequest,
     DocumentPreviewRequest,
+    LoginRequest,
+    RegisterRequest,
     UpdateConversationRequest,
     is_hosted_demo,
     is_sandbox_mode,
     parse_conversation_id,
     parse_upload_metadata,
     parse_workspace_id,
+    require_owned_workspace,
     require_uploads_enabled,
     require_writable_workspace,
+)
+from agentic_rag.auth import (
+    AUTH_COOKIE_NAME,
+    AUTH_RATE_WINDOW_SECONDS,
+    attach_auth_cookie,
+    clear_auth_cookie,
+    client_ip_hash,
+    hash_password,
+    hash_session_token,
+    mint_session_token,
+    normalize_email,
+    same_origin_mutation,
+    verify_password,
 )
 from agentic_rag.config import Settings, get_settings
 from agentic_rag.document_views import (
@@ -108,6 +126,44 @@ _ALLOWED_DEMO_MEDIA_TYPES: dict[str, str] = {
     ".pdf": "application/pdf",
 }
 
+_DUMMY_PASSWORD_HASH = (
+    "scrypt$16384$8$1$"
+    "00000000000000000000000000000000$"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+)
+
+
+class _AuthSameOriginMiddleware:
+    """Enforce same-origin browser mutations and private no-store caching when auth is enabled."""
+
+    def __init__(self, app: Any, *, settings_getter: Any) -> None:
+        self.app = app
+        self._settings_getter = settings_getter
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope["type"] != "http"
+            or not scope["path"].startswith("/api/")
+            or not self._settings_getter().auth_enabled
+        ):
+            await self.app(scope, receive, send)
+            return
+        if not same_origin_mutation(scope):
+            response = JSONResponse(
+                {"detail": "Cross-origin browser mutations are not allowed."},
+                status_code=403,
+                headers={"Cache-Control": "private, no-store"},
+            )
+            await response(scope, receive, send)
+            return
+
+        async def intercept(message: Any) -> None:
+            if message["type"] == "http.response.start" and scope["path"] != "/api/config":
+                MutableHeaders(scope=message)["Cache-Control"] = "private, no-store"
+            await send(message)
+
+        await self.app(scope, receive, intercept)
+
 
 def format_sse_event(event: str, payload: BaseModel | dict[str, Any]) -> str:
     """Serialize a named SSE event frame with JSON data."""
@@ -175,6 +231,7 @@ def create_app(
     fastapi_app.state.table_engine = table_engine
     fastapi_app.state.workspace_agent = workspace_agent
     fastapi_app.state.sandbox_manager = sandbox_manager
+    fastapi_app.state.auth_ip_salt = active_settings.sandbox_secret or secrets.token_hex(32)
 
     hosted = os.environ.get("VERCEL") == "1" or sandbox_objects is not None
     if hosted:
@@ -287,6 +344,15 @@ def create_app(
         workspace_id: str, request: Request, *, not_found: str = "Document not found."
     ) -> WorkspaceStore:
         cfg: Settings = fastapi_app.state.settings
+        if cfg.auth_enabled:
+            auth_user = require_authenticated_user(request)
+            if is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
+                return await asyncio.to_thread(get_sample_store)
+            if cfg.effective_uploads_enabled:
+                store = get_workspace_store()
+                require_owned_workspace(store, workspace_id, auth_user["id"], not_found=not_found)
+                return store
+            raise HTTPException(status_code=404, detail=not_found)
         if is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
             return await asyncio.to_thread(get_sample_store)
         if is_sandbox_mode(cfg):
@@ -298,10 +364,30 @@ def create_app(
             return get_workspace_store()
         raise HTTPException(status_code=404, detail=not_found)
 
+    def require_auth_enabled(cfg: Settings) -> None:
+        if not cfg.auth_enabled:
+            raise HTTPException(status_code=404, detail="Not found.")
+
+    def require_authenticated_user(request: Request) -> dict[str, Any]:
+        raw_token = request.cookies.get(AUTH_COOKIE_NAME)
+        if not raw_token or not raw_token.strip():
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        user = get_workspace_store().get_user_for_session(hash_session_token(raw_token))
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        return user
+
+    fastapi_app.add_middleware(
+        _AuthSameOriginMiddleware,
+        settings_getter=lambda: fastapi_app.state.settings,
+    )
+    allow_cors_credentials = (
+        bool(active_settings.auth_enabled) and "*" not in active_settings.cors_origins
+    )
     fastapi_app.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origins,
-        allow_credentials=False,
+        allow_credentials=allow_cors_credentials,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
@@ -322,6 +408,8 @@ def create_app(
         sandbox_active = is_sandbox_mode(cfg)
         return {
             "deployment_revision": deployment_revision(),
+            "auth_enabled": cfg.auth_enabled,
+            "allow_registration": cfg.allow_registration,
             "uploads_enabled": cfg.effective_uploads_enabled,
             "sandbox_mode": sandbox_active,
             "allow_uploads": cfg.effective_uploads_enabled or sandbox_active,
@@ -344,9 +432,144 @@ def create_app(
             "accepted_formats": list(_ACCEPTED_FORMATS),
         }
 
+    @fastapi_app.post("/api/auth/register")
+    async def auth_register(body: RegisterRequest, http_request: Request) -> JSONResponse:
+        cfg: Settings = fastapi_app.state.settings
+        require_auth_enabled(cfg)
+        if not cfg.allow_registration:
+            raise HTTPException(status_code=403, detail="Registration is disabled.")
+        store = get_workspace_store()
+        ip_hash = client_ip_hash(http_request, fastapi_app.state.auth_ip_salt)
+        allowed, retry_after = await asyncio.to_thread(
+            store.consume_rate_limit,
+            f"auth:register:ip:{ip_hash}",
+            limit=cfg.auth_register_rate_per_window,
+            window_seconds=AUTH_RATE_WINDOW_SECONDS,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many registration attempts. Please wait and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        pw_hash = await asyncio.to_thread(hash_password, body.password)
+        display_name = body.display_name or body.email.split("@", 1)[0]
+        try:
+            user = await asyncio.to_thread(
+                store.create_user,
+                email=body.email,
+                display_name=display_name,
+                password_hash=pw_hash,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        reserved_ids = {READONLY_SAMPLE_WORKSPACE_ID} if is_hosted_demo(cfg) else ()
+        await asyncio.to_thread(
+            store.create_workspace,
+            "My Workspace",
+            reserved_ids=reserved_ids,
+            owner_id=user["id"],
+        )
+        raw_token, token_hash = mint_session_token()
+        await asyncio.to_thread(
+            store.create_user_session,
+            user["id"],
+            token_hash,
+            cfg.auth_session_ttl_seconds,
+        )
+        response = JSONResponse(
+            status_code=201,
+            content={"user": user},
+            headers={"Cache-Control": "private, no-store"},
+        )
+        attach_auth_cookie(response, raw_token, http_request, cfg.auth_session_ttl_seconds)
+        return response
+
+    @fastapi_app.post("/api/auth/login")
+    async def auth_login(body: LoginRequest, http_request: Request) -> JSONResponse:
+        cfg: Settings = fastapi_app.state.settings
+        require_auth_enabled(cfg)
+        store = get_workspace_store()
+        ip_hash = client_ip_hash(http_request, fastapi_app.state.auth_ip_salt)
+        allowed, retry_after = await asyncio.to_thread(
+            store.consume_rate_limit,
+            f"auth:login:ip:{ip_hash}",
+            limit=cfg.auth_login_rate_per_window,
+            window_seconds=AUTH_RATE_WINDOW_SECONDS,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many login attempts. Please wait and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        try:
+            normalized_email = normalize_email(body.email)
+        except ValueError:
+            normalized_email = None
+        user_row = (
+            await asyncio.to_thread(store.get_user_by_email, normalized_email)
+            if normalized_email is not None
+            else None
+        )
+        verified = await asyncio.to_thread(
+            verify_password,
+            body.password,
+            user_row["password_hash"] if user_row is not None else _DUMMY_PASSWORD_HASH,
+        )
+        if user_row is None or not verified:
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        public_user = {
+            "id": user_row["id"],
+            "email": user_row["email"],
+            "display_name": user_row["display_name"],
+            "created_at": user_row["created_at"],
+        }
+        raw_token, token_hash = mint_session_token()
+        await asyncio.to_thread(
+            store.create_user_session,
+            public_user["id"],
+            token_hash,
+            cfg.auth_session_ttl_seconds,
+        )
+        response = JSONResponse(
+            content={"user": public_user},
+            headers={"Cache-Control": "private, no-store"},
+        )
+        attach_auth_cookie(response, raw_token, http_request, cfg.auth_session_ttl_seconds)
+        return response
+
+    @fastapi_app.post("/api/auth/logout")
+    async def auth_logout(http_request: Request) -> JSONResponse:
+        cfg: Settings = fastapi_app.state.settings
+        require_auth_enabled(cfg)
+        raw_token = http_request.cookies.get(AUTH_COOKIE_NAME)
+        if raw_token and raw_token.strip():
+            await asyncio.to_thread(
+                get_workspace_store().delete_user_session,
+                hash_session_token(raw_token),
+            )
+        response = JSONResponse(
+            content={"logged_out": True},
+            headers={"Cache-Control": "private, no-store"},
+        )
+        clear_auth_cookie(response, http_request)
+        return response
+
+    @fastapi_app.get("/api/auth/me")
+    async def auth_me(http_request: Request) -> JSONResponse:
+        cfg: Settings = fastapi_app.state.settings
+        require_auth_enabled(cfg)
+        user = require_authenticated_user(http_request)
+        return JSONResponse(
+            content={"user": user},
+            headers={"Cache-Control": "private, no-store"},
+        )
+
     @fastapi_app.get("/api/workspaces")
     async def list_workspaces(http_request: Request) -> Any:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         sample_workspace = {
             "id": READONLY_SAMPLE_WORKSPACE_ID,
             "name": HARBORDESK_SAMPLE_NAME,
@@ -398,6 +621,22 @@ def create_app(
             }
 
         store = get_workspace_store()
+        if cfg.auth_enabled:
+            assert auth_user is not None
+            workspaces = store.list_workspaces(owner_id=auth_user["id"], filter_owner=True)
+            if is_hosted_demo(cfg):
+                workspaces = [
+                    sample_workspace,
+                    *(ws for ws in workspaces if ws["id"] != READONLY_SAMPLE_WORKSPACE_ID),
+                ]
+                default_id = READONLY_SAMPLE_WORKSPACE_ID
+            else:
+                default_id = workspaces[0]["id"] if workspaces else ""
+            return JSONResponse(
+                content={"workspaces": workspaces, "default_workspace_id": default_id},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
         default_id = parse_workspace_id(cfg.default_workspace_id)
         if not is_hosted_demo(cfg) or default_id != READONLY_SAMPLE_WORKSPACE_ID:
             store.ensure_workspace(default_id)
@@ -411,8 +650,12 @@ def create_app(
         return {"workspaces": workspaces, "default_workspace_id": default_id}
 
     @fastapi_app.post("/api/workspaces")
-    async def create_workspace(body: CreateWorkspaceRequest) -> JSONResponse:
+    async def create_workspace(
+        body: CreateWorkspaceRequest,
+        http_request: Request,
+    ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         if is_sandbox_mode(cfg):
             raise HTTPException(
                 status_code=403,
@@ -422,7 +665,11 @@ def create_app(
         store = get_workspace_store()
         try:
             reserved_ids = {READONLY_SAMPLE_WORKSPACE_ID} if is_hosted_demo(cfg) else ()
-            ws = store.create_workspace(body.name, reserved_ids=reserved_ids)
+            ws = store.create_workspace(
+                body.name,
+                reserved_ids=reserved_ids,
+                owner_id=auth_user["id"] if auth_user is not None else None,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(
@@ -456,8 +703,9 @@ def create_app(
         return response
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/samples/microsoft")
-    async def load_microsoft_sample(workspace_id: str) -> dict[str, Any]:
+    async def load_microsoft_sample(workspace_id: str, http_request: Request) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         if is_sandbox_mode(cfg):
             raise HTTPException(
                 status_code=403,
@@ -467,7 +715,10 @@ def create_app(
         wid = parse_workspace_id(workspace_id)
         require_writable_workspace(cfg, wid)
         store = get_workspace_store()
-        store.ensure_workspace(wid)
+        if auth_user is not None:
+            require_owned_workspace(store, wid, auth_user["id"])
+        else:
+            store.ensure_workspace(wid)
         docs = await asyncio.to_thread(
             load_microsoft_sample_into_workspace,
             store,
@@ -481,11 +732,14 @@ def create_app(
         }
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/samples/harbordesk")
-    async def load_harbordesk_sample(workspace_id: str) -> dict[str, Any]:
+    async def load_harbordesk_sample(workspace_id: str, http_request: Request) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         require_uploads_enabled(cfg)
         wid = parse_workspace_id(workspace_id)
         require_writable_workspace(cfg, wid)
+        if auth_user is not None:
+            require_owned_workspace(get_workspace_store(), wid, auth_user["id"])
         files = harbordesk_sample_files(cfg.sample_data_dir)
         if not files:
             raise HTTPException(status_code=404, detail="HarborDesk sample files not found.")
@@ -528,6 +782,7 @@ def create_app(
         metadata: str | None = Form(None),
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         sandbox_active = is_sandbox_mode(cfg)
         wid = parse_workspace_id(workspace_id)
         require_writable_workspace(cfg, wid)
@@ -548,6 +803,8 @@ def create_app(
             decision.require_allowed("upload")
         else:
             require_uploads_enabled(cfg)
+            if auth_user is not None:
+                require_owned_workspace(get_workspace_store(), wid, auth_user["id"])
 
         parsed_metadata = parse_upload_metadata(metadata)
 
@@ -627,6 +884,7 @@ def create_app(
         http_request: Request,
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         sandbox_active = is_sandbox_mode(cfg)
         wid = parse_workspace_id(workspace_id)
         require_writable_workspace(cfg, wid)
@@ -650,6 +908,13 @@ def create_app(
             )
         else:
             require_uploads_enabled(cfg)
+            if auth_user is not None:
+                require_owned_workspace(
+                    get_workspace_store(),
+                    wid,
+                    auth_user["id"],
+                    not_found="Document not found.",
+                )
 
         worker = get_indexer()
         doc = await asyncio.to_thread(
@@ -672,6 +937,7 @@ def create_app(
         http_request: Request,
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         wid = parse_workspace_id(workspace_id)
         require_writable_workspace(cfg, wid)
         manager: SandboxManager | None = None
@@ -683,6 +949,13 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Document not found.")
         else:
             require_uploads_enabled(cfg)
+            if auth_user is not None:
+                require_owned_workspace(
+                    get_workspace_store(),
+                    wid,
+                    auth_user["id"],
+                    not_found="Document not found.",
+                )
 
         worker = get_indexer()
         deleted = await asyncio.to_thread(worker.delete_document, wid, document_id)
@@ -808,6 +1081,7 @@ def create_app(
         http_request: Request,
     ) -> tuple[WorkspaceStore, SandboxManager | None, str | None]:
         cfg: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg.auth_enabled else None
         require_writable_workspace(cfg, wid)
         if is_sandbox_mode(cfg):
             manager = await prepare_sandbox(http_request, wid, mutate=True)
@@ -821,11 +1095,16 @@ def create_app(
             )
             return manager.store, manager, cookie_value
         require_uploads_enabled(cfg)
-        return get_workspace_store(), None, None
+        store = get_workspace_store()
+        if auth_user is not None:
+            require_owned_workspace(store, wid, auth_user["id"])
+        return store, None, None
 
     @fastapi_app.get("/api/workspaces/{workspace_id}/conversations")
     async def list_conversations(workspace_id: str, http_request: Request) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        if cfg.auth_enabled:
+            require_authenticated_user(http_request)
         wid = parse_workspace_id(workspace_id)
         if is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID:
             return {"conversations": []}
@@ -864,6 +1143,8 @@ def create_app(
         http_request: Request,
     ) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
+        if cfg.auth_enabled:
+            require_authenticated_user(http_request)
         wid = parse_workspace_id(workspace_id)
         cid = parse_conversation_id(conversation_id)
         if is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID:
@@ -954,6 +1235,7 @@ def create_app(
     @fastapi_app.post("/api/chat")
     async def chat(request: ChatRequest, http_request: Request) -> StreamingResponse:
         cfg_check: Settings = fastapi_app.state.settings
+        auth_user = require_authenticated_user(http_request) if cfg_check.auth_enabled else None
         sandbox_active = is_sandbox_mode(cfg_check)
         cookie_value: str | None = None
         manager: SandboxManager | None = None
@@ -964,6 +1246,11 @@ def create_app(
         if hosted_demo and workspace_id is None:
             workspace_id = READONLY_SAMPLE_WORKSPACE_ID
         use_sample = hosted_demo and workspace_id == READONLY_SAMPLE_WORKSPACE_ID
+
+        if auth_user is not None and workspace_id is not None and not use_sample:
+            if not cfg_check.effective_uploads_enabled:
+                raise HTTPException(status_code=404, detail="Workspace not found.")
+            require_owned_workspace(get_workspace_store(), workspace_id, auth_user["id"])
 
         if sandbox_active or (hosted and use_sample):
             manager = await prepare_sandbox(http_request, workspace_id, public=True)

@@ -264,6 +264,9 @@ export function Header({
   onCreateWorkspace,
   isCreatingWorkspace,
   config,
+  currentUser,
+  onLogout,
+  isSigningOut,
   totalDocCount,
   selectedDocCount,
   libraryOpen,
@@ -447,6 +450,22 @@ export function Header({
               <p>Each answer shows the provider and model that actually responded.</p>
             </div>
           </details>
+        ) : null}
+
+        {currentUser ? (
+          <div className="header-account">
+            <span className="header-user-name" title={currentUser.email}>
+              {currentUser.display_name || currentUser.email}
+            </span>
+            <button
+              type="button"
+              className="kumo-btn kumo-btn-ghost kumo-btn-sm"
+              disabled={isSigningOut}
+              onClick={onLogout}
+            >
+              {isSigningOut ? 'Signing out…' : 'Sign out'}
+            </button>
+          </div>
         ) : null}
       </div>
     </header>

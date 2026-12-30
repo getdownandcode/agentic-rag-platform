@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  authLogin,
+  authLogout,
+  authMe,
+  authRegister,
   createConversation,
   deleteConversation,
   getConfig,
@@ -133,4 +137,66 @@ test('conversation API helpers encode IDs, send expected methods/bodies, and val
     updateConversation('ws', 'conv-1', { title: '   ' }, opts),
     /Enter a conversation title/,
   );
+});
+
+test('auth API helpers send expected endpoints, methods, payloads, and same-origin credentials', async () => {
+  const calls = [];
+  const fetchMock = async (url, options) => {
+    calls.push({
+      url,
+      method: options.method,
+      credentials: options.credentials,
+      headers: options.headers,
+      body: options.body,
+    });
+    if (url.endsWith('/api/auth/logout')) {
+      return json({ logged_out: true });
+    }
+    return json({ user: { id: 'u1', email: 'alice@example.com', display_name: 'Alice' } });
+  };
+
+  const opts = { apiBase: 'https://demo.example.test', fetchImpl: fetchMock };
+  const reg = await authRegister(
+    { email: '  alice@example.com ', password: 'password-123', display_name: ' Alice ' },
+    opts,
+  );
+  assert.equal(reg.user.email, 'alice@example.com');
+
+  const login = await authLogin(
+    { email: ' alice@example.com ', password: 'password-123' },
+    opts,
+  );
+  assert.equal(login.user.id, 'u1');
+
+  const me = await authMe(opts);
+  assert.equal(me.user.display_name, 'Alice');
+
+  const out = await authLogout(opts);
+  assert.equal(out.logged_out, true);
+
+  assert.equal(calls[0].url, 'https://demo.example.test/api/auth/register');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].credentials, 'same-origin');
+  assert.equal(calls[0].headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[0].body), {
+    email: 'alice@example.com',
+    password: 'password-123',
+    display_name: 'Alice',
+  });
+
+  assert.equal(calls[1].url, 'https://demo.example.test/api/auth/login');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].credentials, 'same-origin');
+  assert.deepEqual(JSON.parse(calls[1].body), {
+    email: 'alice@example.com',
+    password: 'password-123',
+  });
+
+  assert.equal(calls[2].url, 'https://demo.example.test/api/auth/me');
+  assert.equal(calls[2].method, 'GET');
+  assert.equal(calls[2].credentials, 'same-origin');
+
+  assert.equal(calls[3].url, 'https://demo.example.test/api/auth/logout');
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].credentials, 'same-origin');
 });
