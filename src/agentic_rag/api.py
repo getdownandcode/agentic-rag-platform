@@ -920,6 +920,8 @@ def create_app(
                         workspace_id=scope_id,
                         document_ids=request.document_ids,
                         previous_question=request.scoped_previous_question(workspace_id),
+                        conversation_history=request.scoped_history(workspace_id),
+                        conversation_id=request.conversation_id,
                         on_status=push_status,
                     )
                     try:
@@ -1016,6 +1018,8 @@ def create_app(
                         )
                     if answer_event.answer_model:
                         answer_event.answer_mode = "llm"
+                    if request.conversation_id and answer_event.conversation_id is None:
+                        answer_event.conversation_id = request.conversation_id
                     if cfg.history_database_url and not hosted_demo and not sandbox_active:
                         try:
                             await asyncio.to_thread(

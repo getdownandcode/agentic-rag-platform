@@ -45,6 +45,14 @@ import { ChatRequestError, sameDocumentIds, streamChat } from './lib/sse.js';
 
 const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
 const NO_DOCUMENTS = [];
+const MAX_CLIENT_HISTORY_TURNS = 6;
+
+function createConversationId() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function getBrowserStorage() {
   if (typeof window === 'undefined') {
@@ -176,6 +184,7 @@ export default function App() {
 
   const abortControllerRef = useRef(null);
   const followUpRef = useRef(null);
+  const conversationIdsRef = useRef({});
   const documentRequestRef = useRef(0);
   const workspaceRequestRef = useRef(0);
   const expiryCheckRef = useRef('');
@@ -514,6 +523,7 @@ export default function App() {
       });
       setDraftsByWorkspace((prev) => updateWorkspaceDraft(prev, expiredId, ''));
       if (followUpRef.current?.context?.workspaceId === expiredId) followUpRef.current = null;
+      delete conversationIdsRef.current[expiredId];
       setDocumentList((prev) => prev.workspaceId === expiredId
         ? { workspaceId: expiredId, documents: NO_DOCUMENTS } : prev);
       if (activeWorkspaceRef.current === expiredId) {
@@ -696,6 +706,7 @@ export default function App() {
           return next;
         });
         if (wipedIds.has(followUpRef.current?.context?.workspaceId)) followUpRef.current = null;
+        for (const id of wipedIds) delete conversationIdsRef.current[id];
       }
       await refreshWorkspaces(activeWorkspaceRef.current || targetId);
       if (activeWorkspaceRef.current) {
@@ -863,6 +874,37 @@ export default function App() {
       const turnId = `turn-${nextIdRef.current}`;
       nextIdRef.current += 1;
       const targetWorkspaceId = activeWorkspaceId;
+      if (!conversationIdsRef.current[targetWorkspaceId]) {
+        conversationIdsRef.current[targetWorkspaceId] = createConversationId();
+      }
+      const conversationId = conversationIdsRef.current[targetWorkspaceId];
+      const priorTurns = turnsByWorkspace[targetWorkspaceId] || [];
+      const beforeIndex = scopeOverride?.beforeTurnId
+        ? priorTurns.findIndex((item) => item.id === scopeOverride.beforeTurnId)
+        : -1;
+      const candidateTurns = beforeIndex >= 0 ? priorTurns.slice(0, beforeIndex) : priorTurns;
+      const history = candidateTurns
+        .filter(
+          (item) =>
+            item.status === 'complete' &&
+            !item.error &&
+            sameDocumentIds(item.requestDocIds, requestDocIds),
+        )
+        .slice(-MAX_CLIENT_HISTORY_TURNS)
+        .map((item) => {
+          const isVerifiedLive =
+            item.answerMode !== 'extractive' &&
+            Boolean(item.answerModel) &&
+            Boolean(item.answerProvider) &&
+            Array.isArray(item.citations) &&
+            item.citations.length > 0;
+          return {
+            question: item.question,
+            ...(isVerifiedLive && item.answer ? { answer: item.answer } : {}),
+            workspaceId: targetWorkspaceId,
+            documentIds: requestDocIds,
+          };
+        });
 
       const newTurn = {
         id: turnId,
@@ -906,6 +948,8 @@ export default function App() {
           workspaceId: targetWorkspaceId,
           documentIds: requestDocIds.length > 0 ? requestDocIds : undefined,
           previousContext,
+          conversationId,
+          history,
           signal: controller.signal,
           onStatus: (message, routing) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
@@ -916,7 +960,18 @@ export default function App() {
                 : turn.providerUpdates,
             }));
           },
-          onAnswer: ({ answer, answerModel, answerProvider, answerMode, citations, tools }) => {
+          onAnswer: ({
+            answer,
+            answerModel,
+            answerProvider,
+            answerMode,
+            conversationId: responseConversationId,
+            citations,
+            tools,
+          }) => {
+            if (responseConversationId && isCurrent()) {
+              conversationIdsRef.current[targetWorkspaceId] = responseConversationId;
+            }
             if (answerMode !== 'extractive' && matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
                 && citations.length > 0 && isCurrent()) {
               followUpRef.current = {
@@ -992,7 +1047,7 @@ export default function App() {
         }
       }
     },
-    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, loadError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn, setQuestion],
+    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, loadError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, turnsByWorkspace, scrollThreadToBottom, updateTurn, setQuestion],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -1014,6 +1069,7 @@ export default function App() {
         return;
       }
       void submitQuestion(turn.question, {
+        beforeTurnId: turn.id,
         documentIds: turn.documentIds || [],
         documentLabels: turn.documentLabels || [],
         requestDocIds: turn.requestDocIds,
@@ -1028,6 +1084,7 @@ export default function App() {
     handleStop();
     followUpRef.current = null;
     if (activeWorkspaceId) {
+      delete conversationIdsRef.current[activeWorkspaceId];
       setTurnsByWorkspace((prev) => ({
         ...prev,
         [activeWorkspaceId]: [],

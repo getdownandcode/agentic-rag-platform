@@ -179,6 +179,7 @@ def test_chat_streams_sse_status_and_answer(tmp_path: Path) -> None:
         "answer_provider",
         "abstained",
         "retrieval_mode",
+        "conversation_id",
         "citations",
         "tools",
         "retrieved_sources",

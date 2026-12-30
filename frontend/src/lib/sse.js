@@ -2,6 +2,9 @@ import { normalizeCitations, normalizeTools } from './citations.js';
 import { MAX_QUESTION_LENGTH } from './constants.js';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_HISTORY_TURNS = 6;
+const MAX_HISTORY_ANSWER_LENGTH = 1500;
 
 export class ChatRequestError extends Error {
   /**
@@ -326,6 +329,9 @@ export function parseChatSseEvent(rawEvent) {
         ? capMessage(payload.answer_provider, 80) || null
         : null,
       answerMode: ['llm', 'extractive'].includes(payload.answer_mode) ? payload.answer_mode : null,
+      conversationId: typeof payload.conversation_id === 'string'
+        ? capMessage(payload.conversation_id, 64) || null
+        : null,
       citations: normalizeCitations(payload.citations),
       tools: normalizeTools(payload.tools),
     };
@@ -438,9 +444,20 @@ export function sameDocumentIds(left, right) {
  *   company?: string,
  *   year?: string,
  *   previousContext?: {question: string, workspaceId: string, documentIds: string[]},
+ *   conversationId?: string,
+ *   history?: Array<{question: string, answer?: string | null, workspaceId?: string, workspace_id?: string, documentIds?: string[], document_ids?: string[]}>,
  * }} input
  */
-export function buildChatPayload({ question, workspaceId, documentIds, company, year, previousContext }) {
+export function buildChatPayload({
+  question,
+  workspaceId,
+  documentIds,
+  company,
+  year,
+  previousContext,
+  conversationId,
+  history,
+}) {
   const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
   if (!trimmedQuestion) {
     throw new ChatRequestError('Enter a question before sending.', { code: 'EMPTY_QUESTION' });
@@ -458,6 +475,10 @@ export function buildChatPayload({ question, workspaceId, documentIds, company, 
   }
   const cleaned = normalizeDocumentIds(documentIds);
   if (cleaned.length > 0) payload.document_ids = cleaned;
+  const trimmedConversationId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (CONVERSATION_ID_RE.test(trimmedConversationId)) {
+    payload.conversation_id = trimmedConversationId;
+  }
   const previousQuestion = typeof previousContext?.question === 'string' ? previousContext.question.trim() : '';
   if (previousQuestion && previousQuestion.length <= MAX_QUESTION_LENGTH
       && payload.workspace_id && previousContext.workspaceId === payload.workspace_id
@@ -467,6 +488,42 @@ export function buildChatPayload({ question, workspaceId, documentIds, company, 
       workspace_id: payload.workspace_id,
       document_ids: cleaned,
     };
+  }
+  if (Array.isArray(history) && payload.workspace_id && cleaned.length > 0) {
+    const scopedHistory = [];
+    for (const turn of history) {
+      if (!turn || typeof turn !== 'object') {
+        continue;
+      }
+      const turnWorkspaceId = typeof turn.workspaceId === 'string'
+        ? turn.workspaceId.trim()
+        : (typeof turn.workspace_id === 'string' ? turn.workspace_id.trim() : '');
+      const turnDocIds = turn.documentIds ?? turn.document_ids;
+      if (turnWorkspaceId !== payload.workspace_id || !sameDocumentIds(cleaned, turnDocIds)) {
+        continue;
+      }
+      const turnQuestion = typeof turn.question === 'string'
+        ? turn.question.trim().slice(0, MAX_QUESTION_LENGTH).trim()
+        : '';
+      if (!turnQuestion) {
+        continue;
+      }
+      const turnAnswer = typeof turn.answer === 'string'
+        ? turn.answer.trim().slice(0, MAX_HISTORY_ANSWER_LENGTH).trim()
+        : '';
+      const entry = {
+        question: turnQuestion,
+        workspace_id: payload.workspace_id,
+        document_ids: cleaned,
+      };
+      if (turnAnswer) {
+        entry.answer = turnAnswer;
+      }
+      scopedHistory.push(entry);
+    }
+    if (scopedHistory.length > 0) {
+      payload.history = scopedHistory.slice(-MAX_HISTORY_TURNS);
+    }
   }
   if (typeof company === 'string' && company.trim()) {
     payload.company = company.trim();
@@ -494,11 +551,13 @@ function isAbortError(error, signal) {
  *   company?: string,
  *   year?: string,
  *   previousContext?: {question: string, workspaceId: string, documentIds: string[]},
+ *   conversationId?: string,
+ *   history?: Array<{question: string, answer?: string | null, workspaceId?: string, workspace_id?: string, documentIds?: string[], document_ids?: string[]}>,
  *   apiBase?: string,
  *   signal?: AbortSignal,
  *   fetchImpl?: typeof fetch,
  *   onStatus?: (message: string, routing?: { phase: 'trying'|'failed'|'responded'|'fallback' }) => void,
- *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, answerMode: 'llm'|'extractive'|null, citations: Array<any>, tools: Array<any> }) => void,
+ *   onAnswer?: (payload: { answer: string, answerModel: string | null, answerProvider: string | null, answerMode: 'llm'|'extractive'|null, conversationId: string | null, citations: Array<any>, tools: Array<any> }) => void,
  *   onError?: (payload: { message: string, code?: string }) => void,
  * }} options
  * @returns {Promise<{ outcome: 'answer' | 'error' | 'aborted' }>}
@@ -510,6 +569,8 @@ export async function streamChat({
   company,
   year,
   previousContext,
+  conversationId,
+  history,
   apiBase = getConfiguredApiBase(),
   signal,
   fetchImpl = globalThis.fetch,
@@ -517,7 +578,16 @@ export async function streamChat({
   onAnswer,
   onError,
 }) {
-  const payload = buildChatPayload({ question, workspaceId, documentIds, company, year, previousContext });
+  const payload = buildChatPayload({
+    question,
+    workspaceId,
+    documentIds,
+    company,
+    year,
+    previousContext,
+    conversationId,
+    history,
+  });
   const endpoint = resolveChatEndpoint(apiBase);
 
   if (typeof fetchImpl !== 'function') {
@@ -614,6 +684,7 @@ export async function streamChat({
         answerModel: parsed.answerModel,
         answerProvider: parsed.answerProvider,
         answerMode: parsed.answerMode,
+        conversationId: parsed.conversationId,
         citations: parsed.citations,
         tools: parsed.tools,
       });
