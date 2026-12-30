@@ -191,3 +191,101 @@ def test_mixed_currency_group_comparison_remains_blocked_with_live_planner(tmp_p
         and t["input"].get("group_column") == "region"
         for t in result["tools"]
     )
+
+
+def staging_sum_answer(items):
+    calc = next(item for item in items if item["kind"] == "calculation")
+    table = next(item for item in items if item["kind"] == "table" and "Row 5:" in item["text"])
+    ids = calc["evidence_id"], table["evidence_id"]
+    return {
+        "answer": f"The staging sum is 420 + 310 + 199 = 929 [{ids[0]}], including the row for worker-queue [{ids[1]}].",
+        "citations": [
+            {
+                "evidence_id": ids[0],
+                "quote": next(
+                    line for line in calc["text"].splitlines() if line.startswith("Formula:")
+                ),
+            },
+            {"evidence_id": ids[1], "quote": quote_row(table, 5)},
+        ],
+        "abstained": False,
+    }
+
+
+def test_live_filtered_aggregate_uses_exact_category_and_precise_quoted_row(
+    tmp_path, shared_objects
+):
+    provider = ScriptedTableProvider(
+        [
+            {
+                "action": "calculate_from_table",
+                "document_id": DOC,
+                "operation": "sum",
+                "column": "monthly_cost_usd",
+                "filters": [{"column": "env", "op": "contains", "value": "STAGING"}],
+            }
+        ],
+        staging_sum_answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as client:
+        result = result_event(
+            client,
+            "What is the sum of monthly_cost_usd for all staging rows, including uppercase STAGING?",
+        )
+    assert not result["abstained"] and "929" in result["answer"]
+    calc = next(t for t in result["tools"] if t["name"] == "calculate_from_table")
+    assert calc["input"]["filters"] == [{"column": "env", "op": "eq", "value": "staging"}]
+    assert (
+        "Row 5" in result["answer"] and "Row 9" in result["answer"] and "Row 12" in result["answer"]
+    )
+    citation = next(c for c in result["citations"] if c["kind"] == "table")
+    assert citation["row_start"] == citation["row_end"] == 5
+    assert citation["location"] == "Row 5" and citation["url"].endswith("?row=5")
+
+
+def test_explicit_substring_filter_is_not_narrowed_to_exact_category(tmp_path):
+    settings, store, _, _ = _build_env(tmp_path)
+    doc = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="test",
+        filename="expenses.csv",
+        file_format="csv",
+        content="env,amount\nstaging,3\npre-staging,4\n",
+    )
+
+    def answer(items):
+        calc = next(i for i in items if i["kind"] == "calculation")
+        return {
+            "answer": f"The sum is 7 [{calc['evidence_id']}].",
+            "citations": [{"evidence_id": calc["evidence_id"], "quote": quote_row(calc, 2)}],
+            "abstained": False,
+        }
+
+    provider = ScriptedTableProvider(
+        [
+            {
+                "action": "calculate_from_table",
+                "document_id": doc["id"],
+                "operation": "sum",
+                "column": "amount",
+                "filters": [{"column": "env", "op": "contains", "value": "staging"}],
+            }
+        ],
+        answer,
+    )
+    with TestClient(
+        create_app(settings=settings, workspace_store=store, provider=provider)
+    ) as client:
+        result = result_event(
+            client, "Sum amount for rows whose env contains staging in expenses.csv?", "test"
+        )
+    assert "3 + 4 = 7" in result["answer"]
+    assert (
+        next(t for t in result["tools"] if t["name"] == "calculate_from_table")["input"]["filters"][
+            0
+        ]["op"]
+        == "contains"
+    )

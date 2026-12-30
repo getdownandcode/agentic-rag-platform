@@ -935,6 +935,40 @@ def _validate_and_renumber(
         seen_ids.add(ev_id)
         num = len(valid) + 1
         id_to_num[ev_id] = num
+        # A verified single-row quote in a broader CSV chunk must link to that
+        # actual row. Do not narrow a formula, multi-row quote, or unsupported
+        # row label; the full scanned scope remains correct for calculations.
+        row = re.fullmatch(r"Row (\d+):[^\r\n]+", quote)
+        if (
+            item.kind == "table"
+            and item.format == "csv"
+            and row
+            and item.row_start is not None
+            and item.row_end is not None
+            and item.row_start <= int(row.group(1)) <= item.row_end
+            and any(
+                _quote_matches_source(quote, line)
+                for line in item.text.splitlines()
+                if line.startswith(f"Row {row.group(1)}:")
+            )
+        ):
+            number = int(row.group(1))
+            url = item.url
+            if (
+                url
+                and url.startswith("/api/workspaces/")
+                and url.split("?", 1)[0].endswith("/preview")
+            ):
+                url = f"{url.split('?', 1)[0]}?row={number}"
+            item = item.model_copy(
+                update={
+                    "row_start": number,
+                    "row_end": number,
+                    "location": f"Row {number}",
+                    "url": url,
+                    "title": f"{item.filename} (Row {number})",
+                }
+            )
         valid.append(
             Citation(
                 id=ev_id,
@@ -968,3 +1002,46 @@ def _validate_and_renumber(
             markers = " ".join(f"[{i}]" for i in range(1, len(valid) + 1))
             answer = f"{answer} {markers}".strip() if answer else markers
     return answer, valid, errors
+
+
+def _expand_reused_document_excerpts(
+    question: str,
+    answer: str,
+    citations: Sequence[Citation],
+    evidence_by_id: Mapping[str, EvidenceItem],
+) -> list[Citation]:
+    """Widen a repeated prose citation's preview to a safe, relevant contiguous source span.
+
+    This is presentation only: call after validation of the original model quotes,
+    never to substantiate an otherwise rejected draft or change table/calculation rows.
+    """
+
+    def terms(text: str) -> set[str]:
+        return {normalize_token(token) for token in extract_query_terms(text)}
+
+    requested_answer_terms = terms(question) & terms(answer)
+    expanded = []
+    for number, citation in enumerate(citations, 1):
+        item = evidence_by_id.get(citation.id)
+        if (
+            item is not None
+            and citation.kind == "document"
+            and item.kind == "document"
+            and item.row_start is None
+            and item.row_end is None
+            and item.format != "csv"
+            and answer.count(f"[{number}]") > 1
+        ):
+            candidate = _select_best_excerpt(question, item.text, max_len=420)
+            if (
+                candidate
+                and candidate in item.text
+                and len(candidate) > len(citation.excerpt)
+                and _quote_matches_source(citation.excerpt, candidate)
+                and _quote_is_outside_instructions(candidate, item.text)
+                and not _is_injection_sentence(candidate)
+                and requested_answer_terms & (terms(candidate) - terms(citation.excerpt))
+            ):
+                citation = citation.model_copy(update={"excerpt": candidate})
+        expanded.append(citation)
+    return expanded

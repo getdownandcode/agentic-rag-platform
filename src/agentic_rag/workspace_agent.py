@@ -39,6 +39,7 @@ from agentic_rag.workspace_evidence import (
     _detect_contradictions,
     _eligible_evidence_hits,
     _evidence_focus_question,
+    _expand_reused_document_excerpts,
     _explicit_precedence,
     _explicit_unit_table_summary,
     _format_hit_location,
@@ -143,6 +144,8 @@ _SYNTH_SYSTEM_PROMPT = (
     "For a computed total, quote the original unit price and quantity from the source, NOT your "
     "newly calculated total or formula. Keep computed arithmetic in answer only. Short exact source "
     "quotes are sufficient; do not add punctuation, markdown or rewritten words inside quotes. "
+    "When reusing a source ID for separate claims, choose a short contiguous exact quote "
+    "that includes the supporting text for all those claims. "
     "Cite only evidence IDs included in the citations array. "
     "Some source passages are labeled candidate: similarity alone is not proof that they "
     "answer the question. Verify that the text establishes the particular named subject "
@@ -784,6 +787,42 @@ class WorkspaceAgent:
             ]
             if len(clear_pair) == 1:
                 args = {key: value for key, value in clear_pair[0].items() if key != "tool"}
+            elif action == "calculate_from_table" and not re.search(
+                r"\b(?:contain(?:s|ing)?|substring|starts? with|begins? with|ends? with|partial|prefix|suffix)\b",
+                question,
+                re.I,
+            ):
+                # Exact named categories are case-insensitive equality, not
+                # substring matches. Reconcile only the same requested operands;
+                # never remove additional or deliberately different filters.
+                def filter_keys(filters):
+                    if (
+                        not isinstance(filters, list)
+                        or not filters
+                        or any(
+                            not isinstance(f, dict) or f.get("op") not in {"eq", "contains"}
+                            for f in filters
+                        )
+                    ):
+                        return None
+                    return sorted(
+                        (str(f.get("column")).casefold(), str(f.get("value")).strip().casefold())
+                        for f in filters
+                    )
+
+                same_scope = [
+                    intent
+                    for intent in explicit_intents
+                    if intent["tool"] == action
+                    and intent.get("filters")
+                    and intent.get("document_id") == args.get("document_id")
+                    and intent.get("operation") == str(args.get("operation") or "").lower()
+                    and str(intent.get("column")).casefold()
+                    == str(args.get("column") or "").casefold()
+                    and filter_keys(intent["filters"]) == filter_keys(args.get("filters"))
+                ]
+                if len(same_scope) == 1:
+                    args["filters"] = same_scope[0]["filters"]
             sig = json.dumps({"action": action, "args": args}, sort_keys=True, default=str)
             if sig in seen_calls:
                 break
@@ -1449,6 +1488,11 @@ class WorkspaceAgent:
 
             break
 
+        # Only expand the displayed excerpt after all checks have accepted the model's
+        # original quote. Do not use additional context to rescue unsupported claims.
+        valid_citations = _expand_reused_document_excerpts(
+            question, answer_text, valid_citations, evidence_by_id
+        )
         for calc_idx, calc in enumerate(calcs, start=1):
             if calc.get("result") is None:
                 continue
