@@ -8,6 +8,7 @@ the ordering of an ambiguous numeric day/month pair.
 from __future__ import annotations
 
 import calendar
+import json
 import re
 import unicodedata
 from collections.abc import Iterable
@@ -344,6 +345,55 @@ def _rounded_number_match(claimed: Decimal, context: Decimal) -> bool:
     return False
 
 
+_STRUCTURED_METADATA_KEYS = frozenset(
+    {
+        "row_number",
+        "header_row",
+        "limit",
+        "total_rows",
+        "returned_rows",
+        "matched_rows",
+        "row_start",
+        "row_end",
+    }
+)
+_ROW_PREFIX_RE = re.compile(r"(?m)^\s*Row\s+\d+\s*:\s*")
+_CONTRAST_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|no|never)\b|\binstead\s+of\b|\brather\s+than\b|\bvs\.?\b|\bversus\b|≠)"
+    r"[\s,]*(?:(?:the|a|an|any|just|even|actually|really)\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_structured_context(text: str) -> str:
+    """Drop table/row metadata keys if a structured context payload is JSON."""
+    if not text.strip():
+        return ""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+
+    def clean(node: object) -> object:
+        if isinstance(node, dict):
+            return {
+                key: clean(value)
+                for key, value in node.items()
+                if str(key).lower() not in _STRUCTURED_METADATA_KEYS
+            }
+        if isinstance(node, list):
+            return [clean(item) for item in node]
+        return node
+
+    return json.dumps(clean(payload), ensure_ascii=False, default=str)
+
+
+def _claim_is_negated_or_contrasted(text: str, claim: _QuantityClaim) -> bool:
+    prefix = text[max(0, claim.start - 48) : claim.start]
+    prefix = re.split(r"[.!?;\n]", prefix)[-1]
+    return bool(_CONTRAST_PREFIX_RE.search(prefix))
+
+
 def unsupported_quantity_claims(
     answer: str,
     excerpts: Iterable[str],
@@ -352,7 +402,7 @@ def unsupported_quantity_claims(
     structured_context: str = "",
     skip_percentage_check: bool = False,
 ) -> list[str]:
-    """Return explicit measurable claims not grounded by cites, request, or tables."""
+    """Return explicit measurable claims not grounded by cites or cited tables."""
     quotes = list(excerpts)
     normalized_answer = _ascii_digits(answer)
     claims = [
@@ -362,17 +412,18 @@ def unsupported_quantity_claims(
     ]
     if not claims:
         return []
+    context_text = _sanitize_structured_context(structured_context)
     pool: list[_QuantityClaim] = []
-    for text in [*quotes, question, structured_context]:
+    for text in [*quotes, context_text]:
         pool.extend(_extract_quantity_claims(text))
+    question_claims = _extract_quantity_claims(question)
     table_rows = [
-        quote
+        _ROW_PREFIX_RE.sub("", quote)
         for quote in quotes
         if "|" in quote or "\t" in quote or quote.lstrip().startswith("Row ")
     ]
     contextual_numbers = [
-        *_decimal_numbers(question),
-        *_decimal_numbers(structured_context),
+        *_decimal_numbers(context_text),
         *(_decimal_numbers("\n".join(table_rows)) if table_rows else ()),
     ]
     unsupported: list[str] = []
@@ -383,6 +434,10 @@ def unsupported_quantity_claims(
         if any(_compatible_claim(claim, other) for other in pool):
             continue
         if any(_rounded_number_match(claim.number, value) for value in contextual_numbers):
+            continue
+        if any(_compatible_claim(claim, other) for other in question_claims) and (
+            _claim_is_negated_or_contrasted(normalized_answer, claim)
+        ):
             continue
         text = _claim_text(claim)
         if text not in seen:

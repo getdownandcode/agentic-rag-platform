@@ -13,8 +13,9 @@ from agentic_rag.claim_safety import (
     has_unsupported_cited_date,
     has_unsupported_quantity_claim,
 )
+from agentic_rag.models import Citation
 from agentic_rag.providers import UnverifiedAnswerError
-from agentic_rag.workspace_agent import WorkspaceAgent
+from agentic_rag.workspace_agent import WorkspaceAgent, _cited_table_context
 
 
 @pytest.mark.parametrize(
@@ -305,3 +306,120 @@ def test_two_unsupported_drafts_raise_unverified_answer_error(tmp_path: Path):
             )
         )
     assert len(provider.calls) == 2
+
+
+def test_row_and_structured_metadata_do_not_authorize_quantity_claims():
+    quote = "Row 12: region=EU, retention=36"
+    assert has_unsupported_quantity_claim("The contract term is 12 months.", [quote])
+    assert has_unsupported_quantity_claim("The published rate is 5%.", [quote])
+    metadata = '{"row_number": 12, "total_rows": 12, "matched_rows": 5, "limit": 12}'
+    assert has_unsupported_quantity_claim(
+        "The contract term is 12 months.", ["The policy applies."], structured_context=metadata
+    )
+    assert has_unsupported_quantity_claim(
+        "The published rate is 5%.", ["The policy applies."], structured_context=metadata
+    )
+
+
+def test_uncited_table_calculations_do_not_ground_claims():
+    calcs = [
+        {
+            "document_id": "doc-a",
+            "operation": "pct_change",
+            "column": "margin",
+            "result": "5.00",
+            "formula": "pct_change(margin) = 5.00%",
+            "groups": [{"group": "A", "result": "5.00"}],
+            "inputs": [{"row_number": 12, "values": {"margin": 5}}],
+        },
+        {
+            "document_id": "doc-b",
+            "operation": "sum",
+            "column": "amount",
+            "result": "20",
+            "formula": "sum(amount) = 20",
+            "groups": [],
+            "inputs": [{"row_number": 12, "values": {"amount": 20}}],
+        },
+    ]
+    citation = Citation(
+        id="calc-1",
+        kind="calculation",
+        title="Calculation",
+        excerpt="Formula: pct_change(margin) = 5.00%",
+        document_id="doc-b",
+    )
+    context = _cited_table_context([citation], calcs, [])
+    assert "row_number" not in context and "5.00" not in context
+    assert "20" not in context
+    assert has_unsupported_quantity_claim(
+        "The published rate is 5%.", ["The policy applies."], structured_context=context
+    )
+    assert has_unsupported_quantity_claim(
+        "The contract term is 12 months.", ["The policy applies."], structured_context=context
+    )
+
+
+def test_cited_table_calculation_outputs_ground_derived_claims():
+    calcs = [
+        {
+            "document_id": "doc-a",
+            "operation": "pct_change",
+            "column": "margin",
+            "result": "5.00",
+            "formula": "pct_change(margin) = 5.00%",
+            "groups": [{"group": "A", "result": "5.00"}],
+            "inputs": [{"row_number": 12, "values": {"margin": 5}}],
+        }
+    ]
+    citation = Citation(
+        id="calc-1",
+        kind="calculation",
+        title="Calculation",
+        excerpt="Formula: pct_change(margin) = 5.00%",
+        document_id="doc-a",
+    )
+    context = _cited_table_context([citation], calcs, [])
+    assert "row_number" not in context
+    assert not has_unsupported_quantity_claim(
+        "The change is 5%.", ["The policy applies."], structured_context=context
+    )
+
+
+def test_wrong_quantity_in_question_is_rejected_unless_negated_or_contrasted():
+    question = "Is the deadline 90 calendar days?"
+    quote = ["Employees must submit expense claims within 21 calendar days of travel."]
+    assert has_unsupported_quantity_claim(
+        "Yes, the deadline is 90 calendar days.", quote, question=question
+    )
+    assert any(
+        "90 calendar days" in error
+        for error in find_claim_support_errors(
+            "Yes, the deadline is 90 calendar days.", quote, question=question
+        )
+    )
+    accepted = "No, the deadline is 21 calendar days, not 90 calendar days."
+    assert not has_unsupported_quantity_claim(accepted, quote, question=question)
+    assert not find_claim_support_errors(accepted, quote, question=question)
+    assert not has_unsupported_quantity_claim(
+        "The deadline is 21 calendar days, instead of 90 calendar days.",
+        quote,
+        question=question,
+    )
+
+
+def test_unrelated_contradiction_does_not_silence_unrelated_polarity_flip():
+    excerpts = [
+        "The hotel reimbursement limit is USD 180 per night. This amount excludes local taxes.",
+        "Standard SLA response is 2 hours.",
+        "Enterprise SLA response is 4 hours.",
+    ]
+    answer = "Yes, the hotel reimbursement limit includes local taxes."
+    assert any("contradict" in error for error in find_claim_support_errors(answer, excerpts))
+    assert not find_claim_support_errors(
+        answer,
+        [
+            "The hotel reimbursement limit is USD 180 per night. This amount excludes local taxes.",
+            "Amendment: This amount includes local taxes.",
+        ],
+    )

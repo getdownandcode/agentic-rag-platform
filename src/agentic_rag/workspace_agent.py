@@ -378,6 +378,56 @@ def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
     return cleaned if extract_query_terms(cleaned) else query
 
 
+def _cited_table_context(
+    citations: Sequence[Citation],
+    calcs: Sequence[dict[str, Any]],
+    row_queries: Sequence[dict[str, Any]],
+) -> str:
+    """Expose only cited calculation outputs and actual table cell values."""
+    entries: list[dict[str, Any]] = []
+    for citation in citations:
+        if not re.fullmatch(r"(?:calc|tbl)-\d+", citation.id):
+            continue
+        kind, index = citation.id.split("-")
+        payloads = calcs if kind == "calc" else row_queries
+        if not 1 <= int(index) <= len(payloads):
+            continue
+        payload = payloads[int(index) - 1]
+        if payload.get("document_id") != citation.document_id:
+            continue
+        if kind == "calc":
+            entry: dict[str, Any] = {}
+            if payload.get("result") is not None:
+                entry["result"] = payload["result"]
+            if payload.get("formula") is not None:
+                entry["formula"] = payload["formula"]
+            groups = [
+                {"result": group["result"]}
+                for group in payload.get("groups") or []
+                if isinstance(group, dict) and group.get("result") is not None
+            ]
+            if groups:
+                entry["groups"] = groups
+            inputs = [
+                row["values"]
+                for row in payload.get("inputs") or []
+                if isinstance(row, dict) and isinstance(row.get("values"), dict)
+            ]
+            if inputs:
+                entry["inputs"] = inputs
+            if entry:
+                entries.append(entry)
+        else:
+            rows = [
+                row["values"]
+                for row in payload.get("rows") or []
+                if isinstance(row, dict) and isinstance(row.get("values"), dict)
+            ]
+            if rows:
+                entries.append({"rows": rows})
+    return json.dumps(entries, ensure_ascii=False, default=str) if entries else ""
+
+
 class WorkspaceInputError(ValueError):
     """Safe, user-facing workspace precondition (no answer was generated)."""
 
@@ -1715,15 +1765,6 @@ class WorkspaceAgent:
             else set()
         )
 
-        structured_context = (
-            json.dumps(
-                {"calculations": calcs, "row_queries": row_queries},
-                ensure_ascii=False,
-                default=str,
-            )
-            if calcs or row_queries
-            else ""
-        )
         evidence_by_id = {item.id: item for item in evidence_items}
         while True:
             feedback = ""
@@ -1789,8 +1830,10 @@ class WorkspaceAgent:
                         if previous_question and self._may_reference_previous(question)
                         else question,
                         structured_money=cited_table_money(valid_citations, calcs, row_queries),
-                        structured_context=structured_context,
-                        allow_conflicting_sources=bool(contradictions or precedence_pairs),
+                        structured_context=_cited_table_context(
+                            valid_citations, calcs, row_queries
+                        ),
+                        allow_conflicting_sources=False,
                     )
                     if claim_errors:
                         claim_issue = " ".join(claim_errors)
