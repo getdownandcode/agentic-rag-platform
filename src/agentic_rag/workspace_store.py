@@ -226,10 +226,32 @@ class WorkspaceStore:
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+                    ON user_sessions (user_id);
+
+                CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
+                    ON user_sessions (expires_at);
+
                 CREATE TABLE IF NOT EXISTS workspaces (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     is_sample INTEGER NOT NULL DEFAULT 0,
+                    owner_id TEXT REFERENCES users(id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL
                 );
 
@@ -379,6 +401,148 @@ class WorkspaceStore:
                     ON conversation_messages (workspace_id, conversation_id);
                 """
             )
+            ws_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(workspaces)").fetchall()
+            }
+            if "owner_id" not in ws_cols:
+                conn.execute(
+                    "ALTER TABLE workspaces ADD COLUMN owner_id TEXT REFERENCES users(id) ON DELETE CASCADE"
+                )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces (owner_id)")
+
+    def _row_to_public_user(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "display_name": row["display_name"],
+            "created_at": row["created_at"],
+        }
+
+    def create_user(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        password_hash: str,
+    ) -> dict[str, Any]:
+        normalized_email = email.strip().lower()
+        clean_name = re.sub(r"\s+", " ", display_name).strip()[:120]
+        if not clean_name:
+            clean_name = normalized_email.split("@", 1)[0][:120] or "User"
+        user_id = uuid.uuid4().hex
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO users (id, email, display_name, password_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user_id, normalized_email, clean_name, password_hash, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("An account with this email already exists.") from exc
+            row = conn.execute(
+                "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_public_user(row)
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        normalized_email = email.strip().lower()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, display_name, password_hash, created_at FROM users WHERE email = ?",
+                (normalized_email,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": row["id"],
+                "email": row["email"],
+                "display_name": row["display_name"],
+                "password_hash": row["password_hash"],
+                "created_at": row["created_at"],
+            }
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return self._row_to_public_user(row) if row is not None else None
+
+    def create_user_session(
+        self,
+        user_id: str,
+        token_hash: str,
+        ttl_seconds: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        now_iso = current.isoformat()
+        expires_iso = (current + timedelta(seconds=ttl_seconds)).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM user_sessions WHERE expires_at <= ?", (now_iso,))
+            conn.execute(
+                """
+                INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (token_hash, user_id, now_iso, expires_iso),
+            )
+            return {
+                "user_id": user_id,
+                "created_at": now_iso,
+                "expires_at": expires_iso,
+            }
+
+    def get_user_for_session(
+        self,
+        token_hash: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        current = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT s.expires_at, u.id, u.email, u.display_name, u.created_at
+                FROM user_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            expires_at = datetime.fromisoformat(row["expires_at"])
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= current:
+                conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (token_hash,))
+                return None
+            return self._row_to_public_user(row)
+
+    def delete_user_session(self, token_hash: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM user_sessions WHERE token_hash = ?",
+                (token_hash,),
+            )
+            return cur.rowcount > 0
+
+    def purge_expired_user_sessions(self, *, now: datetime | None = None) -> int:
+        current = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM user_sessions WHERE expires_at <= ?",
+                (current.isoformat(),),
+            )
+            return cur.rowcount
 
     def _row_to_workspace(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -415,6 +579,7 @@ class WorkspaceStore:
         name: str | None = None,
         *,
         is_sample: bool = False,
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         wid = validate_workspace_id(workspace_id)
         display_name = (name or wid.replace("-", " ").title()).strip()[:120]
@@ -422,10 +587,10 @@ class WorkspaceStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO workspaces (id, name, is_sample, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO workspaces (id, name, is_sample, owner_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (wid, display_name, 1 if is_sample else 0, now),
+                (wid, display_name, 1 if is_sample else 0, owner_id, now),
             )
             row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (wid,)).fetchone()
             assert row is not None
@@ -437,6 +602,7 @@ class WorkspaceStore:
         *,
         workspace_id: str | None = None,
         reserved_ids: Collection[str] = (),
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         display_name = name.strip()[:120]
         if not display_name:
@@ -453,23 +619,41 @@ class WorkspaceStore:
                 candidate = f"{base_id[:58]}-{suffix}"
                 suffix += 1
             conn.execute(
-                "INSERT INTO workspaces (id, name, is_sample, created_at) VALUES (?, ?, 0, ?)",
-                (candidate, display_name, now),
+                """
+                INSERT INTO workspaces (id, name, is_sample, owner_id, created_at)
+                VALUES (?, ?, 0, ?, ?)
+                """,
+                (candidate, display_name, owner_id, now),
             )
             row = conn.execute("SELECT * FROM workspaces WHERE id = ?", (candidate,)).fetchone()
             assert row is not None
             return self._row_to_workspace(row)
 
-    def list_workspaces(self) -> list[dict[str, Any]]:
+    def list_workspaces(
+        self,
+        *,
+        owner_id: str | None = None,
+        filter_owner: bool = False,
+    ) -> list[dict[str, Any]]:
+        where_sql = ""
+        params: list[Any] = []
+        if filter_owner:
+            if owner_id is None:
+                where_sql = "WHERE w.owner_id IS NULL"
+            else:
+                where_sql = "WHERE w.owner_id = ?"
+                params.append(owner_id)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT w.*, COUNT(d.id) AS document_count
                 FROM workspaces w
                 LEFT JOIN documents d ON d.workspace_id = w.id
+                {where_sql}
                 GROUP BY w.id
                 ORDER BY w.is_sample ASC, w.created_at ASC
-                """
+                """,
+                params,
             ).fetchall()
             result = []
             for row in rows:
@@ -477,6 +661,23 @@ class WorkspaceStore:
                 item["document_count"] = int(row["document_count"])
                 result.append(item)
             return result
+
+    def get_workspace_owner(self, workspace_id: str) -> str | None:
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT owner_id FROM workspaces WHERE id = ?",
+                (wid,),
+            ).fetchone()
+            if row is None or row["owner_id"] is None:
+                return None
+            return str(row["owner_id"])
+
+    def workspace_exists(self, workspace_id: str) -> bool:
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM workspaces WHERE id = ?", (wid,)).fetchone()
+            return row is not None
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         wid = validate_workspace_id(workspace_id)

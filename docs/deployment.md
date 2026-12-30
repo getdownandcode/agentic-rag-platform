@@ -39,7 +39,25 @@ Run `docker compose up -d` for local PostgreSQL and Qdrant, then configure the A
 
 For AWS, create a zero-spend budget alert first and verify the account's active allowances and hard spend controls. A budget alert reports spending and does not cap charges by itself. Amplify Basic can host the built React app with an allowance that pauses at its limits. Its backend database is accessed through Amplify's managed interface. Keep the Python model service separately hosted unless the AWS account explicitly covers its compute and storage. See [Amplify pricing](https://aws.amazon.com/amplify/pricing/) and [AWS Free Tier tracking](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/tracking-free-tier-usage.html).
 
-For a private corpus, restrict ingress with your identity provider, use HTTPS, and assign the API a PostgreSQL role with only the privileges it needs. Store credentials in the host secret manager. The public demo config assumes a public corpus, and has no tenant authorization layer.
+For a private corpus, restrict ingress with your identity provider or enable the built-in account and workspace ownership layer (`RAG_AUTH_ENABLED=true`, `RAG_UPLOADS_ENABLED=true`), use HTTPS, and assign the API a PostgreSQL role with only the privileges it needs. Store credentials in the host secret manager. The public demo config assumes a public corpus and uses ephemeral anonymous sandboxes rather than permanent accounts.
+
+## Permanent accounts & workspace ownership
+
+When deploying for regular hosted multi-user use, enable permanent accounts and per-user workspace ownership instead of anonymous sandboxes:
+
+| Setting | Env variable | Default | Notes |
+| --- | --- | --- | --- |
+| Enable accounts | `RAG_AUTH_ENABLED` | `false` | Requires authentication on all private workspace, document, conversation, and chat routes; takes precedence over `RAG_SANDBOX_MODE` when `RAG_UPLOADS_ENABLED=true` |
+| Allow self-registration | `RAG_ALLOW_REGISTRATION` | `true` | Set to `false` for invite-only or pre-provisioned deployments (`POST /api/auth/register` returns HTTP `403`) |
+| Session lifetime | `RAG_AUTH_SESSION_TTL_SECONDS` | `604800` (7 days) | Bounded between `300` and `2592000` (30 days); stored server-side as SHA-256 token hashes in `user_sessions` |
+| Login rate limit | `RAG_AUTH_LOGIN_RATE_PER_WINDOW` | `20` | Per-IP-hash attempts per 15-minute window |
+| Registration rate limit | `RAG_AUTH_REGISTER_RATE_PER_WINDOW` | `10` | Per-IP-hash attempts per 15-minute window |
+
+Operational requirements for `RAG_AUTH_ENABLED=true`:
+
+- **HTTPS:** Always terminate TLS in front of the API in production. Session cookies (`rag_session`) use `HttpOnly`, `SameSite=Lax`, and set `Secure` automatically when `request.url.scheme == "https"` or `X-Forwarded-Proto: https`. Browser mutations under `/api/` also enforce a same-origin `Origin` / `Sec-Fetch-Site` check.
+- **Persistent disk and backups:** Account records, hashed passwords (`scrypt`), session token hashes, workspaces, chunks, and conversations live in `RAG_WORKSPACE_DB_PATH` (default `<storage_dir>/platform.db`), and uploaded source files live under `<storage_dir>/files`. Mount persistent storage and schedule regular backups of both the SQLite database (using `.backup` or `VACUUM INTO`) and uploaded files directory.
+- **Single-instance vs. multi-instance:** The built-in SQLite + local disk storage is intended for single-instance deployments (or single-writer container deployments with a persistent volume). Multi-instance horizontal production deployments require migrating account/workspace metadata and uploaded files to a shared relational database and shared object storage rather than a single local SQLite file.
 
 ## Release plus EvalGate
 

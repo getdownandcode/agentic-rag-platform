@@ -165,6 +165,18 @@ export function clearWorkspaceConversationStorage(storage, workspaceId) {
   writeActiveConversationId(storage, workspaceId, '');
 }
 
+export function clearAllConversationStorage(storage) {
+  if (!storage || typeof storage.removeItem !== 'function') {
+    return;
+  }
+  try {
+    storage.removeItem(ACTIVE_CONVERSATIONS_KEY);
+    storage.removeItem(SAMPLE_CONVERSATIONS_KEY);
+  } catch {
+    // Ignore restricted storage errors.
+  }
+}
+
 export function readSampleConversationState(storage) {
   const empty = { conversations: [], messagesById: {}, activeId: '' };
   const parsed = readJsonObject(storage, SAMPLE_CONVERSATIONS_KEY);

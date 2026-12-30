@@ -2664,3 +2664,108 @@ label[for] {
     transition: none;
   }
 }
+
+/* Account authentication gate & header account controls */
+
+.header-account {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 8px;
+  border-left: 1px solid var(--cf-line);
+}
+
+.header-user-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem; /* 13px */
+  font-weight: 500;
+  color: var(--cf-text-subtle);
+}
+
+.auth-gate-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background-color: var(--cf-elevated);
+}
+
+.auth-gate-card {
+  width: min(420px, 100%);
+  padding: 28px 26px 24px;
+  background-color: var(--cf-base);
+  border: 1px solid var(--cf-line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+}
+
+.auth-gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 18px;
+}
+
+.auth-gate-title {
+  margin: 0 0 6px;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--cf-text-strong);
+}
+
+.auth-gate-subtitle {
+  margin: 0 0 20px;
+  font-size: 0.875rem;
+  color: var(--cf-text-subtle);
+  line-height: 1.5;
+}
+
+.auth-gate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.auth-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--cf-text-strong);
+}
+
+.auth-error {
+  margin: 0;
+  padding: 9px 11px;
+  background-color: var(--status-danger-bg);
+  border: 1px solid var(--status-danger-border);
+  border-radius: var(--radius-md);
+  color: var(--status-danger-text);
+  font-size: 0.84375rem;
+  line-height: 1.45;
+}
+
+.auth-submit-btn {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.auth-switch {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--cf-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  color: var(--cf-text-subtle);
+}

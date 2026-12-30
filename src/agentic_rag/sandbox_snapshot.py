@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import io
 import json
-import os
 import re
 import sqlite3
 import tempfile
@@ -15,12 +14,12 @@ import uuid
 import zipfile
 from contextvars import ContextVar
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from starlette.datastructures import Headers, MutableHeaders
+from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 
+from agentic_rag.auth import same_origin_mutation as _same_origin_mutation
 from agentic_rag.config import Settings
 from agentic_rag.indexer import WorkspaceIndexer
 from agentic_rag.sandbox_blob import Budget, Objects, StorageConflict, current_budget, unavailable
@@ -184,33 +183,6 @@ class Snapshot:
             self.store.close()
         if self.tmp:
             self.tmp.cleanup()
-
-
-def _same_origin_mutation(scope) -> bool:
-    """Defend cookie-authenticated browser mutations beyond SameSite=Lax alone."""
-    if scope["method"] not in {"POST", "PUT", "PATCH", "DELETE"}:
-        return True
-    headers = Headers(scope=scope)
-    origin = headers.get("origin")
-    if not origin:
-        # Direct API clients do not supply Fetch Metadata; browser cross-site
-        # navigations/forms, when supplied, should never mutate this workspace.
-        return headers.get("sec-fetch-site") not in {"cross-site", "same-site"}
-    try:
-        requested = urlsplit(origin)
-    except ValueError:
-        return False
-    host = headers.get("host", "")
-    scheme = scope.get("scheme", "https")
-    if os.environ.get("VERCEL") == "1":
-        # Vercel's HTTPS frontend supplies the request's original Host. Do not
-        # allow a separate client-controlled forwarded host to authorize Origin.
-        scheme = "https"
-    return bool(
-        requested.scheme == scheme
-        and requested.netloc.casefold() == host.casefold()
-        and not (requested.path or requested.query or requested.fragment)
-    )
 
 
 class HostedSandboxMiddleware:

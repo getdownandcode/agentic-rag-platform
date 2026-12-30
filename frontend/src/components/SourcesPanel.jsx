@@ -113,7 +113,7 @@ function PreviewTable({ table, rowStart, rowEnd, firstCitedRef }) {
   );
 }
 
-function LocationPreview({ workspaceId, citation }) {
+function LocationPreview({ workspaceId, citation, onUnauthorized }) {
   const [state, setState] = useState({ key: '', status: 'idle', data: null, error: '' });
   const [retryToken, setRetryToken] = useState(0);
   const cacheRef = useRef(new Map());
@@ -174,6 +174,10 @@ function LocationPreview({ workspaceId, citation }) {
         if (controller.signal.aborted) {
           return;
         }
+        if (error?.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
         setState({
           key: cacheKey,
           status: 'error',
@@ -183,7 +187,7 @@ function LocationPreview({ workspaceId, citation }) {
       });
 
     return () => controller.abort();
-  }, [cacheKey, workspaceId, citation, retryToken]);
+  }, [cacheKey, workspaceId, citation, retryToken, onUnauthorized]);
 
   useEffect(() => {
     if (view.status !== 'ready' || !view.data) {
@@ -334,6 +338,7 @@ function SourcesBody({
   onSelectCitationCard,
   onJumpBack,
   onClose,
+  onUnauthorized,
   closeButtonRef,
   showCloseButton,
   canJumpBack,
@@ -417,7 +422,11 @@ function SourcesBody({
         ) : (
           <>
             {activeCitation && activeCitation.document_id ? (
-              <LocationPreview workspaceId={workspaceId} citation={activeCitation} />
+              <LocationPreview
+                workspaceId={workspaceId}
+                citation={activeCitation}
+                onUnauthorized={onUnauthorized}
+              />
             ) : null}
 
             <ol className="citation-list">
@@ -529,6 +538,7 @@ export function SourcesPanel({
   onSelectCitationCard,
   onJumpBack,
   onClose,
+  onUnauthorized,
 }) {
   const closeButtonRef = useRef(null);
   const drawerRef = useRef(null);
@@ -602,6 +612,7 @@ export function SourcesPanel({
           canJumpBack={canJumpBack}
           onJumpBack={onJumpBack}
           onClose={onClose}
+          onUnauthorized={onUnauthorized}
           showCloseButton
         />
       </aside>
@@ -634,6 +645,7 @@ export function SourcesPanel({
           canJumpBack={canJumpBack}
           onJumpBack={onJumpBack}
           onClose={onClose}
+          onUnauthorized={onUnauthorized}
           closeButtonRef={closeButtonRef}
           showCloseButton
         />

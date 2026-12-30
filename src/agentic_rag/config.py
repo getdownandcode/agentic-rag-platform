@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     sandbox_uploads_per_window: int = Field(default=10, ge=1, le=200)
     sandbox_chats_per_window: int = Field(default=60, ge=1, le=500)
 
+    # Permanent account authentication & workspace ownership settings (default off)
+    auth_enabled: bool = False
+    allow_registration: bool = True
+    auth_session_ttl_seconds: int = Field(default=7 * 86400, ge=300, le=30 * 86400)
+    auth_login_rate_per_window: int = Field(default=20, ge=1, le=500)
+    auth_register_rate_per_window: int = Field(default=10, ge=1, le=200)
+
     # LLM provider settings (API secrets do NOT use RAG_ prefix)
     llm_provider: LLMProviderName = "auto"
     allow_extractive_fallback: bool = False
