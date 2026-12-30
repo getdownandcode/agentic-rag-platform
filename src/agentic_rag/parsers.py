@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import re
 import shutil
 import subprocess
+import time
 import uuid
 import zipfile
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -40,6 +45,15 @@ _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,80}$")
 _TOP_LEVEL_PDF_HEADING_RE = re.compile(r"^\d+\.\s+[A-Z][^\n]{2,78}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _NUMERIC_CLEAN_RE = re.compile(r"^[+-]?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
+_MAX_DOCX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+_MAX_DOCX_MEMBERS = 2048
+_MAX_PDF_PAGES = 300
+_MAX_PDF_PAGE_CHARS = 100_000
+_MAX_PDF_TEXT_CHARS = 2_000_000
+_MAX_PDF_OUTPUT_BYTES = 8 * 1024 * 1024
+_MAX_PDF_STREAM_BYTES = 16 * 1024 * 1024
+_MAX_PDF_EXTRACTION_SECONDS = 45.0
+
 _CHUNK_NAMESPACE = uuid.UUID("72b4e5a1-3c9f-51d0-9b48-11f90c2e6a42")
 
 
@@ -86,8 +100,23 @@ def validate_file_bytes(file_format: str, content: bytes) -> None:
         raise UnsupportedFormatError(
             "File does not appear to be a valid PDF (%PDF- header missing)."
         )
-    if file_format == "docx" and not content[:4].startswith(b"PK"):
-        raise UnsupportedFormatError("File does not appear to be a valid DOCX archive.")
+    if file_format == "docx":
+        if not content[:4].startswith(b"PK"):
+            raise UnsupportedFormatError("File does not appear to be a valid DOCX archive.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                files = archive.infolist()
+                if (
+                    len(files) > _MAX_DOCX_MEMBERS
+                    or sum(f.file_size for f in files) > _MAX_DOCX_UNCOMPRESSED_BYTES
+                ):
+                    raise UnsupportedFormatError("DOCX contents exceed the safe extraction limits.")
+                if "word/document.xml" not in archive.namelist():
+                    raise UnsupportedFormatError("DOCX is missing its main document.")
+        except zipfile.BadZipFile as exc:
+            raise UnsupportedFormatError(
+                "File does not appear to be a valid DOCX archive."
+            ) from exc
     if file_format in {"txt", "md", "csv"} and b"\x00" in content[:4096]:
         raise UnsupportedFormatError(f"Binary NUL bytes found in {file_format.upper()} file.")
 
@@ -117,6 +146,8 @@ def parse_numeric_value(raw: Any) -> Decimal | None:
 
 
 def _split_long_block(text: str, *, max_chars: int = 1200, overlap_chars: int = 160) -> list[str]:
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive.")
     stripped = text.strip()
     if not stripped:
         return []
@@ -171,7 +202,21 @@ def _split_long_block(text: str, *, max_chars: int = 1200, overlap_chars: int = 
         current_len += len(para) if len(current) == 1 else len(para) + 2
 
     flush()
-    return chunks
+    # Very long unbroken tokens and paragraph overlap can exceed max_chars. Keep
+    # their complete text, but never feed an unbounded chunk to the index/model.
+    overlap = max(0, min(overlap_chars, max_chars // 3))
+    bounded: list[str] = []
+    for chunk in chunks:
+        if len(chunk) <= max_chars:
+            bounded.append(chunk)
+        else:
+            start = 0
+            while start < len(chunk):
+                bounded.append(chunk[start : start + max_chars])
+                if start + max_chars >= len(chunk):
+                    break
+                start += max_chars - overlap
+    return bounded
 
 
 def _looks_like_heading(line: str) -> bool:
@@ -525,6 +570,94 @@ def _page_text_to_chunks(
     return page_chunks
 
 
+def _check_pdf_page_count(count: int) -> None:
+    if count > _MAX_PDF_PAGES:
+        raise UnsupportedFormatError(
+            f"PDF contains more than {_MAX_PDF_PAGES} pages. Split it into smaller documents."
+        )
+
+
+def _check_pdf_text_limit(raw_page: str, total_chars: int) -> int:
+    total = total_chars + len(raw_page)
+    if len(raw_page) > _MAX_PDF_PAGE_CHARS or total > _MAX_PDF_TEXT_CHARS:
+        raise UnsupportedFormatError(
+            "PDF text exceeds the safe extraction limit. Split the document."
+        )
+    return total
+
+
+def _run_pdf_text_process(command: list[str]) -> str | None:
+    """Drain only bounded output; kill a slow or oversized extractor without retaining stderr."""
+    deadline = time.monotonic() + _MAX_PDF_EXTRACTION_SECONDS
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        # A blocking pipe read runs separately so the same hard timeout also
+        # applies on platforms where selectors cannot wait on subprocess pipes.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(proc.stdout.read, _MAX_PDF_OUTPUT_BYTES + 1)
+            try:
+                raw = future.result(timeout=max(0, deadline - time.monotonic()))
+                if len(raw) > _MAX_PDF_OUTPUT_BYTES:
+                    raise UnsupportedFormatError(
+                        "PDF text exceeds the safe extraction limit. Split the document."
+                    )
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                raise UnsupportedFormatError(
+                    "PDF extraction exceeded its time limit. Split the document."
+                ) from exc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            if proc.returncode != 0:
+                return None
+            return raw.decode("utf-8", errors="replace")
+
+
+@contextmanager
+def _bounded_pdf_reader(path: Path) -> Iterator[Any]:
+    """Apply pypdf's scoped security limits without changing other readers globally."""
+    from pypdf import PdfReader, apply_configuration
+    from pypdf.errors import LimitReachedError, PdfReadError
+
+    size = _MAX_PDF_STREAM_BYTES
+    try:
+        with apply_configuration(
+            maximum_declared_stream_length=size,
+            array_based_stream_maximum_output_length=size,
+            jbig2_maximum_output_length=size,
+            lzw_maximum_output_length=size,
+            run_length_maximum_output_length=size,
+            zlib_maximum_output_length=size,
+            brotli_maximum_output_length=size,
+            image_maximum_buffer_size=size,
+            stream_decoding_work_maximum_length=4 * size,
+            stream_parsing_work_maximum_count=300_000,
+            page_tree_maximum_entries=max(1000, 8 * _MAX_PDF_PAGES),
+            page_tree_maximum_depth=64,
+            page_tree_maximum_page_entries=150_000,
+            xform_maximum_invocations_per_extraction=1000,
+        ):
+            with PdfReader(
+                str(path),
+                xref_stream_maximum_entries=100_000,
+                xref_rebuild_maximum_entries=100_000,
+            ) as reader:
+                if reader.is_encrypted:
+                    raise UnsupportedFormatError(
+                        "Password-protected PDFs are not supported. Upload an unlocked copy."
+                    )
+                _check_pdf_page_count(len(reader.pages))
+                yield reader
+    except (LimitReachedError, MemoryError, RecursionError) as exc:
+        raise UnsupportedFormatError(
+            "PDF exceeds the safe extraction limits. Split the document."
+        ) from exc
+    except PdfReadError as exc:
+        raise UnsupportedFormatError("PDF is malformed or could not be read safely.") from exc
+
+
 def _parse_pdf_pdftotext(
     path: Path,
     *,
@@ -535,19 +668,33 @@ def _parse_pdf_pdftotext(
     pdftotext = shutil.which("pdftotext")
     if pdftotext is None:
         return []
-    proc = subprocess.run(
-        [pdftotext, "-layout", str(path), "-"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+    # Request one extra page to detect oversized PDFs instead of silently
+    # truncating them or processing arbitrarily many pages.
+    output = _run_pdf_text_process(
+        [
+            pdftotext,
+            "-enc",
+            "UTF-8",
+            "-layout",
+            "-f",
+            "1",
+            "-l",
+            str(_MAX_PDF_PAGES + 1),
+            str(path),
+            "-",
+        ]
     )
-    if proc.returncode != 0:
+    if output is None:
         return []
 
-    raw_pages = proc.stdout.split("\f")
+    raw_pages = output.split("\f")
+    if raw_pages and not raw_pages[-1].strip():
+        raw_pages.pop()  # pdftotext writes a closing page delimiter.
+    _check_pdf_page_count(len(raw_pages))
     chunks: list[StoredChunkInput] = []
+    total_chars = 0
     for page_no, raw_page in enumerate(raw_pages, start=1):
+        total_chars = _check_pdf_text_limit(raw_page, total_chars)
         chunks.extend(
             _page_text_to_chunks(
                 raw_page,
@@ -568,24 +715,34 @@ def _parse_pdf_pypdf(
     document_id: str,
     max_chars: int = 1200,
 ) -> list[StoredChunkInput]:
+    chunks: list[StoredChunkInput] = []
+    total_chars = 0
+    deadline = time.monotonic() + _MAX_PDF_EXTRACTION_SECONDS
     try:
-        from pypdf import PdfReader
+        with _bounded_pdf_reader(path) as reader:
+            for page_no, page in enumerate(reader.pages, start=1):
+                if time.monotonic() > deadline:
+                    raise UnsupportedFormatError(
+                        "PDF extraction exceeded its time limit. Split the document."
+                    )
+                raw_page = page.extract_text() or ""
+                if time.monotonic() > deadline:
+                    raise UnsupportedFormatError(
+                        "PDF extraction exceeded its time limit. Split the document."
+                    )
+                total_chars = _check_pdf_text_limit(raw_page, total_chars)
+                chunks.extend(
+                    _page_text_to_chunks(
+                        raw_page,
+                        page_no=page_no,
+                        workspace_id=workspace_id,
+                        document_id=document_id,
+                        start_ord=len(chunks),
+                        max_chars=max_chars,
+                    )
+                )
     except ImportError:
         return []
-    reader = PdfReader(str(path))
-    chunks: list[StoredChunkInput] = []
-    for page_no, page in enumerate(reader.pages, start=1):
-        raw_page = page.extract_text() or ""
-        chunks.extend(
-            _page_text_to_chunks(
-                raw_page,
-                page_no=page_no,
-                workspace_id=workspace_id,
-                document_id=document_id,
-                start_ord=len(chunks),
-                max_chars=max_chars,
-            )
-        )
     return chunks
 
 
@@ -599,6 +756,10 @@ def _parse_pdf_docling(
 ) -> list[StoredChunkInput]:
     from agentic_rag.ingest import extract_chunks_from_pdf
 
+    # Even the optional local advanced parser must respect the PDF page cap.
+    with _bounded_pdf_reader(path):
+        pass
+
     doc_chunks = extract_chunks_from_pdf(
         path,
         company="Workspace Document",
@@ -609,7 +770,16 @@ def _parse_pdf_docling(
         overlap_chars=150,
     )
     chunks: list[StoredChunkInput] = []
+    page_lengths: dict[int, int] = {}
+    total_chars = 0
     for item in doc_chunks:
+        _check_pdf_page_count(item.page)
+        total_chars = _check_pdf_text_limit(item.text, total_chars)
+        page_lengths[item.page] = page_lengths.get(item.page, 0) + len(item.text)
+        if page_lengths[item.page] > _MAX_PDF_PAGE_CHARS:
+            raise UnsupportedFormatError(
+                "PDF text exceeds the safe extraction limit. Split the document."
+            )
         section = item.title.strip() or None
         loc = f"Page {item.page}" + (f" · {section}" if section else "")
         chunks.append(
@@ -658,23 +828,39 @@ def _parse_pdf(
     )
     if chunks:
         return chunks
-    return _parse_pdf_docling(
-        path,
-        workspace_id=workspace_id,
-        document_id=document_id,
-        filename=filename,
-        max_chars=max_chars,
-    )
+    try:
+        return _parse_pdf_docling(
+            path,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            filename=filename,
+            max_chars=max_chars,
+        )
+    except ImportError as exc:
+        raise ValueError(
+            "No readable PDF text was found. Upload a searchable PDF or run OCR before uploading."
+        ) from exc
 
 
 def _normalize_headers(raw_headers: list[str]) -> list[str]:
-    seen: dict[str, int] = {}
+    names = [header.strip() or f"column_{idx}" for idx, header in enumerate(raw_headers, start=1)]
+    reserved = {name.casefold() for name in names}
+    seen: set[str] = set()
     cleaned: list[str] = []
-    for idx, header in enumerate(raw_headers, start=1):
-        name = header.strip() or f"column_{idx}"
-        count = seen.get(name.lower(), 0)
-        seen[name.lower()] = count + 1
-        cleaned.append(name if count == 0 else f"{name}_{count + 1}")
+    next_suffix: dict[str, int] = {}
+    for name in names:
+        key = name.casefold()
+        if key not in seen:
+            chosen = name
+        else:
+            suffix = next_suffix.get(key, 2)
+            chosen = f"{name}_{suffix}"
+            while chosen.casefold() in reserved or chosen.casefold() in seen:
+                suffix += 1
+                chosen = f"{name}_{suffix}"
+            next_suffix[key] = suffix + 1
+        seen.add(chosen.casefold())
+        cleaned.append(chosen)
     return cleaned
 
 
@@ -686,7 +872,7 @@ def _parse_csv(
     rows_per_chunk: int = 12,
 ) -> ParseResult:
     raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
-    reader = csv.reader(raw_text.splitlines())
+    reader = csv.reader(io.StringIO(raw_text, newline=""))
     raw_rows = list(reader)
     if not raw_rows:
         return ParseResult(chunks=[], table=None)
@@ -699,6 +885,8 @@ def _parse_csv(
     for row_number, raw_row in enumerate(raw_rows[1:], start=2):
         if not any(cell.strip() for cell in raw_row):
             continue
+        if len(raw_row) > len(headers) and any(cell.strip() for cell in raw_row[len(headers) :]):
+            raise ValueError(f"CSV row {row_number} has values beyond the header columns.")
         padded = list(raw_row) + [""] * max(0, len(headers) - len(raw_row))
         record: dict[str, str] = {}
         for col, val in zip(headers, padded[: len(headers)], strict=True):

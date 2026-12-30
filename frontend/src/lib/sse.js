@@ -602,7 +602,7 @@ export async function streamChat({
 
   const handleRawEvent = (rawEvent) => {
     const parsed = parseChatSseEvent(rawEvent);
-    if (!parsed || outcome) {
+    if (!parsed || outcome || signal?.aborted) {
       return;
     }
     if (parsed.type === 'status') {
@@ -663,12 +663,12 @@ export async function streamChat({
     try {
       while (true) {
         if (signal?.aborted) {
-          await cancelReader();
+          void cancelReader();
           return { outcome: 'aborted' };
         }
         const { value, done } = await reader.read();
         if (signal?.aborted) {
-          await cancelReader();
+          void cancelReader();
           return { outcome: 'aborted' };
         }
         if (done) {
@@ -678,13 +678,18 @@ export async function streamChat({
         if (value) {
           const decoded = typeof value === 'string' ? value : decoder.decode(value, { stream: true });
           parser.feed(decoded);
+          if (outcome) {
+            // A terminal event completes the protocol even if the transport never closes.
+            void cancelReader();
+            break;
+          }
         }
       }
-      const trailing = decoder.decode();
-      if (trailing) {
-        parser.feed(trailing);
+      if (!outcome) {
+        const trailing = decoder.decode();
+        if (trailing) parser.feed(trailing);
+        parser.flush();
       }
-      parser.flush();
     } catch (error) {
       if (isAbortError(error, signal)) {
         return { outcome: 'aborted' };
@@ -703,7 +708,7 @@ export async function streamChat({
     }
   }
 
-  if (signal?.aborted) {
+  if (signal?.aborted && !outcome) {
     return { outcome: 'aborted' };
   }
 

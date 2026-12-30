@@ -202,6 +202,23 @@ export function hasSampleCollection(activeWorkspace, documents = []) {
   );
 }
 
+export function workspaceDraft(drafts, workspaceId) {
+  return Object.hasOwn(drafts, workspaceId) && typeof drafts[workspaceId] === 'string'
+    ? drafts[workspaceId] : '';
+}
+
+export function updateWorkspaceDraft(drafts, workspaceId, value) {
+  const next = { ...drafts };
+  if (value) next[workspaceId] = value;
+  else delete next[workspaceId];
+  return next;
+}
+
+export function canAskWorkspace({ workspaceId, inventoryWorkspaceId, readyCount, loading, resetting }) {
+  return Boolean(workspaceId && workspaceId === inventoryWorkspaceId
+    && readyCount > 0 && !loading && !resetting);
+}
+
 export function formatTimeRemaining(expiresAtIso, nowMs = Date.now()) {
   if (typeof expiresAtIso !== 'string' || !expiresAtIso.trim()) {
     return '';

@@ -573,9 +573,9 @@ export function LibrarySidebar({
         return;
       }
       if (event.key === 'Tab' && drawerRef.current) {
-        const focusable = drawerRef.current.querySelectorAll(
+        const focusable = [...drawerRef.current.querySelectorAll(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
-        );
+        )].filter((element) => element.getClientRects().length > 0);
         if (focusable.length === 0) return;
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
@@ -585,7 +585,8 @@ export function LibrarySidebar({
         ) {
           event.preventDefault();
           last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
+        } else if (!event.shiftKey && (document.activeElement === last
+            || !drawerRef.current.contains(document.activeElement))) {
           event.preventDefault();
           first.focus();
         }

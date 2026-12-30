@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import queue
+import sqlite3
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -271,29 +273,48 @@ class WorkspaceIndexer:
         self._deleted_lock = threading.Lock()
         self._deleted_ids: set[str] = set()
         self._worker: threading.Thread | None = None
+        self._lifecycle_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._files_root = (settings.effective_storage_dir / "files").resolve()
 
-    def start(self) -> None:
-        """Start the single background indexing worker and recover interrupted jobs."""
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self._stop_event.clear()
-        for job_id, ws_id, doc_id in self.store.recover_stuck_jobs():
-            self._queue.put((job_id, ws_id, doc_id))
-        self._worker = threading.Thread(
-            target=self._run_loop,
-            name="rag-indexer-worker",
-            daemon=True,
-        )
-        self._worker.start()
+    def start(self) -> bool:
+        """Start one worker and recover persisted jobs exactly once for its lifecycle."""
+        with self._lifecycle_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return False
+            # The previous worker may have stopped before draining its queue or
+            # sentinel. The database owns pending jobs; reconstruct from it.
+            self._queue = queue.Queue()
+            self._stop_event.clear()
+            for job_id, ws_id, doc_id in self.store.recover_stuck_jobs():
+                self._queue.put((job_id, ws_id, doc_id))
+            self._worker = threading.Thread(
+                target=self._run_loop,
+                name="rag-indexer-worker",
+                daemon=True,
+            )
+            self._worker.start()
+            return True
 
     def stop(self, timeout: float = 5.0) -> None:
-        self._stop_event.set()
-        self._queue.put(None)
-        if self._worker is not None:
-            self._worker.join(timeout=timeout)
-            self._worker = None
+        with self._lifecycle_lock:
+            worker = self._worker
+            if worker is None:
+                return
+            self._stop_event.set()
+            self._queue.put(None)
+            worker.join(timeout=timeout)
+            # Never discard a still-running worker and start a second one.
+            if not worker.is_alive():
+                self._worker = None
+
+    def _schedule(self, job: tuple[str, str, str], *, start_worker: bool) -> None:
+        with self._lifecycle_lock:
+            # A fresh startup already queues every persisted pending job,
+            # including the caller's new job.
+            if start_worker and self.start():
+                return
+            self._queue.put(job)
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -346,27 +367,36 @@ class WorkspaceIndexer:
         if existing is not None:
             return existing, True
 
-        doc = self.store.create_document(
-            workspace_id=workspace_id,
-            filename=safe_name,
-            file_format=file_format,
-            media_type=FORMAT_MEDIA_TYPES[file_format],
-            sha256=digest,
-            size_bytes=len(content),
-            storage_path=None,
-            metadata=metadata,
-            status="queued",
-        )
-        target = self._storage_target(workspace_id, doc["id"], safe_name)
-        target.write_bytes(content)
-
-        # Persist storage_path directly inside documents table.
-        with self.store._lock, self.store._connect() as conn:
-            conn.execute(
-                "UPDATE documents SET storage_path = ? WHERE id = ? AND workspace_id = ?",
-                (str(target), doc["id"], workspace_id),
+        # Persist the original before making its DB row visible. A concurrent
+        # duplicate may win the unique digest constraint; discard only our own
+        # candidate file and use the winner's document.
+        doc_id = uuid.uuid4().hex
+        target = self._storage_target(workspace_id, doc_id, safe_name)
+        try:
+            target.write_bytes(content)
+            doc = self.store.create_document(
+                workspace_id=workspace_id,
+                document_id=doc_id,
+                filename=safe_name,
+                file_format=file_format,
+                media_type=FORMAT_MEDIA_TYPES[file_format],
+                sha256=digest,
+                size_bytes=len(content),
+                storage_path=str(target),
+                metadata=metadata,
+                status="queued",
             )
-        doc["storage_path"] = str(target)
+        except Exception as exc:
+            try:
+                target.unlink(missing_ok=True)
+                target.parent.rmdir()
+            except OSError:
+                logger.warning("Could not remove an unindexed upload candidate.")
+            if isinstance(exc, sqlite3.IntegrityError):
+                existing = self.store.find_document_by_hash(workspace_id, digest)
+                if existing is not None:
+                    return existing, True
+            raise
 
         job = self.store.enqueue_job(workspace_id, doc["id"])
         with self._deleted_lock:
@@ -375,9 +405,7 @@ class WorkspaceIndexer:
             self._process_job(job["id"], workspace_id, doc["id"])
             refreshed = self.store.get_document(workspace_id, doc["id"])
             return refreshed or doc, False
-        if start_worker:
-            self.start()
-        self._queue.put((job["id"], workspace_id, doc["id"]))
+        self._schedule((job["id"], workspace_id, doc["id"]), start_worker=start_worker)
         return doc, False
 
     def enqueue_retry(
@@ -397,9 +425,7 @@ class WorkspaceIndexer:
         if run_sync:
             self._process_job(job["id"], workspace_id, document_id)
             return self.store.get_document(workspace_id, document_id)
-        if start_worker:
-            self.start()
-        self._queue.put((job["id"], workspace_id, document_id))
+        self._schedule((job["id"], workspace_id, document_id), start_worker=start_worker)
         return self.store.get_document(workspace_id, document_id)
 
     def _process_job(self, job_id: str, workspace_id: str, document_id: str) -> None:
@@ -409,7 +435,8 @@ class WorkspaceIndexer:
         if doc is None:
             return
 
-        self.store.mark_job_started(job_id, workspace_id, document_id)
+        if not self.store.mark_job_started(job_id, workspace_id, document_id):
+            return
         try:
             storage_path = doc.get("storage_path")
             if not storage_path or not Path(storage_path).is_file():
@@ -475,10 +502,10 @@ class WorkspaceIndexer:
     def delete_document(self, workspace_id: str, document_id: str) -> dict[str, Any] | None:
         """Remove document DB rows, chunks, table rows, Qdrant vectors, and stored file."""
         with self._deleted_lock:
+            doc = self.store.delete_document(workspace_id, document_id)
+            if doc is None:
+                return None
             self._deleted_ids.add(document_id)
-        doc = self.store.delete_document(workspace_id, document_id)
-        if doc is None:
-            return None
         try:
             self.qdrant_index.delete_document_vectors(
                 workspace_id=workspace_id, document_id=document_id

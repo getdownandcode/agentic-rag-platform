@@ -121,3 +121,17 @@ def topic_matcher(query_terms: Sequence[str]) -> Callable[[Sequence[str]], bool]
         return False
 
     return supported
+
+
+def topic_affinity(query_terms: Sequence[str]) -> Callable[[Sequence[str]], float]:
+    """Mean best matching concept cosine for a confidence-based recall rescue."""
+    encode_word = lru_cache(maxsize=512)(encoder().encode)
+    queries = [similarities(encode_word(word)) for word in query_terms[:24]]
+
+    def affinity(passage_terms: Sequence[str]) -> float:
+        vectors = [encode_word(word) for word in passage_terms[:256]]
+        if not vectors or not queries:
+            return 0.0
+        return sum(max(f(v) for v in vectors) for f in queries) / len(queries)
+
+    return affinity

@@ -109,6 +109,12 @@ class SandboxManager:
             secure=is_secure,
         )
 
+    def refresh_cookie(self, response: Response, request: Request, minted: str | None) -> None:
+        """Keep the browser's signed cookie alive for the newly extended document lifetime."""
+        value = minted or request.cookies.get(SANDBOX_COOKIE_NAME)
+        if value:
+            self.attach_cookie(response, value, request, self.settings.sandbox_ttl_seconds)
+
     def _check_pair(
         self,
         *,

@@ -134,6 +134,7 @@ class Settings(BaseSettings):
     openrouter_model: str = "openrouter/free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    chat_timeout_seconds: float = Field(default=90.0, gt=0.0, le=240.0)
 
     # Financial store settings
     database_url: str | None = Field(default=None, repr=False)

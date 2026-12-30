@@ -37,7 +37,7 @@ const HARBORDESK_PROMPTS = [
 ];
 
 export const DEFAULT_CONFIG = {
-  uploads_enabled: true,
+  uploads_enabled: false,
   sandbox_mode: false,
   sandbox_ttl_seconds: 900,
   sandbox_max_docs: 6,

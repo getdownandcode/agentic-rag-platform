@@ -171,25 +171,29 @@ export async function getDocumentPreview(
 ) {
   const ws = encodeURIComponent(workspaceId);
   const id = encodeURIComponent(documentId);
-  const params = new URLSearchParams();
+  const selectors = {};
   if (page !== undefined && page !== null && page !== '') {
-    params.set('page', String(page));
+    selectors.page = page;
   }
   if (section) {
-    params.set('section', String(section));
+    selectors.section = String(section).slice(0, 300);
   }
   if (row !== undefined && row !== null && row !== '') {
-    params.set('row', String(row));
+    selectors.row = row;
   }
   if (row_end !== undefined && row_end !== null && row_end !== '') {
-    params.set('row_end', String(row_end));
+    selectors.row_end = row_end;
   }
   if (excerpt) {
-    params.set('excerpt', String(excerpt).slice(0, 300));
+    selectors.excerpt = String(excerpt).slice(0, 300);
   }
-  const query = params.toString();
-  const path = `/api/workspaces/${ws}/documents/${id}/preview${query ? `?${query}` : ''}`;
-  const { data } = await requestJson(path, options);
+  const path = `/api/workspaces/${ws}/documents/${id}/preview`;
+  const { data } = await requestJson(path, {
+    ...options,
+    method: 'POST',
+    headers: { ...options.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(selectors),
+  });
   if (!data || typeof data !== 'object') {
     return null;
   }

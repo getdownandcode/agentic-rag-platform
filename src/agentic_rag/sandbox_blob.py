@@ -11,7 +11,7 @@ import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 import httpx
 from fastapi import HTTPException
@@ -87,8 +87,14 @@ class PrivateBlob:
         # Blob returns 400 when a no-overwrite create races (412 for stale ETags).
         if r.status_code in {409, 412} or (r.status_code == 400 and previous is None):
             raise StorageConflict()
-        if r.status_code != 200 or not r.json().get("expiresAt"):
+        if r.status_code != 200:
             raise unavailable()
+        try:
+            receipt = r.json()
+            if not isinstance(receipt, dict) or not receipt.get("expiresAt"):
+                raise unavailable()
+        except ValueError:
+            raise unavailable() from None
 
 
 QuotaReason = Literal["daily_chat", "daily_upload", "daily_model", "visitor_window"]
@@ -126,7 +132,7 @@ class QuotaExceeded(HTTPException):
 
 
 class ModelBudgetExhausted(QuotaExceeded):
-    """Only this admission error may trigger an explicitly opted-in local answer."""
+    """The separate app attempt budget is exhausted, not a provider failure."""
 
     def __init__(self, retry_after: int) -> None:
         super().__init__("daily_model", retry_after, "model")
@@ -145,6 +151,29 @@ class LimitDecision(NamedTuple):
             raise QuotaExceeded(self.reason, self.retry_after, action)
 
 
+def _read_counter(record: Object | None) -> dict[str, Any]:
+    if record is None:
+        return {"total": 0, "bucket": None, "counts": {}}
+    try:
+        value = json.loads(record.data)
+        if (
+            not isinstance(value, dict)
+            or type(value.get("total")) is not int
+            or value["total"] < 0
+            or type(value.get("bucket")) is not int
+            or value["bucket"] < 0
+            or not isinstance(value.get("counts"), dict)
+            or any(
+                type(count) is not int or count < 0 or count > value["total"]
+                for count in value["counts"].values()
+            )
+        ):
+            raise unavailable()
+        return value
+    except (TypeError, ValueError):
+        raise unavailable() from None
+
+
 @dataclass(frozen=True)
 class Budget:
     objects: Objects
@@ -156,7 +185,7 @@ class Budget:
         """Avoid consuming a chat admission when today's actual model allowance is gone."""
         now_s = int(time.time() if now is None else now)
         record = self.objects.read(f"rag-v1/quota/attempt/{now_s // 86400}")
-        if record is not None and json.loads(record.data).get("total", 0) >= self.attempts_per_day:
+        if _read_counter(record)["total"] >= self.attempts_per_day:
             return LimitDecision(False, 86400 - now_s % 86400, "daily_model")
         return LimitDecision(True)
 
@@ -180,8 +209,8 @@ class Budget:
         }[action]
         for _ in range(5):
             old = self.objects.read(key)
-            counter = json.loads(old.data) if old else {}
-            total = counter.get("total", 0)
+            counter = _read_counter(old)
+            total = counter["total"]
             if total >= daily:
                 reason = {"chat": "daily_chat", "upload": "daily_upload", "attempt": "daily_model"}[
                     action

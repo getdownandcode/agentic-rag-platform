@@ -200,7 +200,10 @@ def test_openrouter_provider_calls_endpoint_without_leaking_key() -> None:
         captured["auth"] = request.headers.get("authorization")
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"ok": true}'}}]},
+            json={
+                "model": "example/free-serving-model",
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+            },
         )
 
     async def run() -> dict[str, object]:
@@ -257,59 +260,67 @@ def test_fallback_provider_fails_over_and_updates_active_model() -> None:
 def test_build_provider_selection_and_configuration_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.delenv(key, raising=False)
-    none_settings = Settings(_env_file=None, llm_provider="auto")
-    assert build_provider(none_settings) is None
-    assert describe_active_provider(none_settings) == "unconfigured"
-    assert describe_fallback_providers(none_settings) == []
 
-    all_three = Settings(
-        _env_file=None,
-        llm_provider="auto",
-        GEMINI_API_KEY="g",
-        GROQ_API_KEY="q",
-        OPENROUTER_API_KEY="o",
-    )
-    chain = build_provider(all_three)
-    assert isinstance(chain, FallbackProvider)
-    assert [type(p) for p in chain.providers] == [
-        GeminiProvider,
-        GroqProvider,
-        OpenRouterProvider,
-    ]
-    assert describe_active_provider(all_three) == "gemini"
-    assert describe_fallback_providers(all_three) == ["groq", "openrouter"]
+    async def verify():
+        # This is a configuration test; never instantiate a real proxy transport.
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200))
+        ) as client:
+            none_settings = Settings(_env_file=None, llm_provider="auto")
+            assert build_provider(none_settings, http_client=client) is None
+            assert describe_active_provider(none_settings) == "unconfigured"
+            assert describe_fallback_providers(none_settings) == []
 
-    groq_primary = Settings(
-        _env_file=None,
-        llm_provider="groq",
-        GEMINI_API_KEY="g",
-        GROQ_API_KEY="q",
-    )
-    groq_chain = build_provider(groq_primary)
-    assert isinstance(groq_chain, FallbackProvider)
-    assert [type(p) for p in groq_chain.providers] == [GroqProvider, GeminiProvider]
-    assert describe_active_provider(groq_primary) == "groq"
-    assert describe_fallback_providers(groq_primary) == ["gemini"]
+            all_three = Settings(
+                _env_file=None,
+                llm_provider="auto",
+                GEMINI_API_KEY="g",
+                GROQ_API_KEY="q",
+                OPENROUTER_API_KEY="o",
+            )
+            chain = build_provider(all_three, http_client=client)
+            assert isinstance(chain, FallbackProvider)
+            assert [type(p) for p in chain.providers] == [
+                GeminiProvider,
+                GroqProvider,
+                OpenRouterProvider,
+            ]
+            assert describe_active_provider(all_three) == "gemini"
+            assert describe_fallback_providers(all_three) == ["groq", "openrouter"]
 
-    groq_only = Settings(_env_file=None, llm_provider="auto", GROQ_API_KEY="q")
-    assert isinstance(build_provider(groq_only), GroqProvider)
-    assert describe_active_provider(groq_only) == "groq"
-    assert describe_fallback_providers(groq_only) == []
+            groq_primary = Settings(
+                _env_file=None,
+                llm_provider="groq",
+                GEMINI_API_KEY="g",
+                GROQ_API_KEY="q",
+            )
+            groq_chain = build_provider(groq_primary, http_client=client)
+            assert isinstance(groq_chain, FallbackProvider)
+            assert [type(p) for p in groq_chain.providers] == [GroqProvider, GeminiProvider]
+            assert describe_active_provider(groq_primary) == "groq"
+            assert describe_fallback_providers(groq_primary) == ["gemini"]
 
-    missing_gem = Settings(_env_file=None, llm_provider="gemini")
-    assert describe_active_provider(missing_gem) == "gemini (unconfigured)"
-    with pytest.raises(ProviderConfigurationError):
-        build_provider(missing_gem)
+            groq_only = Settings(_env_file=None, llm_provider="auto", GROQ_API_KEY="q")
+            assert isinstance(build_provider(groq_only, http_client=client), GroqProvider)
+            assert describe_active_provider(groq_only) == "groq"
+            assert describe_fallback_providers(groq_only) == []
 
-    missing_groq = Settings(_env_file=None, llm_provider="groq")
-    assert describe_active_provider(missing_groq) == "groq (unconfigured)"
-    with pytest.raises(ProviderConfigurationError):
-        build_provider(missing_groq)
+            missing_gem = Settings(_env_file=None, llm_provider="gemini")
+            assert describe_active_provider(missing_gem) == "gemini (unconfigured)"
+            with pytest.raises(ProviderConfigurationError):
+                build_provider(missing_gem, http_client=client)
 
-    missing_or = Settings(_env_file=None, llm_provider="openrouter")
-    assert describe_active_provider(missing_or) == "openrouter (unconfigured)"
-    with pytest.raises(ProviderConfigurationError):
-        build_provider(missing_or)
+            missing_groq = Settings(_env_file=None, llm_provider="groq")
+            assert describe_active_provider(missing_groq) == "groq (unconfigured)"
+            with pytest.raises(ProviderConfigurationError):
+                build_provider(missing_groq, http_client=client)
+
+            missing_or = Settings(_env_file=None, llm_provider="openrouter")
+            assert describe_active_provider(missing_or) == "openrouter (unconfigured)"
+            with pytest.raises(ProviderConfigurationError):
+                build_provider(missing_or, http_client=client)
+
+    asyncio.run(verify())
 
 
 def test_fallback_reuses_successful_groq_for_synthesis() -> None:

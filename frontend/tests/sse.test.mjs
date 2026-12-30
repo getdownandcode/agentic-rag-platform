@@ -388,6 +388,45 @@ describe('streamChat HTTP errors, incomplete EOF, and abort', () => {
     assert.equal(parseChatSseEvent({event:'answer',data:'{"answer":" ","answer_mode":"extractive"}'}).type,'error');
   });
 
+  it('returns at a terminal event even when the HTTP stream never closes', async () => {
+    for (const kind of ['answer', 'error']) {
+      let cancelled = false;
+      const content = kind === 'answer' ? { answer: 'Ready.' } : { message: 'Unavailable.' };
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`event: ${kind}\ndata: ${JSON.stringify(content)}\n\n`));
+        },
+        cancel() { cancelled = true; return new Promise(() => {}); },
+      });
+      let timer;
+      try {
+        const result = await Promise.race([
+          streamChat({ question: 'Question', fetchImpl: async () =>
+            new Response(body, { headers: { 'content-type': 'text/event-stream' } }) }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Awaited transport EOF after terminal event')), 500); }),
+        ]);
+        assert.equal(result.outcome, kind);
+        assert.equal(cancelled, true);
+      } finally { clearTimeout(timer); }
+    }
+  });
+
+  it('ignores a terminal event delivered after the user aborts from a status callback', async () => {
+    const controller = new AbortController();
+    const answers = [];
+    const result = await streamChat({
+      question: 'Question',
+      signal: controller.signal,
+      fetchImpl: async () => makeSseResponse([
+        'event: status\ndata: {"message":"Thinking"}\n\nevent: answer\ndata: {"answer":"Late answer"}\n\n',
+      ]),
+      onStatus: () => controller.abort(),
+      onAnswer: (answer) => answers.push(answer),
+    });
+    assert.equal(result.outcome, 'aborted');
+    assert.deepEqual(answers, []);
+  });
+
   it('delivers routing attempts in order before a terminal provider failure', async () => {
     const updates = [];
     await streamChat({

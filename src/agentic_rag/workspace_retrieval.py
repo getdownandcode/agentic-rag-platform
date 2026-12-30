@@ -14,11 +14,13 @@ from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
 
 logger = logging.getLogger(__name__)
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_RE = re.compile(r"[a-z](?:\+\+|#)(?![a-z0-9+#])|[a-z0-9]+")
 _FILE_EXT_TOKENS = frozenset({"pdf", "docx", "md", "markdown", "txt", "csv"})
 _RRF_K = 60
 _MIN_QDRANT_SCORE = 0.28
 _MIN_LOCAL_SCORE = 0.34
+_NAMED_TARGET_RE = re.compile(r"\b(?i:of|for|from|about)\s+([A-Z][A-Za-z0-9]{3,})\s*[?!.]*$")
+
 # Don't separate coordinates inside a quoted value or parenthesized list.
 _CLAUSE_RE = re.compile(
     r'(?P<protected>"[^"]*"|\([^()]*\))'
@@ -443,6 +445,23 @@ class WorkspaceSearcher:
         doc_list = list(document_ids) if document_ids is not None else None
         candidate_limit = max(safe_limit * 3, 24)
 
+        named = _NAMED_TARGET_RE.search(query)
+        named_term = named.group(1).lower() if named else None
+
+        def source_matches(hit: WorkspaceChunkHit) -> bool:
+            if hit.workspace_id != workspace_id:
+                return False
+            if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
+                return False
+            if named_term and named_term not in STOPWORDS:
+                return bool(
+                    re.search(
+                        rf"(?<![a-z0-9]){re.escape(named_term)}(?![a-z0-9])",
+                        f"{hit.text} {hit.heading_path or ''} {hit.filename}".lower(),
+                    )
+                )
+            return True
+
         fts_hits = self.store.search_chunks_fts(
             workspace_id,
             query,
@@ -452,9 +471,7 @@ class WorkspaceSearcher:
         fts_by_id: dict[str, WorkspaceChunkHit] = {}
         fts_rank: dict[str, int] = {}
         for rank, hit in enumerate(fts_hits, start=1):
-            if hit.workspace_id != workspace_id:
-                continue
-            if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
+            if not source_matches(hit):
                 continue
             fts_by_id[hit.chunk_id] = hit
             fts_rank[hit.chunk_id] = rank
@@ -463,6 +480,7 @@ class WorkspaceSearcher:
         vector_rank: dict[str, int] = {}
         vector_hits: dict[str, WorkspaceChunkHit] = {}
         vector_results = None
+        semantic_candidates: list[tuple[WorkspaceChunkHit, float]] = []
         model = semantic_vectors.MODEL
         min_score = _MIN_LOCAL_SCORE
         if self.qdrant_index is not None and self.qdrant_index.enabled:
@@ -495,20 +513,16 @@ class WorkspaceSearcher:
             )
             for rank, (cid, score) in enumerate(matched, start=1):
                 hit = hydrated.get(cid)
-                if hit is None or hit.workspace_id != workspace_id:
-                    continue
-                if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
+                if hit is None or not source_matches(hit):
                     continue
                 if topic_supported is not None and not topic_supported(
                     extract_query_terms(hit.text)
                 ):
+                    semantic_candidates.append((hit, float(score)))
                     continue
                 vector_hits[cid] = hit
                 vector_scores[cid] = float(score)
                 vector_rank[cid] = rank
-
-        if not fts_by_id and not vector_hits:
-            return []
 
         all_ids = set(fts_by_id) | set(vector_hits)
         scored: list[WorkspaceChunkHit] = []
@@ -539,6 +553,55 @@ class WorkspaceSearcher:
             scored.append(
                 replace(hit, score=round(final_score, 6), metadata={**hit.metadata, **retrieval})
             )
+
+        if not scored and semantic_candidates:
+            # Strong pooled similarity can express a paraphrase without half
+            # of its words individually resembling the passage. Rescue only
+            # near-top candidates with independent learned concept support.
+            affinity = semantic_vectors.topic_affinity(query_terms)
+            # Multi-word title-cased subjects are literal names, not synonyms.
+            # This is especially important if the user narrowed document scope.
+            names = [
+                " ".join(extract_query_terms(name))
+                for name in re.findall(r"\b[A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+)+\b", query)
+            ]
+            names = [name for name in names if len(name.split()) > 1]
+            top_score = semantic_candidates[0][1]
+            second = vector_results[1][1] if len(vector_results) > 1 else 0.0
+            for hit, score in semantic_candidates[:5]:
+                source = " ".join(
+                    word
+                    for word in _TOKEN_RE.findall(
+                        f"{hit.filename} {hit.heading_path or ''} {hit.text}".lower()
+                    )
+                    if word not in STOPWORDS
+                )
+                if names and not any(f" {name} " in f" {source} " for name in names):
+                    continue
+                coverage = affinity(extract_query_terms(hit.text))
+                strong = score >= 0.48 and top_score - score <= 0.07 and coverage >= 0.37
+                separated = (
+                    score == top_score
+                    and score >= 0.40
+                    and score - second >= 0.08
+                    and coverage >= 0.35
+                )
+                anchored = score >= 0.40 and coverage >= 0.50
+                if strong or separated or anchored:
+                    scored.append(
+                        replace(
+                            hit,
+                            score=round(score, 6),
+                            metadata={
+                                **hit.metadata,
+                                "retrieval_method": "semantic",
+                                "embedding_model": model,
+                                "semantic_score": round(score, 6),
+                                "semantic_concept_affinity": round(coverage, 6),
+                                "semantic_rescue": True,
+                            },
+                        )
+                    )
 
         scored.sort(key=lambda h: (-h.score, h.document_id, h.page or 0, h.row_start or 0))
         return _diversify_hits(scored, safe_limit)

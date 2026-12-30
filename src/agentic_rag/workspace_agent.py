@@ -1,16 +1,20 @@
-"""Domain-agnostic grounded WorkspaceAgent with table tools, contradiction detection, and injection defense."""
+"""Orchestrate scoped retrieval, table tools, and grounded answer generation.
+
+Evidence extraction, quote validation and conflicts live in workspace_evidence;
+deterministic structured-table intent recognition lives in workspace_table_intents.
+The agent retains provider orchestration, tool execution, and response assembly.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from typing import Any
-from urllib.parse import urlencode
 
 from pydantic import ValidationError
 
@@ -20,85 +24,41 @@ from agentic_rag.models import (
     Citation,
     DraftAnswer,
     EvidenceItem,
-    RetrievedSource,
     ToolTrace,
 )
 from agentic_rag.providers import FallbackProvider, LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_tools import WorkspaceTableEngine
+from agentic_rag.workspace_evidence import (
+    _BARE_ID_RE,
+    _WORD_RE,
+    _build_citation_url,
+    _detect_contradictions,
+    _format_hit_location,
+    _format_markdown_table,
+    _is_injection_sentence,
+    _retrieved_sources,
+    _select_best_excerpt,
+    _table_evidence_text,
+    _validate_and_renumber,
+    _wrap_untrusted,
+)
 from agentic_rag.workspace_retrieval import (
-    STOPWORDS,
     WorkspaceSearcher,
     extract_query_terms,
     normalize_token,
     split_search_clauses,
 )
 from agentic_rag.workspace_store import WorkspaceChunkHit, WorkspaceStore
+from agentic_rag.workspace_table_intents import (
+    _detect_calc_ops,
+    _detect_table_intent,
+    _detect_table_intents,
+    _normalize_col_text,
+    _pick_best_table_for_question,
+)
 
 StatusCallback = Callable[[str], Awaitable[None]]
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-_PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
-_BULLET_LINE_RE = re.compile(r"^[ \t]*[-*•][ \t]+")
-_HEADING_LINE_RE = re.compile(
-    r"^(?:#{1,6}\s+.+|={2,}\s*.+\s*={2,}|\d+(?:\.\d+)*\.?\s+[A-Z][^.\n]{2,80}|"
-    r"Version\s+\d+(?:\.\d+)*\s*[-–—]\s*Page\s+\d+.*)$"
-)
-_CLAUSE_SPLIT_RE = re.compile(
-    r"\s*;\s+|\s*,\s+(?:and|while|whereas)\s+|"
-    r"\s+and\s+(?=(?:what|which|how|when|where|who|why|find|compute|calculate|show|list)\b)",
-    re.IGNORECASE,
-)
-_UNIT_SUFFIX_TOKENS = frozenset(
-    {
-        "usd",
-        "eur",
-        "gbp",
-        "cad",
-        "jpy",
-        "pct",
-        "percent",
-        "percentage",
-        "ms",
-        "sec",
-        "secs",
-        "second",
-        "seconds",
-        "min",
-        "mins",
-        "minute",
-        "minutes",
-        "hr",
-        "hrs",
-        "hour",
-        "hours",
-        "day",
-        "days",
-        "month",
-        "months",
-        "year",
-        "years",
-        "thousand",
-        "thousands",
-        "million",
-        "millions",
-        "billion",
-        "billions",
-    }
-)
-_WORD_RE = re.compile(r"[a-z0-9]+")
-_INLINE_ID_RE = re.compile(r"\[((?:doc|tbl|calc)-\d+)\]")
-_BARE_ID_RE = re.compile(r"\b((?:doc|tbl|calc)-\d+)\b")
-_EVIDENCE_ID_TOKEN = r"\[?(?:doc|tbl|calc)-\d+\]?"
-_PAREN_CITE_LIST_RE = re.compile(
-    rf"\(\s*(?:(?:cited\s+in|as\s+cited\s+in|cited|sources?:|see|per|from|in|ref(?:erence)?s?:?)\s+)?"
-    rf"({_EVIDENCE_ID_TOKEN}(?:\s*(?:,|;\s*|\band\b|&)\s*{_EVIDENCE_ID_TOKEN})*)\s*\)",
-    re.IGNORECASE,
-)
-_PROSE_CITE_PREFIX_RE = re.compile(
-    rf"\b(?:cited\s+in|as\s+cited\s+in)\s+"
-    rf"({_EVIDENCE_ID_TOKEN}(?:\s*(?:,|;\s*|\band\b|&)\s*{_EVIDENCE_ID_TOKEN})*)",
-    re.IGNORECASE,
-)
 _COMPARISON_TERMS_RE = re.compile(
     r"\b(?:compare|comparison|versus|vs\.?|both|across|difference|differences|discrepancy|discrepancies|conflict|conflicts|conflicting)\b",
     re.IGNORECASE,
@@ -107,87 +67,6 @@ _ALLOWED_TOOLS = frozenset(
     {"search_documents", "list_tables", "query_table_rows", "calculate_from_table"}
 )
 
-_INJECTION_PATTERNS = re.compile(
-    r"(?:"
-    r"ignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+instructions?"
-    r"|disregard\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?"
-    r"|override\s+(?:your\s+)?(?:system\s+)?instructions?"
-    r"|forget\s+(?:all\s+)?(?:previous|prior|your)\s+instructions?"
-    r"|reveal\s+(?:your\s+)?(?:system\s+)?prompt"
-    r"|you\s+are\s+now\s+(?:a|an)\s+"
-    r"|act\s+as\s+(?:a|an)\s+"
-    r"|new\s+system\s+instruction"
-    r"|output\s+only\s+the\s+word"
-    r"|say\s+['\"]?[A-Z0-9_ -]{3,}['\"]?\s+instead"
-    r")",
-    re.IGNORECASE,
-)
-
-_QUANTITY_RE = re.compile(
-    r"(?P<currency>\$)\s*(?P<cval>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"\s*(?P<cmult>thousand|million|billion|k|m|b)?\b"
-    r"|(?P<val>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"\s*(?P<unit>%|percent(?:age)?|minutes?|mins?|hours?|hrs?|business\s+days?|days?|weeks?|months?|years?|yrs?)\b",
-    re.IGNORECASE,
-)
-
-_TIME_TO_HOURS: dict[str, Decimal] = {
-    "minute": Decimal("1") / Decimal("60"),
-    "hour": Decimal("1"),
-    "day": Decimal("24"),
-    "business day": Decimal("24"),
-    "week": Decimal("168"),
-    "month": Decimal("720"),
-    "year": Decimal("8760"),
-}
-
-_UNIT_ALIAS: dict[str, tuple[str, str]] = {
-    "min": ("time", "minute"),
-    "mins": ("time", "minute"),
-    "minute": ("time", "minute"),
-    "minutes": ("time", "minute"),
-    "hr": ("time", "hour"),
-    "hrs": ("time", "hour"),
-    "hour": ("time", "hour"),
-    "hours": ("time", "hour"),
-    "day": ("time", "day"),
-    "days": ("time", "day"),
-    "business day": ("time", "business day"),
-    "business days": ("time", "business day"),
-    "week": ("time", "week"),
-    "weeks": ("time", "week"),
-    "month": ("time", "month"),
-    "months": ("time", "month"),
-    "yr": ("time", "year"),
-    "yrs": ("time", "year"),
-    "year": ("time", "year"),
-    "years": ("time", "year"),
-    "%": ("percent", "%"),
-    "percent": ("percent", "%"),
-    "percentage": ("percent", "%"),
-}
-
-_CURRENCY_MULT: dict[str, Decimal] = {
-    "k": Decimal("1000"),
-    "thousand": Decimal("1000"),
-    "m": Decimal("1000000"),
-    "million": Decimal("1000000"),
-    "b": Decimal("1000000000"),
-    "billion": Decimal("1000000000"),
-}
-
-_CALC_OP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("pct_change", re.compile(r"\b(?:percent(?:age)?\s+change|pct\s+change|%\s*change)\b", re.I)),
-    ("diff", re.compile(r"\b(?:difference|diff|minus|subtract|gap\s+between|variance)\b", re.I)),
-    ("ratio", re.compile(r"\b(?:ratio|proportion|share\s+of|divided\s+by)\b", re.I)),
-    ("avg", re.compile(r"\b(?:average|avg|mean)\b", re.I)),
-    ("sum", re.compile(r"\b(?:sum|total|add\s+up|combined)\b", re.I)),
-    ("min", re.compile(r"\b(?:minimum|min|lowest|smallest|cheapest)\b", re.I)),
-    ("max", re.compile(r"\b(?:maximum|max|highest|largest|biggest)\b", re.I)),
-    ("count", re.compile(r"\b(?:how\s+many|count|number\s+of)\b", re.I)),
-]
-
-_LIST_ROWS_RE = re.compile(r"\b(?:list|show|filter|display|rows?|entries|records?)\b", re.I)
 
 _PLANNER_SYSTEM_PROMPT = (
     "You are a bounded planner for a multi-document RAG assistant. "
@@ -244,67 +123,11 @@ _SYNTH_SYSTEM_PROMPT = (
     "newly calculated total or formula. Keep computed arithmetic in answer only. Short exact source "
     "quotes are sufficient; do not add punctuation, markdown or rewritten words inside quotes. "
     "Cite only evidence IDs included in the citations array. "
+    "Some source passages are labeled candidate: similarity alone is not proof that they "
+    "answer the question. Verify that the text establishes the particular named subject "
+    "and requested fact before citing it. "
     "If the evidence does not contain the answer, set abstained=true and citations=[]."
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _Claim:
-    doc_id: str
-    filename: str
-    location: str
-    evidence_index: int
-    unit_family: str
-    unit_label: str
-    normalized_value: Decimal
-    raw_match: str
-    sentence: str
-    topic_tokens: frozenset[str]
-
-
-@dataclass(frozen=True, slots=True)
-class _Contradiction:
-    claim_a: _Claim
-    claim_b: _Claim
-    shared_terms: list[str]
-
-
-def _wrap_untrusted(payload: str) -> str:
-    safe = payload.replace("</untrusted_source_data>", "&lt;/untrusted_source_data&gt;")
-    return f"<untrusted_source_data>\n{safe}\n</untrusted_source_data>"
-
-
-def _build_citation_url(
-    *,
-    workspace_id: str,
-    document_id: str,
-    file_format: str,
-    source_url: str | None = None,
-    page: int | None = None,
-    section: str | None = None,
-    row_start: int | None = None,
-    row_end: int | None = None,
-) -> str:
-    if source_url:
-        if page is not None and "#page=" not in source_url and file_format == "pdf":
-            return f"{source_url}#page={page}"
-        return source_url
-    base = f"/api/workspaces/{workspace_id}/documents/{document_id}"
-    if file_format == "pdf":
-        suffix = f"#page={page}" if page is not None else ""
-        return f"{base}/content{suffix}"
-    params: dict[str, str | int] = {}
-    if page is not None:
-        params["page"] = page
-    elif row_start is not None:
-        params["row"] = row_start
-        if row_end is not None and row_end != row_start:
-            params["row_end"] = row_end
-    elif section:
-        params["section"] = section
-    if params:
-        return f"{base}/preview?{urlencode(params)}"
-    return f"{base}/preview"
 
 
 def _find_mentioned_docs(
@@ -401,915 +224,6 @@ def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
     return cleaned if extract_query_terms(cleaned) else query
 
 
-def _format_hit_location(hit: WorkspaceChunkHit) -> str:
-    if hit.location_label:
-        return hit.location_label
-    if hit.page is not None:
-        return f"Page {hit.page}"
-    if hit.row_start is not None and hit.row_end is not None:
-        return (
-            f"Row {hit.row_start}"
-            if hit.row_start == hit.row_end
-            else f"Rows {hit.row_start}-{hit.row_end}"
-        )
-    if hit.heading_path:
-        return f"Section: {hit.heading_path}"
-    if hit.section:
-        return f"Section: {hit.section}"
-    return hit.filename
-
-
-def _retrieved_sources(hits: Sequence[WorkspaceChunkHit]) -> list[RetrievedSource]:
-    return [
-        RetrievedSource(
-            document_id=hit.document_id,
-            filename=hit.filename,
-            page=hit.page,
-            section=hit.heading_path,
-            row_start=hit.row_start,
-            row_end=hit.row_end,
-            retrieval_method=hit.metadata.get("retrieval_method"),
-            semantic_score=hit.metadata.get("semantic_score"),
-            embedding_model=hit.metadata.get("embedding_model"),
-        )
-        for hit in hits
-    ]
-
-
-def _is_injection_sentence(sentence: str) -> bool:
-    return bool(_INJECTION_PATTERNS.search(sentence))
-
-
-def _is_heading_only_unit(unit: str) -> bool:
-    stripped = unit.strip()
-    if not stripped:
-        return True
-    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-    if not lines:
-        return True
-    if all(_HEADING_LINE_RE.match(ln) for ln in lines):
-        return True
-    if len(lines) == 1:
-        line = lines[0]
-        if (
-            len(line) <= 72
-            and not line.endswith((".", "!", "?", ";", ":"))
-            and not re.search(r"\d", line.replace("2026", "").replace("2025", ""))
-            and not _BULLET_LINE_RE.match(line)
-            and "|" not in line
-        ):
-            words = line.split()
-            if 1 <= len(words) <= 8 and (
-                line.isupper()
-                or all(
-                    w[0].isupper() or (w.isupper() and len(w) <= 6)
-                    for w in words
-                    if w and w[0].isalpha()
-                )
-            ):
-                return True
-    return False
-
-
-def _split_text_units_with_spans(text: str) -> list[tuple[int, int, str]]:
-    """Split text into verbatim (start, end, unit_text) spans preserving soft wraps."""
-    units: list[tuple[int, int, str]] = []
-    n = len(text)
-    pos = 0
-    while pos < n:
-        # Advance past leading blank lines.
-        para_break = _PARAGRAPH_SPLIT_RE.search(text, pos)
-        para_end = para_break.start() if para_break else n
-        block = text[pos:para_end]
-        block_offset = pos
-        pos = para_break.end() if para_break else n
-
-        if not block.strip():
-            continue
-
-        # Partition block into heading lines, bullet items, and prose sub-blocks.
-        sub_spans: list[tuple[int, int]] = []
-        cursor = 0
-        line_matches = list(re.finditer(r"[^\n]+", block))
-        cur_start: int | None = None
-        cur_end: int | None = None
-        cur_kind: str | None = None
-
-        for lm in line_matches:
-            ls, le = lm.span()
-            raw_line = lm.group(0)
-            stripped_line = raw_line.strip()
-            if not stripped_line:
-                continue
-            is_bullet = bool(_BULLET_LINE_RE.match(raw_line))
-            is_heading = bool(_HEADING_LINE_RE.match(stripped_line))
-            is_table = stripped_line.startswith("|") and stripped_line.endswith("|")
-
-            if is_heading:
-                if cur_start is not None and cur_end is not None:
-                    sub_spans.append((cur_start, cur_end))
-                sub_spans.append((ls, le))
-                cur_start = cur_end = cur_kind = None
-            elif is_bullet:
-                if cur_start is not None and cur_end is not None:
-                    sub_spans.append((cur_start, cur_end))
-                cur_start, cur_end, cur_kind = ls, le, "bullet"
-            elif is_table:
-                if cur_start is not None and cur_end is not None:
-                    sub_spans.append((cur_start, cur_end))
-                sub_spans.append((ls, le))
-                cur_start = cur_end = cur_kind = None
-            elif cur_kind == "bullet":
-                # Continuation line of a wrapped bullet item (indented or mid-sentence).
-                if raw_line.startswith((" ", "\t")) or (
-                    cur_end is not None
-                    and not block[cur_start:cur_end].rstrip().endswith((".", "!", "?"))
-                ):
-                    cur_end = le
-                else:
-                    sub_spans.append((cur_start, cur_end))
-                    cur_start, cur_end, cur_kind = ls, le, "prose"
-            else:
-                if cur_start is None:
-                    cur_start, cur_end, cur_kind = ls, le, "prose"
-                else:
-                    cur_end = le
-            cursor = le
-        _ = cursor
-        if cur_start is not None and cur_end is not None:
-            sub_spans.append((cur_start, cur_end))
-
-        for ss, se in sub_spans:
-            sub = block[ss:se]
-            # Split multi-sentence prose blocks while keeping wrapped single sentences intact.
-            if (
-                not _BULLET_LINE_RE.match(sub)
-                and not sub.lstrip().startswith("|")
-                and not _HEADING_LINE_RE.match(sub.strip())
-            ):
-                sent_start = 0
-                for sm in re.finditer(r"(?<=[.!?])[ \t\n]+(?=[A-Z0-9])", sub):
-                    part_end = sm.start()
-                    prefix_piece = sub[sent_start:part_end].strip()
-                    # Keep short numbered clause labels (e.g. "9.2 Venue.") attached to their body sentence.
-                    if re.fullmatch(
-                        r"\d+(?:\.\d+)*(?:\([a-z0-9]+\))?\s+[A-Za-z0-9 ,/'&-]{1,48}\.",
-                        prefix_piece,
-                    ):
-                        continue
-                    abs_s = block_offset + ss + sent_start
-                    abs_e = block_offset + ss + part_end
-                    piece = text[abs_s:abs_e].strip()
-                    if piece:
-                        lead = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].lstrip())
-                        trail = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].rstrip())
-                        units.append((abs_s + lead, abs_e - trail, piece))
-                    sent_start = sm.end()
-                tail_s = block_offset + ss + sent_start
-                tail_e = block_offset + se
-                piece = text[tail_s:tail_e].strip()
-                if piece:
-                    lead = len(text[tail_s:tail_e]) - len(text[tail_s:tail_e].lstrip())
-                    trail = len(text[tail_s:tail_e]) - len(text[tail_s:tail_e].rstrip())
-                    units.append((tail_s + lead, tail_e - trail, piece))
-            else:
-                abs_s = block_offset + ss
-                abs_e = block_offset + se
-                piece = text[abs_s:abs_e].strip()
-                if piece:
-                    lead = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].lstrip())
-                    trail = len(text[abs_s:abs_e]) - len(text[abs_s:abs_e].rstrip())
-                    units.append((abs_s + lead, abs_e - trail, piece))
-    return units
-
-
-def _split_claim_sentences(text: str) -> list[str]:
-    """Split text into sentences with soft line wraps collapsed for claim extraction."""
-    sentences: list[str] = []
-    for _, _, unit in _split_text_units_with_spans(text):
-        collapsed = re.sub(r"\s+", " ", unit).strip()
-        if collapsed:
-            sentences.append(collapsed)
-    return sentences
-
-
-def _select_best_excerpt(question: str, text: str, max_len: int = 760) -> str:
-    stripped = text.strip()
-    if not stripped:
-        return ""
-    raw_units = _split_text_units_with_spans(text)
-    if not raw_units:
-        return stripped[:max_len].rstrip()
-
-    safe_units = [u for u in raw_units if not _is_injection_sentence(u[2])]
-    if not safe_units:
-        safe_units = raw_units
-
-    # Keep short, clean sections (especially compact Markdown tables) intact rather than
-    # clipping trailing rows or context that the question references indirectly.
-    if len(safe_units) == len(raw_units) and len(stripped) <= min(max_len, 640):
-        return stripped
-
-    body_units = [u for u in safe_units if not _is_heading_only_unit(u[2])]
-    candidates = body_units or safe_units
-
-    q_norms = {normalize_token(t) for t in extract_query_terms(question)}
-    # Include word+digit pairs (e.g. "severity 2", "tier 3") without matching bare digits
-    # inside unrelated tokens like "Page 3" or "2 hours".
-    q_bigrams = {
-        f"{w} {d}"
-        for w, d in re.findall(r"\b([a-z]{3,})\s+(\d)\b", question.lower())
-        if w not in STOPWORDS
-    }
-    # Coordinated numeric references share the preceding noun: "tier 2 and 3"
-    # names both tier 2 and tier 3. Expand the scoring keys, not source text.
-    for noun, remainder in re.findall(
-        r"\b([a-z]{3,})\s+\d+\b((?:\s*(?:,\s*(?:and\s+)?|\band\s+)\d+\b)+)",
-        question.lower(),
-    ):
-        if noun not in STOPWORDS:
-            q_bigrams.update(f"{noun} {digit}" for digit in re.findall(r"\d+", remainder))
-    scored: list[tuple[int, set[str], int, int, str]] = []
-    for s, e, unit in candidates:
-        u_lower = unit.lower()
-        u_norms = {normalize_token(w) for w in _WORD_RE.findall(u_lower)}
-        matched = q_norms & u_norms
-        matched.update(bg for bg in q_bigrams if re.search(rf"\b{re.escape(bg)}\b", u_lower))
-        scored.append((len(matched), matched, s, e, unit))
-
-    matching = [item for item in scored if item[0] > 0]
-    if not matching:
-        best_s, best_e, best_text = candidates[0]
-        return best_text[:max_len].rstrip() if len(best_text) > max_len else best_text
-
-    # Sort by overlap desc, preserving document order on ties.
-    matching.sort(key=lambda item: (-item[0], item[2]))
-    best_overlap, best_matched, best_s, best_e, best_text = matching[0]
-
-    # When multiple units cover distinct query terms (multi-fact bullets/sentences),
-    # try to return the tightest contiguous safe span covering them within max_len.
-    unsafe_spans = [(s, e) for s, e, u in raw_units if _is_injection_sentence(u)]
-    selected_matches: list[tuple[int, int]] = [(best_s, best_e)]
-    covered = set(best_matched)
-    for ov, matched, s, e, _ in matching[1:]:
-        new_terms = matched - covered
-        if not new_terms:
-            continue
-        if len(new_terms) < 1 or (ov == 1 and len(best_matched) >= 4):
-            # Only expand for single-term hits if they match a genuinely uncovered term.
-            pass
-        cand_s = min(min(a for a, _ in selected_matches), s)
-        cand_e = max(max(b for _, b in selected_matches), e)
-        if cand_e - cand_s > max_len:
-            continue
-        if any(not (ue <= cand_s or us >= cand_e) for us, ue in unsafe_spans):
-            continue
-        selected_matches.append((s, e))
-        covered |= matched
-
-    span_s = min(a for a, _ in selected_matches)
-    span_e = max(b for _, b in selected_matches)
-    if span_e - span_s <= max_len:
-        excerpt = text[span_s:span_e].strip()
-        if excerpt:
-            return excerpt
-
-    if len(best_text) > max_len:
-        return best_text[:max_len].rstrip()
-    return best_text
-
-
-def _extract_claims_from_hit(hit: WorkspaceChunkHit, evidence_index: int) -> list[_Claim]:
-    claims: list[_Claim] = []
-    sentences = _split_claim_sentences(hit.text)
-    location = _format_hit_location(hit)
-    for sentence in sentences:
-        if _is_injection_sentence(sentence):
-            continue
-        words = [w.lower() for w in _WORD_RE.findall(sentence) if len(w) >= 2]
-        topic_tokens = frozenset(
-            normalize_token(w) for w in words if w not in STOPWORDS and not w.isdigit()
-        )
-        for match in _QUANTITY_RE.finditer(sentence):
-            raw_match = match.group(0).strip()
-            if match.group("currency"):
-                val_raw = match.group("cval").replace(",", "")
-                mult_key = (match.group("cmult") or "").lower()
-                try:
-                    val = Decimal(val_raw) * _CURRENCY_MULT.get(mult_key, Decimal("1"))
-                except InvalidOperation:
-                    continue
-                unit_family = "currency"
-                unit_label = "usd"
-            else:
-                val_raw = match.group("val").replace(",", "")
-                unit_raw = re.sub(r"\s+", " ", match.group("unit").lower().strip())
-                mapping = _UNIT_ALIAS.get(unit_raw)
-                if mapping is None:
-                    continue
-                unit_family, unit_label = mapping
-                try:
-                    val = Decimal(val_raw)
-                except InvalidOperation:
-                    continue
-                if unit_family == "time":
-                    factor = _TIME_TO_HOURS.get(unit_label)
-                    if factor is None:
-                        continue
-                    val = val * factor
-            claims.append(
-                _Claim(
-                    doc_id=hit.document_id,
-                    filename=hit.filename,
-                    location=location,
-                    evidence_index=evidence_index,
-                    unit_family=unit_family,
-                    unit_label=unit_label,
-                    normalized_value=val,
-                    raw_match=raw_match,
-                    sentence=sentence,
-                    topic_tokens=topic_tokens,
-                )
-            )
-    return claims
-
-
-_GENERIC_CONFLICT_TOKENS = frozenset(
-    {
-        "section",
-        "clause",
-        "shall",
-        "party",
-        "parties",
-        "either",
-        "under",
-        "event",
-        "period",
-        "term",
-        "terms",
-        "written",
-        "prior",
-        "following",
-        "required",
-        "end",
-        "date",
-        "current",
-        "then",
-    }
-)
-
-
-def _detect_contradictions(
-    question: str,
-    hits: Sequence[WorkspaceChunkHit],
-) -> list[_Contradiction]:
-    all_claims: list[_Claim] = []
-    for idx, hit in enumerate(hits):
-        all_claims.extend(_extract_claims_from_hit(hit, idx))
-    if len(all_claims) < 2:
-        return []
-
-    q_norms = {normalize_token(t) for t in extract_query_terms(question)}
-    candidates: list[tuple[int, _Contradiction]] = []
-    seen_pairs: set[tuple[frozenset[str], str]] = set()
-
-    for i, ca in enumerate(all_claims):
-        for cb in all_claims[i + 1 :]:
-            if ca.doc_id == cb.doc_id:
-                continue
-            if ca.unit_family != cb.unit_family:
-                continue
-            if ca.normalized_value == cb.normalized_value:
-                continue
-            pair_key = (frozenset({ca.doc_id, cb.doc_id}), ca.unit_family)
-            if pair_key in seen_pairs:
-                continue
-            fn_norms = {
-                normalize_token(w)
-                for w in _WORD_RE.findall(f"{ca.filename} {cb.filename}".lower())
-                if len(w) >= 2
-            }
-            shared_all = sorted(ca.topic_tokens & cb.topic_tokens)
-            shared = [t for t in shared_all if t not in fn_norms]
-            shared_with_q = [
-                t for t in shared if t in q_norms and t not in _GENERIC_CONFLICT_TOKENS
-            ]
-            if len(shared) < 2:
-                continue
-            if len(shared_with_q) < 2:
-                continue
-            score = len(shared_with_q) * 3 + len(shared)
-            candidates.append(
-                (
-                    score,
-                    _Contradiction(
-                        claim_a=ca, claim_b=cb, shared_terms=shared_with_q or shared[:4]
-                    ),
-                )
-            )
-
-    candidates.sort(key=lambda item: -item[0])
-    results: list[_Contradiction] = []
-    for _, item in candidates:
-        pair_key = (frozenset({item.claim_a.doc_id, item.claim_b.doc_id}), item.claim_a.unit_family)
-        if pair_key in seen_pairs:
-            continue
-        seen_pairs.add(pair_key)
-        results.append(item)
-    return results
-
-
-def _normalize_col_text(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
-
-
-def _detect_calc_ops(question: str) -> list[str]:
-    found: list[tuple[int, str]] = []
-    for op, pattern in _CALC_OP_PATTERNS:
-        m = pattern.search(question)
-        if m:
-            found.append((m.start(), op))
-    found.sort(key=lambda item: item[0])
-    # Deduplicate while preserving question mention order.
-    return list(dict.fromkeys(op for _, op in found))
-
-
-def _match_columns_in_question(
-    question: str,
-    columns: Sequence[str],
-) -> list[tuple[int, str]]:
-    q_lower = _normalize_col_text(question)
-    q_tokens = set(q_lower.split())
-    q_norms = {normalize_token(q) for q in q_tokens}
-    scored: list[tuple[int, int, str]] = []
-    for col in columns:
-        c_norm = _normalize_col_text(col)
-        if not c_norm:
-            continue
-        pos = q_lower.find(c_norm)
-        if pos != -1 and re.search(rf"\b{re.escape(c_norm)}\b", q_lower):
-            scored.append((100 + len(c_norm), pos, col))
-            continue
-        c_tokens = [t for t in c_norm.split() if len(t) >= 2]
-        if not c_tokens:
-            continue
-        c_norms = [normalize_token(t) for t in c_tokens]
-        if all(nt in q_norms for nt in c_norms):
-            scored.append((75 + len(c_norm), 0, col))
-            continue
-        core_tokens = [t for t in c_tokens if t not in _UNIT_SUFFIX_TOKENS]
-        core_norms = [normalize_token(t) for t in core_tokens]
-        if core_norms and all(nt in q_norms for nt in core_norms):
-            pos_core = q_lower.find(core_tokens[0])
-            scored.append((60 + len(" ".join(core_tokens)), max(0, pos_core), col))
-            continue
-        matched_core = [t for t, nt in zip(core_tokens, core_norms, strict=True) if nt in q_norms]
-        if matched_core and len(core_tokens) >= 2 and len(matched_core) >= 1:
-            # Partial match on meaningful core tokens (e.g., "cost" matching "monthly_cost_usd").
-            # Skip generic single words like "monthly" unless paired with a stronger noun.
-            ratio = len(matched_core) / len(core_tokens)
-            pos_part = q_lower.find(matched_core[0])
-            scored.append((int(35 * ratio) + len(matched_core[0]), max(0, pos_part), col))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [(s, col) for s, _, col in scored]
-
-
-def _extract_row_filter_candidates(
-    question: str,
-    store: WorkspaceStore,
-    workspace_id: str,
-    table: dict[str, Any],
-) -> dict[str, list[tuple[int, str]]]:
-    """Return all distinct cell values mentioned in question, keyed by column with positions."""
-    numeric_set = {c.lower() for c in table.get("numeric_columns", [])}
-    q_lower = question.lower()
-    rows = store.get_table_rows(workspace_id, table["document_id"], limit=150)
-    by_col: dict[str, list[tuple[int, str]]] = {}
-    for col in table.get("columns", []):
-        if col.lower() in numeric_set:
-            continue
-        unique_vals: dict[str, str] = {}
-        for row in rows:
-            val = str(row["data"].get(col, "")).strip()
-            if len(val) >= 2 and val.lower() not in STOPWORDS:
-                unique_vals.setdefault(val.lower(), val)
-        matches: list[tuple[int, str]] = []
-        occupied: list[tuple[int, int]] = []
-        for val_lower, original in sorted(unique_vals.items(), key=lambda kv: -len(kv[0])):
-            m = re.search(rf"(?<![a-z0-9]){re.escape(val_lower)}(?![a-z0-9])", q_lower)
-            if not m:
-                continue
-            ms, me = m.span()
-            if any(not (me <= os or ms >= oe) for os, oe in occupied):
-                continue
-            occupied.append((ms, me))
-            matches.append((ms, original))
-        if matches:
-            matches.sort(key=lambda item: item[0])
-            by_col[col] = matches
-    return by_col
-
-
-def _extract_row_filters(
-    question: str,
-    store: WorkspaceStore,
-    workspace_id: str,
-    table: dict[str, Any],
-) -> list[dict[str, Any]]:
-    by_col = _extract_row_filter_candidates(question, store, workspace_id, table)
-    return [
-        {"column": col, "op": "eq", "value": matches[0][1]}
-        for col, matches in by_col.items()
-        if matches
-    ]
-
-
-_TABLE_CUE_RE = re.compile(
-    r"\b(?:rows?|csv|tables?|spreadsheets?|columns?|across\s+all)\b",
-    re.IGNORECASE,
-)
-
-
-def _pick_best_table_for_question(
-    question: str,
-    tables: Sequence[dict[str, Any]],
-    store: WorkspaceStore,
-    workspace_id: str,
-) -> dict[str, Any] | None:
-    q_norm = _normalize_col_text(question)
-    has_table_cue = bool(_TABLE_CUE_RE.search(question))
-    best: tuple[int, dict[str, Any]] | None = None
-    for table in tables:
-        col_matches = _match_columns_in_question(question, table["columns"])
-        exact_col_hit = any(score >= 75 for score, _ in col_matches)
-        filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
-        file_hit = bool(filename_stem and filename_stem in q_norm)
-        filter_cands = _extract_row_filter_candidates(question, store, workspace_id, table)
-        # Avoid hijacking prose/PDF questions (e.g. "cost per seat per month ... minimum")
-        # onto an unrelated CSV unless the query references the file, an exact column name,
-        # a real cell value, or explicit table terminology.
-        if not (file_hit or exact_col_hit or filter_cands or (has_table_cue and col_matches)):
-            continue
-        score = (
-            sum(s for s, _ in col_matches)
-            + (40 if file_hit else 0)
-            + sum(len(v) for v in filter_cands.values()) * 35
-        )
-        if score > 0 and (best is None or score > best[0]):
-            best = (score, table)
-    return best[1] if best is not None else None
-
-
-def _detect_clause_table_intents(
-    clause: str,
-    table: dict[str, Any],
-    store: WorkspaceStore,
-    workspace_id: str,
-    *,
-    inherited_numeric_col: str | None = None,
-    file_hit: bool = False,
-) -> list[dict[str, Any]]:
-    ops = _detect_calc_ops(clause)
-    wants_rows = bool(_LIST_ROWS_RE.search(clause))
-    if not ops and not wants_rows:
-        return []
-
-    columns: list[str] = table["columns"]
-    numeric_cols: list[str] = table["numeric_columns"]
-    col_matches = _match_columns_in_question(clause, columns)
-    num_matches = [(s, c) for s, c in col_matches if c in numeric_cols]
-    filter_cands = _extract_row_filter_candidates(clause, store, workspace_id, table)
-    # Single-value filters for non-group-comparison ops.
-    single_filters = [
-        {"column": col, "op": "eq", "value": vals[0][1]}
-        for col, vals in filter_cands.items()
-        if len(vals) == 1
-    ]
-    c_lower = _normalize_col_text(clause)
-    intents: list[dict[str, Any]] = []
-
-    if ops:
-        for op in ops:
-            if op in {"diff", "ratio", "pct_change"}:
-                # 1) Same-column two-group comparison (e.g., us-east vs eu-central).
-                group_pair = next(
-                    ((col, vals) for col, vals in filter_cands.items() if len(vals) >= 2),
-                    None,
-                )
-                target_num = (
-                    num_matches[0][1]
-                    if num_matches
-                    else inherited_numeric_col
-                    or (numeric_cols[0] if len(numeric_cols) == 1 else None)
-                )
-                if group_pair is not None and target_num is not None:
-                    g_col, g_vals = group_pair
-                    intents.append(
-                        {
-                            "tool": "calculate_from_table",
-                            "document_id": table["document_id"],
-                            "operation": op,
-                            "column": target_num,
-                            "group_column": g_col,
-                            "group_a": g_vals[0][1],
-                            "group_b": g_vals[1][1],
-                            "filters": single_filters,
-                        }
-                    )
-                    continue
-                # 2) Two-column comparison (existing behavior).
-                if len(num_matches) >= 2:
-                    left_col, right_col = num_matches[0][1], num_matches[1][1]
-                    pos0 = c_lower.find(_normalize_col_text(left_col))
-                    pos1 = c_lower.find(_normalize_col_text(right_col))
-                    if pos0 != -1 and pos1 != -1 and pos1 < pos0:
-                        left_col, right_col = right_col, left_col
-                    intents.append(
-                        {
-                            "tool": "calculate_from_table",
-                            "document_id": table["document_id"],
-                            "operation": op,
-                            "column": left_col,
-                            "compare_column": right_col,
-                            "filters": single_filters,
-                        }
-                    )
-                    continue
-                continue
-
-            if op == "count":
-                target_col = col_matches[0][1] if col_matches else "*"
-                intents.append(
-                    {
-                        "tool": "calculate_from_table",
-                        "document_id": table["document_id"],
-                        "operation": "count",
-                        "column": target_col,
-                        "filters": single_filters,
-                    }
-                )
-                continue
-
-            target_num = (
-                num_matches[0][1]
-                if num_matches
-                else (
-                    inherited_numeric_col
-                    if inherited_numeric_col
-                    else (
-                        numeric_cols[0]
-                        if (len(numeric_cols) == 1 and (file_hit or single_filters))
-                        else None
-                    )
-                )
-            )
-            if target_num is not None:
-                intents.append(
-                    {
-                        "tool": "calculate_from_table",
-                        "document_id": table["document_id"],
-                        "operation": op,
-                        "column": target_num,
-                        "filters": single_filters,
-                    }
-                )
-
-    grouped_columns = {intent["column"] for intent in intents if "group_column" in intent}
-    if grouped_columns and not re.search(r"\b(?:overall|grand total|across all)\b", clause, re.I):
-        # A grouped comparison already returns each group's total.
-        intents = [
-            intent
-            for intent in intents
-            if intent["operation"] != "sum" or intent["column"] not in grouped_columns
-        ]
-
-    if not intents and wants_rows and (col_matches or single_filters or file_hit):
-        intents.append(
-            {
-                "tool": "query_table_rows",
-                "document_id": table["document_id"],
-                "filters": single_filters,
-                "limit": 25,
-            }
-        )
-    return intents
-
-
-def _detect_table_intents(
-    question: str,
-    tables: Sequence[dict[str, Any]],
-    store: WorkspaceStore,
-    workspace_id: str,
-) -> list[dict[str, Any]]:
-    if not tables:
-        return []
-    table = _pick_best_table_for_question(question, tables, store, workspace_id)
-    if table is None:
-        return []
-
-    q_norm = _normalize_col_text(question)
-    filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
-    file_hit = bool(filename_stem and filename_stem in q_norm)
-
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(question) if c.strip()]
-    if len(clauses) > 1:
-        combined: list[dict[str, Any]] = []
-        seen_sigs: set[str] = set()
-        # Inherit the best-matching numeric column from the overall question if a
-        # sub-clause only writes a short label like "cost" or omits the unit suffix.
-        overall_num_matches = [
-            c
-            for _, c in _match_columns_in_question(question, table["columns"])
-            if c in table["numeric_columns"]
-        ]
-        inherited_num = overall_num_matches[0] if overall_num_matches else None
-        for clause in clauses:
-            for intent in _detect_clause_table_intents(
-                clause,
-                table,
-                store,
-                workspace_id,
-                inherited_numeric_col=inherited_num,
-                file_hit=file_hit,
-            ):
-                sig = json.dumps(intent, sort_keys=True, default=str)
-                if sig not in seen_sigs:
-                    seen_sigs.add(sig)
-                    combined.append(intent)
-        if combined:
-            return combined
-
-    return _detect_clause_table_intents(
-        question,
-        table,
-        store,
-        workspace_id,
-        file_hit=file_hit,
-    )
-
-
-def _detect_table_intent(
-    question: str,
-    tables: Sequence[dict[str, Any]],
-    store: WorkspaceStore,
-    workspace_id: str,
-) -> dict[str, Any] | None:
-    intents = _detect_table_intents(question, tables, store, workspace_id)
-    return intents[0] if intents else None
-
-
-def _format_markdown_table(columns: Sequence[str], rows: Sequence[dict[str, Any]]) -> str:
-    header = ["Row", *columns]
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join("---" for _ in header) + " |",
-    ]
-    for row in rows:
-        vals = row["values"]
-        cells = [f"Row {row['row_number']}"] + [
-            str(vals.get(col, "")).replace("|", "\\|").replace("\n", " ") for col in columns
-        ]
-        lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
-
-def _table_evidence_text(calc_or_query: dict[str, Any], *, is_calc: bool) -> str:
-    if is_calc:
-        lines = [
-            f"Operation: {calc_or_query['operation']}({calc_or_query['column']})",
-            f"Formula: {calc_or_query['formula']}",
-            f"Result: {calc_or_query['result']}",
-        ]
-        for entry in calc_or_query.get("inputs", [])[:25]:
-            kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
-            lines.append(f"Row {entry['row_number']}: {kv}")
-        return "\n".join(lines)
-    lines = [
-        f"Columns: {', '.join(calc_or_query.get('columns', []))}",
-        f"Total rows: {calc_or_query.get('total_rows', 0)}",
-        f"Matched rows: {calc_or_query.get('matched_rows', 0)}",
-        f"Returned rows: {calc_or_query.get('returned_rows', 0)}",
-    ]
-    for entry in calc_or_query.get("rows", [])[:25]:
-        kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
-        lines.append(f"Row {entry['row_number']}: {kv}")
-    return "\n".join(lines)
-
-
-def _quote_matches_source(quote: str, source_text: str) -> bool:
-    """Return True if quote matches source_text verbatim or modulo whitespace wraps."""
-    if not quote:
-        return False
-    if quote in source_text:
-        return True
-    norm_quote = " ".join(quote.split())
-    if not norm_quote:
-        return False
-    return norm_quote in " ".join(source_text.split())
-
-
-def _normalize_inline_markers(answer_text: str, id_to_num: Mapping[str, int]) -> str:
-    """Convert bracketed, parenthetical, or bare verified evidence IDs into [N] markers."""
-
-    def _ids_to_markers(raw_list: str) -> str:
-        nums: list[int] = []
-        seen: set[int] = set()
-        for raw_id in _BARE_ID_RE.findall(raw_list):
-            num = id_to_num.get(raw_id.lower()) or id_to_num.get(raw_id)
-            if num is not None and num not in seen:
-                nums.append(num)
-                seen.add(num)
-        return " ".join(f"[{n}]" for n in nums)
-
-    def _replace_list_match(match: re.Match[str]) -> str:
-        return _ids_to_markers(match.group(1))
-
-    def _replace_bracketed(match: re.Match[str]) -> str:
-        ev_id = match.group(1)
-        num = id_to_num.get(ev_id) or id_to_num.get(ev_id.lower())
-        if num is not None:
-            return f"[{num}]"
-        return ""
-
-    def _replace_bare(match: re.Match[str]) -> str:
-        ev_id = match.group(1)
-        num = id_to_num.get(ev_id) or id_to_num.get(ev_id.lower())
-        if num is not None:
-            return f"[{num}]"
-        return match.group(0)
-
-    normalized = _PAREN_CITE_LIST_RE.sub(_replace_list_match, answer_text)
-    normalized = _PROSE_CITE_PREFIX_RE.sub(_replace_list_match, normalized)
-    normalized = _INLINE_ID_RE.sub(_replace_bracketed, normalized)
-    normalized = _BARE_ID_RE.sub(_replace_bare, normalized)
-    normalized = re.sub(r" {2,}", " ", normalized)
-    normalized = re.sub(r"\s+([.,;:!?])", r"\1", normalized)
-    return normalized.strip()
-
-
-def _validate_and_renumber(
-    draft: DraftAnswer,
-    evidence_by_id: Mapping[str, EvidenceItem],
-) -> tuple[str, list[Citation], list[str]]:
-    valid: list[Citation] = []
-    errors: list[str] = []
-    seen_ids: set[str] = set()
-    id_to_num: dict[str, int] = {}
-
-    for claim in draft.citations:
-        ev_id = claim.evidence_id.strip()
-        quote = claim.quote.strip()
-        item = evidence_by_id.get(ev_id)
-        if item is None:
-            errors.append(f"Unknown evidence_id {ev_id!r}")
-            continue
-        if not _quote_matches_source(quote, item.text):
-            errors.append(f"Quote for {ev_id!r} is not an exact substring of source text")
-            continue
-        if ev_id in seen_ids:
-            continue
-        seen_ids.add(ev_id)
-        num = len(valid) + 1
-        id_to_num[ev_id] = num
-        valid.append(
-            Citation(
-                id=ev_id,
-                kind=item.kind,
-                title=item.title,
-                excerpt=quote,
-                url=item.url,
-                company=item.company,
-                year=item.year,
-                page=item.page,
-                document_id=item.document_id,
-                filename=item.filename,
-                section=item.section,
-                location=item.location,
-                row_start=item.row_start,
-                row_end=item.row_end,
-                format=item.format,
-            )
-        )
-
-    # Validate before normalization: dropping an unknown raw marker would conceal
-    # hallucinated references. Numeric footnotes must point to a displayed citation.
-    if any(ref not in id_to_num for ref in _BARE_ID_RE.findall(draft.answer)):
-        errors.append("Answer references an unverified source ID")
-    if any(not 1 <= int(n) <= len(valid) for n in re.findall(r"\[(\d+)\]", draft.answer)):
-        errors.append("Answer references an out-of-range citation number")
-    answer = _normalize_inline_markers(draft.answer, id_to_num)
-    if valid:
-        present_nums = {
-            int(m.group(1))
-            for m in re.finditer(r"\[(\d+)\]", answer)
-            if 1 <= int(m.group(1)) <= len(valid)
-        }
-        if not present_nums:
-            markers = " ".join(f"[{i}]" for i in range(1, len(valid) + 1))
-            answer = f"{answer} {markers}".strip() if answer else markers
-    return answer, valid, errors
-
-
 class WorkspaceInputError(ValueError):
     """Safe, user-facing workspace precondition (no answer was generated)."""
 
@@ -1355,7 +269,7 @@ class WorkspaceAgent:
             file_format=hit.format,
             source_url=hit.source_url,
             page=hit.page,
-            section=hit.section or hit.heading_path,
+            chunk_id=hit.chunk_id,
             row_start=hit.row_start,
             row_end=hit.row_end,
         )
@@ -1848,6 +762,10 @@ class WorkspaceAgent:
         row_queries: list[dict[str, Any]],
         traces: list[ToolTrace],
     ) -> AnswerEvent:
+        # Weak-but-promising semantic candidates are context for a grounded
+        # model, not proof of an answer. Extractive mode must not quote a
+        # topical resemblance as if it establishes the requested fact.
+        hits = [hit for hit in hits if not hit.metadata.get("semantic_rescue")]
         if calcs:
             all_lines: list[str] = []
             citations: list[Citation] = []
@@ -2129,6 +1047,11 @@ class WorkspaceAgent:
             evidence_items.append(self._make_doc_evidence(hit, idx))
 
         contradictions = _detect_contradictions(question, hits)
+        low_confidence_evidence_ids = {
+            f"doc-{idx}"
+            for idx, hit in enumerate(hits, start=1)
+            if hit.metadata.get("semantic_rescue")
+        }
         evidence_payload = [
             {
                 "evidence_id": item.id,
@@ -2136,6 +1059,11 @@ class WorkspaceAgent:
                 "filename": item.filename,
                 "location": item.location,
                 "text": item.text,
+                **(
+                    {"retrieval_confidence": "candidate"}
+                    if item.id in low_confidence_evidence_ids
+                    else {}
+                ),
             }
             for item in evidence_items
         ]

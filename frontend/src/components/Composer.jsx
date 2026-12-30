@@ -5,6 +5,8 @@ export function Composer({
   value,
   error,
   isStreaming,
+  canAsk = true,
+  blockedReason,
   readyDocCount,
   selectedDocCount,
   inputRef,
@@ -42,7 +44,7 @@ export function Composer({
     }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (!isStreaming) {
+      if (!isStreaming && canAsk) {
         onSubmit();
       }
     }
@@ -50,7 +52,7 @@ export function Composer({
 
   const handleFormSubmit = (event) => {
     event.preventDefault();
-    if (!isStreaming) {
+    if (!isStreaming && canAsk) {
       onSubmit();
     }
   };
@@ -88,7 +90,7 @@ export function Composer({
               <span id="composer-hint" className="composer-hint">
                 {isStreaming
                   ? 'Press Escape or Stop to cancel'
-                  : 'Enter to send · Shift+Enter for new line'}
+                  : canAsk ? 'Enter to send · Shift+Enter for new line' : blockedReason || 'A ready document is required to ask'}
               </span>
               <span
                 id="composer-count"
@@ -110,7 +112,7 @@ export function Composer({
                   <span>Stop</span>
                 </button>
               ) : (
-                <button type="submit" className="kumo-btn kumo-btn-primary submit-button">
+                <button type="submit" className="kumo-btn kumo-btn-primary submit-button" disabled={!canAsk}>
                   Ask
                 </button>
               )}

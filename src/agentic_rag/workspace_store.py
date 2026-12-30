@@ -671,6 +671,15 @@ class WorkspaceStore:
         job_id = uuid.uuid4().hex
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute(
+                "SELECT id, workspace_id, document_id, status FROM indexing_jobs "
+                "WHERE workspace_id = ? AND document_id = ? AND status IN ('queued', 'indexing') "
+                "ORDER BY created_at LIMIT 1",
+                (wid, document_id),
+            ).fetchone()
+            if pending is not None:
+                return dict(pending)
             conn.execute(
                 """
                 INSERT INTO indexing_jobs (
@@ -696,18 +705,21 @@ class WorkspaceStore:
                 "status": "queued",
             }
 
-    def mark_job_started(self, job_id: str, workspace_id: str, document_id: str) -> None:
+    def mark_job_started(self, job_id: str, workspace_id: str, document_id: str) -> bool:
+        """Atomically claim a queued job; duplicates must not regress a ready document."""
         wid = validate_workspace_id(workspace_id)
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
-            conn.execute(
+            claimed = conn.execute(
                 """
                 UPDATE indexing_jobs
                 SET status = 'indexing', attempts = attempts + 1, started_at = ?
-                WHERE id = ?
+                WHERE id = ? AND workspace_id = ? AND document_id = ? AND status = 'queued'
                 """,
-                (now, job_id),
+                (now, job_id, wid, document_id),
             )
+            if claimed.rowcount != 1:
+                return False
             conn.execute(
                 """
                 UPDATE documents
@@ -716,6 +728,7 @@ class WorkspaceStore:
                 """,
                 (now, document_id, wid),
             )
+            return True
 
     def mark_job_finished(
         self,
@@ -872,7 +885,7 @@ class WorkspaceStore:
             SELECT
                 c.id, c.workspace_id, c.document_id, c.text, c.page, c.section,
                 c.heading_path, c.row_start, c.row_end, c.location_label, c.metadata_json,
-                d.filename, d.format, d.metadata_json AS doc_metadata_json,
+                d.filename, d.format, d.storage_path, d.metadata_json AS doc_metadata_json,
                 bm25(chunks_fts, 1.5, 1.0) AS rank_score
             FROM chunks_fts
             JOIN chunks c ON c.id = chunks_fts.chunk_id
@@ -891,7 +904,11 @@ class WorkspaceStore:
         for row in rows:
             meta = json.loads(row["metadata_json"] or "{}")
             doc_meta = json.loads(row["doc_metadata_json"] or "{}")
-            source_url = meta.get("source_url") or doc_meta.get("source_url")
+            source_url = (
+                None
+                if row["storage_path"]
+                else (meta.get("source_url") or doc_meta.get("source_url"))
+            )
             # SQLite bm25() returns more negative values for stronger matches.
             score = round(max(0.0, -float(row["rank_score"])), 6)
             hits.append(
@@ -928,7 +945,7 @@ class WorkspaceStore:
             SELECT
                 c.id, c.workspace_id, c.document_id, c.text, c.page, c.section,
                 c.heading_path, c.row_start, c.row_end, c.location_label, c.metadata_json,
-                d.filename, d.format, d.metadata_json AS doc_metadata_json
+                d.filename, d.format, d.storage_path, d.metadata_json AS doc_metadata_json
             FROM chunks c
             JOIN documents d ON d.id = c.document_id AND d.workspace_id = c.workspace_id
             WHERE c.workspace_id = ?
@@ -955,7 +972,9 @@ class WorkspaceStore:
                 row_end=row["row_end"],
                 location_label=row["location_label"],
                 metadata=meta,
-                source_url=meta.get("source_url") or doc_meta.get("source_url"),
+                source_url=None
+                if row["storage_path"]
+                else (meta.get("source_url") or doc_meta.get("source_url")),
                 score=0.0,
             )
         return result

@@ -34,6 +34,9 @@ import {
   MIN_VIEWER_WIDTH,
   VIEWER_WIDTH_KEY,
   hasSampleCollection,
+  canAskWorkspace,
+  updateWorkspaceDraft,
+  workspaceDraft,
   readStoredBoolean,
   readStoredWidth,
   writeStoredValue,
@@ -89,6 +92,7 @@ export default function App() {
 
   const [documentList, setDocumentList] = useState({ workspaceId: '', documents: NO_DOCUMENTS });
   const [isLoadingDocs, setIsLoadingDocs] = useState(false);
+  const [isInitializing, setIsInitializing] = useState(true);
   const [docsError, setDocsError] = useState('');
   const [selectedDocIds, setSelectedDocIds] = useState([]);
 
@@ -99,7 +103,12 @@ export default function App() {
   const [sandboxNowMs, setSandboxNowMs] = useState(() => Date.now());
 
   const [turnsByWorkspace, setTurnsByWorkspace] = useState({});
-  const [question, setQuestion] = useState('');
+  const [draftsByWorkspace, setDraftsByWorkspace] = useState({});
+  const question = workspaceDraft(draftsByWorkspace, activeWorkspaceId);
+  const setQuestion = useCallback(
+    (value) => setDraftsByWorkspace((drafts) => updateWorkspaceDraft(drafts, activeWorkspaceId, value)),
+    [activeWorkspaceId],
+  );
   const [inputError, setInputError] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [confirmingClearThread, setConfirmingClearThread] = useState(false);
@@ -163,6 +172,9 @@ export default function App() {
 
   const abortControllerRef = useRef(null);
   const followUpRef = useRef(null);
+  const documentRequestRef = useRef(0);
+  const workspaceRequestRef = useRef(0);
+  const expiryCheckRef = useRef('');
   const nextIdRef = useRef(1);
   const inputRef = useRef(null);
   const threadEndRef = useRef(null);
@@ -198,9 +210,12 @@ export default function App() {
     [workspaces],
   );
 
+  const sandboxExpiry = Date.parse(sandboxWorkspace?.expires_at ?? '');
+  const sandboxExpired = Number.isFinite(sandboxExpiry) && sandboxNowMs >= sandboxExpiry;
+  const activeSandboxExpired = Boolean(activeWorkspace?.is_sandbox && sandboxExpired);
   const canUpload = Boolean(
-    (config?.uploads_enabled !== false && !activeWorkspace?.is_sample) ||
-      (isSandboxMode && sandboxWorkspace),
+    (config?.uploads_enabled !== false && !activeWorkspace?.is_sample && !activeSandboxExpired) ||
+      (isSandboxMode && sandboxWorkspace && !sandboxExpired),
   );
 
   const isReadOnlyActive = Boolean(
@@ -235,6 +250,14 @@ export default function App() {
   // A new token on each scope change prevents reuse even after switching away and back.
   const contextScopeToken = useMemo(() => Symbol('chat-scope'), [scopeKey]);
 
+  const loadingDocuments = isInitializing || isLoadingDocs
+    || Boolean(activeWorkspaceId && documentList.workspaceId !== activeWorkspaceId && !docsError);
+  const canAsk = canAskWorkspace({
+    workspaceId: activeWorkspaceId, inventoryWorkspaceId: documentList.workspaceId,
+    readyCount: readyDocs.length, loading: loadingDocuments || Boolean(docsError),
+    resetting: isResettingSandbox || activeSandboxExpired,
+  });
+
   const hasActiveIndexing = useMemo(
     () => documents.some((doc) => isIndexingStatus(doc.status)),
     [documents],
@@ -258,13 +281,14 @@ export default function App() {
   }, [isDesktop]);
 
   const refreshWorkspaces = useCallback(async (preferredId = '') => {
+    const request = ++workspaceRequestRef.current;
     const data = await listWorkspaces();
-    if (!mountedRef.current) return null;
+    if (!mountedRef.current || workspaceRequestRef.current !== request) return null;
     const list = Array.isArray(data?.workspaces) ? data.workspaces : [];
     setWorkspaces(list);
     if (preferredId && list.some((ws) => ws.id === preferredId)) {
       setActiveWorkspaceId(preferredId);
-      return preferredId;
+      return list;
     }
     const nextId =
       (data?.default_workspace_id && list.some((ws) => ws.id === data.default_workspace_id)
@@ -276,10 +300,14 @@ export default function App() {
       }
       return nextId;
     });
-    return nextId;
+    return list;
   }, []);
 
   const refreshDocuments = useCallback(async (workspaceId, { silent = false } = {}) => {
+    if (workspaceId && activeWorkspaceRef.current !== workspaceId) return [];
+    const requestId = ++documentRequestRef.current;
+    const isCurrent = () => mountedRef.current && activeWorkspaceRef.current === workspaceId
+      && documentRequestRef.current === requestId;
     if (!workspaceId) {
       setDocumentList({ workspaceId: '', documents: NO_DOCUMENTS });
       setDocsError('');
@@ -287,10 +315,11 @@ export default function App() {
     }
     if (!silent) {
       setIsLoadingDocs(true);
+      setDocsError('');
     }
     try {
       const data = await listDocuments(workspaceId);
-      if (!mountedRef.current || activeWorkspaceRef.current !== workspaceId) {
+      if (!isCurrent()) {
         return [];
       }
       const nextDocs = Array.isArray(data?.documents) ? data.documents : [];
@@ -312,15 +341,13 @@ export default function App() {
       );
       return nextDocs;
     } catch (error) {
-      if (!mountedRef.current || activeWorkspaceRef.current !== workspaceId) {
+      if (!isCurrent()) {
         return [];
       }
-      if (!silent) {
-        setDocsError(error?.message || 'Unable to load workspace documents.');
-      }
+      setDocsError(error?.message || 'Unable to load workspace documents.');
       return [];
     } finally {
-      if (mountedRef.current && activeWorkspaceRef.current === workspaceId && !silent) {
+      if (isCurrent()) {
         setIsLoadingDocs(false);
       }
     }
@@ -350,6 +377,8 @@ export default function App() {
         if (!cancelled && mountedRef.current) {
           setDocsError(error?.message || 'Unable to connect to the backend API.');
         }
+      } finally {
+        if (!cancelled && mountedRef.current) setIsInitializing(false);
       }
     })();
     return () => {
@@ -372,6 +401,9 @@ export default function App() {
     setSelectedTurnId(null);
     setActiveCitationId(null);
     setHasJumpBackTarget(false);
+    setInputError('');
+    lastTriggerRef.current = null;
+    followUpRef.current = null;
     void refreshDocuments(activeWorkspaceId);
   }, [activeWorkspaceId, refreshDocuments]);
 
@@ -443,7 +475,44 @@ export default function App() {
     }
     abortControllerRef.current.abort();
     abortControllerRef.current = null;
+    setIsStreaming(false);
+    setAnnouncement('Stopped before completion.');
   }, []);
+
+  // The server owns the sandbox expiry. Once an advertised deadline passes, refresh
+  // once to distinguish a renewed session from an expired one, and clear old private UI state.
+  useEffect(() => {
+    if (!sandboxExpired || !sandboxWorkspace?.id) return;
+    const expiredId = sandboxWorkspace.id;
+    const key = `${expiredId}:${sandboxWorkspace.expires_at}`;
+    if (expiryCheckRef.current === key) return;
+    expiryCheckRef.current = key;
+    if (activeWorkspaceRef.current === expiredId) handleStop();
+    void refreshWorkspaces().then((list) => {
+      if (!list) return;
+      const current = list.find((ws) => ws.id === expiredId);
+      const stillValid = current && Date.parse(current.expires_at ?? '') > Date.now();
+      if (stillValid) return;
+      setTurnsByWorkspace((prev) => {
+        const next = { ...prev };
+        delete next[expiredId];
+        return next;
+      });
+      setDraftsByWorkspace((prev) => updateWorkspaceDraft(prev, expiredId, ''));
+      if (followUpRef.current?.context?.workspaceId === expiredId) followUpRef.current = null;
+      setDocumentList((prev) => prev.workspaceId === expiredId
+        ? { workspaceId: expiredId, documents: NO_DOCUMENTS } : prev);
+      if (activeWorkspaceRef.current === expiredId) {
+        setSelectedDocIds([]);
+        setSelectedTurnId(null);
+        setActiveCitationId(null);
+        setSourcesOpen(false);
+      }
+      setAnnouncement('Temporary sandbox expired.');
+    }).catch(() => {
+      if (activeWorkspaceRef.current === expiredId) setInputError('Sandbox expired. Reload to start a new session.');
+    });
+  }, [sandboxExpired, sandboxWorkspace?.id, sandboxWorkspace?.expires_at, refreshWorkspaces, handleStop]);
 
   const handleSelectWorkspace = useCallback(
     (nextWorkspaceId) => {
@@ -532,9 +601,12 @@ export default function App() {
       }
 
       await refreshDocuments(targetWorkspaceId, { silent: true });
+      if (isSandboxMode && (uploaded || duplicates)) await refreshWorkspaces().catch(() => null);
 
       if (!mountedRef.current) return;
       setIsUploading(false);
+      // A completed private-workspace upload must not surface details in another workspace.
+      if (activeWorkspaceRef.current !== targetWorkspaceId) return;
 
       const skippedSuffix =
         skippedCount > 0 ? `, ${skippedCount} unsupported skipped` : '';
@@ -577,6 +649,7 @@ export default function App() {
       handleStop,
       isSandboxMode,
       refreshDocuments,
+      refreshWorkspaces,
       sandboxWorkspace?.id,
     ],
   );
@@ -586,7 +659,7 @@ export default function App() {
     try {
       const result = await resetSandbox();
       const targetId = result?.workspace_id || sandboxWorkspace?.id || '';
-      if (targetId && activeWorkspaceRef.current === targetId) {
+      if (targetId && [targetId, sandboxWorkspace?.id].includes(activeWorkspaceRef.current)) {
         handleStop();
         setIsStreaming(false);
         setSelectedDocIds([]);
@@ -597,10 +670,18 @@ export default function App() {
         setConfirmingClearThread(false);
       }
       if (targetId) {
-        setTurnsByWorkspace((prev) => ({
-          ...prev,
-          [targetId]: [],
-        }));
+        const wipedIds = new Set([targetId, sandboxWorkspace?.id].filter(Boolean));
+        setTurnsByWorkspace((prev) => {
+          const next = { ...prev };
+          for (const id of wipedIds) delete next[id];
+          return next;
+        });
+        setDraftsByWorkspace((prev) => {
+          const next = { ...prev };
+          for (const id of wipedIds) delete next[id];
+          return next;
+        });
+        if (wipedIds.has(followUpRef.current?.context?.workspaceId)) followUpRef.current = null;
       }
       await refreshWorkspaces(activeWorkspaceRef.current || targetId);
       if (activeWorkspaceRef.current) {
@@ -630,7 +711,8 @@ export default function App() {
       try {
         await retryDocument(activeWorkspaceId, docId);
         await refreshDocuments(activeWorkspaceId, { silent: true });
-        setAnnouncement('Document queued for reindexing.');
+        if (isSandboxMode) await refreshWorkspaces().catch(() => null);
+        if (activeWorkspaceRef.current === activeWorkspaceId) setAnnouncement('Document queued for reindexing.');
       } catch (error) {
         setUploadMessage({
           tone: 'error',
@@ -638,7 +720,7 @@ export default function App() {
         });
       }
     },
-    [activeWorkspaceId, refreshDocuments],
+    [activeWorkspaceId, refreshDocuments, refreshWorkspaces, isSandboxMode],
   );
 
   const handleDeleteDoc = useCallback(
@@ -646,10 +728,13 @@ export default function App() {
       if (!activeWorkspaceId) return;
       try {
         await deleteDocument(activeWorkspaceId, docId);
-        setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
-        setUploadMessage((current) => (current && current.tone !== 'error' ? null : current));
+        if (activeWorkspaceRef.current === activeWorkspaceId) {
+          setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
+          setUploadMessage((current) => (current && current.tone !== 'error' ? null : current));
+        }
         await refreshDocuments(activeWorkspaceId, { silent: true });
-        setAnnouncement('Document deleted.');
+        if (isSandboxMode) await refreshWorkspaces().catch(() => null);
+        if (activeWorkspaceRef.current === activeWorkspaceId) setAnnouncement('Document deleted.');
       } catch (error) {
         setUploadMessage({
           tone: 'error',
@@ -657,7 +742,7 @@ export default function App() {
         });
       }
     },
-    [activeWorkspaceId, refreshDocuments],
+    [activeWorkspaceId, refreshDocuments, refreshWorkspaces, isSandboxMode],
   );
 
   const handleLoadSample = useCallback(async () => {
@@ -725,13 +810,15 @@ export default function App() {
         inputRef.current?.focus();
         return;
       }
-      if (!activeWorkspaceId) {
-        setInputError('No active workspace selected.');
+      if (activeWorkspace?.is_sandbox && Number.isFinite(sandboxExpiry) && Date.now() >= sandboxExpiry) {
+        setInputError('Sandbox expired. Reload to start a new session.');
         return;
       }
-
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
+      if (!canAsk) {
+        setInputError(docsError ? 'Reload the document library before asking a question.'
+          : loadingDocuments ? 'Wait for the document library to load.'
+          : 'Add a ready document before asking a question.');
+        return;
       }
 
       const appliedDocIds =
@@ -747,6 +834,12 @@ export default function App() {
       const requestDocIds = Array.isArray(scopeOverride?.requestDocIds)
         ? scopeOverride.requestDocIds
         : (appliedDocIds.length ? appliedDocIds : currentRequestDocIds);
+      const readyIds = new Set(readyDocs.map((doc) => doc.id));
+      if (!requestDocIds.length || requestDocIds.some((id) => !readyIds.has(id))) {
+        setInputError('The original document selection is no longer ready. Ask a new question.');
+        return;
+      }
+      abortControllerRef.current?.abort();
       const matchesCurrentScope = sameDocumentIds(requestDocIds, currentRequestDocIds);
       const previousContext = !matchesCurrentScope ? null : scopeOverride
         ? (scopeOverride.contextScopeToken === contextScopeToken ? scopeOverride.previousContext : null)
@@ -776,6 +869,8 @@ export default function App() {
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      const isCurrent = () => mountedRef.current && activeWorkspaceRef.current === targetWorkspaceId
+        && abortControllerRef.current === controller;
 
       setInputError('');
       setQuestion('');
@@ -809,7 +904,7 @@ export default function App() {
           },
           onAnswer: ({ answer, answerModel, answerProvider, answerMode, citations, tools }) => {
             if (answerMode !== 'extractive' && matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
-                && citations.length > 0 && abortControllerRef.current === controller) {
+                && citations.length > 0 && isCurrent()) {
               followUpRef.current = {
                 token: contextScopeToken,
                 context: { question: trimmed, workspaceId: targetWorkspaceId, documentIds: requestDocIds },
@@ -827,13 +922,15 @@ export default function App() {
               tools,
               error: null,
             }));
-            setSelectedTurnId(turnId);
-            setActiveCitationId(citations[0]?.id ?? null);
-            setAnnouncement(
-              answerMode === 'extractive'
-                ? 'Local source fallback ready. All live models were unavailable.'
-                : `Answer ready with ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}.`,
-            );
+            if (isCurrent()) {
+              setSelectedTurnId(turnId);
+              setActiveCitationId(citations[0]?.id ?? null);
+              setAnnouncement(
+                answerMode === 'extractive'
+                  ? 'Local source fallback ready. All live models were unavailable.'
+                  : `Answer ready with ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}.`,
+              );
+            }
           },
           onError: ({ message }) => {
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
@@ -842,7 +939,7 @@ export default function App() {
               statusMessage: '',
               error: message,
             }));
-            setAnnouncement(`Error: ${message}`);
+            if (isCurrent()) setAnnouncement(`Error: ${message}`);
           },
         });
 
@@ -856,7 +953,7 @@ export default function App() {
             status: turn.answer ? 'complete' : 'aborted',
             statusMessage: '',
           }));
-          setAnnouncement('Stopped before completion.');
+          if (isCurrent()) setAnnouncement('Stopped before completion.');
         }
       } catch (error) {
         if (!mountedRef.current) {
@@ -872,17 +969,16 @@ export default function App() {
           statusMessage: '',
           error: message,
         }));
-        setAnnouncement(`Error: ${message}`);
+        if (isCurrent()) setAnnouncement(`Error: ${message}`);
       } finally {
+        // An older aborted request must never clear a newer request's streaming state.
         if (abortControllerRef.current === controller) {
           abortControllerRef.current = null;
-        }
-        if (mountedRef.current) {
-          setIsStreaming(false);
+          if (mountedRef.current) setIsStreaming(false);
         }
       }
     },
-    [activeWorkspaceId, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn],
+    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, docsError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, scrollThreadToBottom, updateTurn, setQuestion],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -895,7 +991,7 @@ export default function App() {
       setInputError('');
       inputRef.current?.focus();
     },
-    [],
+    [setQuestion],
   );
 
   const handleRetry = useCallback(
@@ -934,7 +1030,7 @@ export default function App() {
     setAnnouncement('Conversation cleared.');
     lastTriggerRef.current = null;
     inputRef.current?.focus();
-  }, [activeWorkspaceId, handleStop]);
+  }, [activeWorkspaceId, handleStop, setQuestion]);
 
   const handleSelectCitation = useCallback(
     (turnId, citationId, triggerEl) => {
@@ -1161,7 +1257,7 @@ export default function App() {
                   onOpenSandbox={openSandbox}
                   onOpenLibrary={openLibrary}
                   libraryOpen={libraryOpen}
-                  isLoading={isLoadingDocs}
+                  isLoading={loadingDocuments}
                   loadError={docsError}
                 />
               ) : (
@@ -1192,6 +1288,8 @@ export default function App() {
             value={question}
             error={inputError}
             isStreaming={isStreaming}
+            canAsk={canAsk}
+            blockedReason={activeSandboxExpired ? 'Sandbox expired. Reload to start a new session.' : undefined}
             readyDocCount={readyDocs.length}
             selectedDocCount={selectedReadyDocs.length}
             inputRef={inputRef}

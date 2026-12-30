@@ -13,6 +13,9 @@ import {
   filterSupportedUploadFiles,
   formatProviderBadge,
   formatProviderRouting,
+  canAskWorkspace,
+  updateWorkspaceDraft,
+  workspaceDraft,
   formatTimeRemaining,
   getNextOptionIndex,
   hasSampleCollection,
@@ -118,6 +121,28 @@ describe('formatProviderBadge', () => {
       modelLabel: null,
       fullLabel: 'Not configured',
     });
+  });
+});
+
+describe('workspace draft isolation and chat readiness', () => {
+  it('keeps unfinished text in its own workspace and clears only the requested draft', () => {
+    let drafts = updateWorkspaceDraft({}, 'sandbox', 'Private draft');
+    assert.equal(workspaceDraft(drafts, 'sample'), '');
+    drafts = updateWorkspaceDraft(drafts, 'sample', 'Public draft');
+    assert.equal(workspaceDraft(drafts, 'sandbox'), 'Private draft');
+    drafts = updateWorkspaceDraft(drafts, 'sandbox', '');
+    assert.equal(workspaceDraft(drafts, 'sandbox'), '');
+    assert.equal(workspaceDraft(drafts, 'sample'), 'Public draft');
+    assert.equal(workspaceDraft({}, 'constructor'), '');
+  });
+
+  it('cannot ask while loading, resetting, empty, or showing stale workspace inventory', () => {
+    const state = { workspaceId: 'sample', inventoryWorkspaceId: 'sample', readyCount: 2, loading: false, resetting: false };
+    assert.equal(canAskWorkspace(state), true);
+    for (const override of [
+      { workspaceId: '' }, { inventoryWorkspaceId: 'sandbox' }, { readyCount: 0 },
+      { loading: true }, { resetting: true },
+    ]) assert.equal(canAskWorkspace({ ...state, ...override }), false);
   });
 });
 

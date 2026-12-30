@@ -114,7 +114,8 @@ function PreviewTable({ table, rowStart, rowEnd, firstCitedRef }) {
 }
 
 function LocationPreview({ workspaceId, citation }) {
-  const [state, setState] = useState({ status: 'idle', data: null, error: '' });
+  const [state, setState] = useState({ key: '', status: 'idle', data: null, error: '' });
+  const [retryToken, setRetryToken] = useState(0);
   const cacheRef = useRef(new Map());
   const firstCitedRef = useRef(null);
 
@@ -129,24 +130,26 @@ function LocationPreview({ workspaceId, citation }) {
       citation.section ?? null,
       citation.row_start ?? null,
       citation.row_end ?? null,
-      citation.excerpt ? citation.excerpt.slice(0, 120) : '',
+      citation.excerpt ? citation.excerpt.slice(0, 300) : '',
     ]);
   }, [workspaceId, citation]);
+  // Never paint a previous citation's preview under a new citation's filename.
+  const view = state.key === cacheKey ? state : { status: 'loading', data: null, error: '' };
 
   useEffect(() => {
     if (!cacheKey || !citation?.document_id) {
-      setState({ status: 'idle', data: null, error: '' });
+      setState({ key: cacheKey, status: 'idle', data: null, error: '' });
       return undefined;
     }
 
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
-      setState({ status: 'ready', data: cached, error: '' });
+      setState({ key: cacheKey, status: 'ready', data: cached, error: '' });
       return undefined;
     }
 
     const controller = new AbortController();
-    setState({ status: 'loading', data: null, error: '' });
+    setState({ key: cacheKey, status: 'loading', data: null, error: '' });
 
     getDocumentPreview(
       workspaceId,
@@ -165,13 +168,14 @@ function LocationPreview({ workspaceId, citation }) {
           return;
         }
         cacheRef.current.set(cacheKey, data);
-        setState({ status: 'ready', data, error: '' });
+        setState({ key: cacheKey, status: 'ready', data, error: '' });
       })
       .catch((error) => {
         if (controller.signal.aborted) {
           return;
         }
         setState({
+          key: cacheKey,
           status: 'error',
           data: null,
           error: error?.message || 'Unable to load location preview.',
@@ -179,10 +183,10 @@ function LocationPreview({ workspaceId, citation }) {
       });
 
     return () => controller.abort();
-  }, [cacheKey, workspaceId, citation]);
+  }, [cacheKey, workspaceId, citation, retryToken]);
 
   useEffect(() => {
-    if (state.status !== 'ready' || !state.data) {
+    if (view.status !== 'ready' || !view.data) {
       return;
     }
     const target = firstCitedRef.current;
@@ -196,13 +200,13 @@ function LocationPreview({ workspaceId, citation }) {
       block: 'center',
       behavior: prefersReduced ? 'auto' : 'smooth',
     });
-  }, [state.status, state.data, cacheKey]);
+  }, [view.status, view.data, cacheKey]);
 
   if (!citation?.document_id) {
     return null;
   }
 
-  const preview = state.data;
+  const preview = view.data;
   const format = normalizeFormat(preview?.format ?? citation.format, citation.filename || citation.title);
   const formatBadge = getFormatBadgeLabel(format, citation.filename || citation.title);
   const resolvedRowStart = preview?.row_start ?? citation.row_start;
@@ -239,14 +243,16 @@ function LocationPreview({ workspaceId, citation }) {
         </div>
       </div>
 
-      {state.status === 'loading' ? (
+      {view.status === 'loading' ? (
         <div className="preview-state">
           <span className="status-spinner" aria-hidden="true" />
           <span>Loading source preview…</span>
         </div>
-      ) : state.status === 'error' ? (
+      ) : view.status === 'error' ? (
         <div className="preview-state preview-state-error" role="alert">
-          <p>{state.error}</p>
+          <p>{view.error}</p>
+          <button type="button" className="kumo-btn kumo-btn-secondary kumo-btn-sm"
+            onClick={() => setRetryToken((token) => token + 1)}>Retry source preview</button>
         </div>
       ) : preview ? (
         <div className="preview-body">
@@ -429,27 +435,11 @@ function SourcesBody({
                 return (
                   <li key={`${turn.id}-${citation.id}`}>
                     <article
-                      ref={(node) => {
-                        if (node) {
-                          cardRefs.current.set(citation.id, node);
-                        } else {
-                          cardRefs.current.delete(citation.id);
-                        }
-                      }}
-                      tabIndex={-1}
                       className={
                         isActive ? 'citation-card citation-card-active' : 'citation-card'
                       }
                       aria-labelledby={`citation-title-${turn.id}-${citation.id}`}
                       onClick={() => onSelectCitationCard(citation.id)}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          if (event.target === event.currentTarget) {
-                            event.preventDefault();
-                            onSelectCitationCard(citation.id);
-                          }
-                        }
-                      }}
                     >
                       <div className="citation-top">
                         <span className="citation-number">[{citation.id}]</span>
@@ -462,7 +452,22 @@ function SourcesBody({
                         id={`citation-title-${turn.id}-${citation.id}`}
                         className="citation-title"
                       >
-                        {citation.filename || citation.title}
+                        <button
+                          ref={(node) => {
+                            if (node) cardRefs.current.set(citation.id, node);
+                            else cardRefs.current.delete(citation.id);
+                          }}
+                          type="button"
+                          className="citation-card-select"
+                          aria-pressed={isActive}
+                          aria-label={`Preview citation ${citation.id}: ${citation.filename || citation.title}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSelectCitationCard(citation.id);
+                          }}
+                        >
+                          {citation.filename || citation.title}
+                        </button>
                       </h3>
 
                       {citation.company || citation.year ? (
@@ -532,9 +537,9 @@ export function SourcesPanel({
     if (isDesktop || !isOpen) {
       return undefined;
     }
-    if (!activeCitationId) {
-      closeButtonRef.current?.focus();
-    }
+    // Inline citations focus their preview button; toolbar-opened dialogs must also
+    // acquire focus when they already have an active citation.
+    if (!drawerRef.current?.contains(document.activeElement)) closeButtonRef.current?.focus();
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -542,9 +547,9 @@ export function SourcesPanel({
         return;
       }
       if (event.key === 'Tab' && drawerRef.current) {
-        const focusable = drawerRef.current.querySelectorAll(
+        const focusable = [...drawerRef.current.querySelectorAll(
           'a[href], button:not([disabled]), [tabindex="0"], input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
-        );
+        )].filter((element) => element.getClientRects().length > 0);
         if (focusable.length === 0) {
           return;
         }
@@ -556,7 +561,8 @@ export function SourcesPanel({
         ) {
           event.preventDefault();
           last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
+        } else if (!event.shiftKey && (document.activeElement === last
+            || !drawerRef.current.contains(document.activeElement))) {
           event.preventDefault();
           first.focus();
         }

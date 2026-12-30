@@ -43,6 +43,10 @@ class UnverifiedAnswerError(ProviderResponseError):
     """The model did not return a verifiably grounded answer."""
 
 
+class ChatDeadlineExceeded(TimeoutError):
+    """Whole-request deadline, not exhausted provider quota."""
+
+
 class LLMProvider(Protocol):
     """Minimal async protocol implemented by native HTTP providers."""
 
@@ -112,6 +116,77 @@ def _extract_error_detail(response: httpx.Response, api_key: str) -> str:
     return detail.replace(api_key, "[redacted]")[:200]
 
 
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,119}")
+_ROUTING_ALIASES = {"openrouter/free", "openrouter/auto"}
+
+
+async def _post_json(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    timeout_seconds: float,
+) -> httpx.Response:
+    # Admission failure must propagate: a storage/quota failure is not model failure.
+    await asyncio.to_thread(reserve_model_attempt)
+    try:
+        # httpx's timeout is a socket inactivity limit, not a hard wall-clock limit.
+        async with asyncio.timeout(timeout_seconds):
+            return await client.post(url, headers=headers, json=payload)
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise ProviderResponseError(f"{provider} request timed out") from exc
+    except httpx.RequestError as exc:
+        raise ProviderResponseError(f"{provider} request failed: {type(exc).__name__}") from exc
+
+
+def _serving_model(reported: Any, configured: str, api_key: str) -> str:
+    """Do not credit a dynamic routing alias or malformed response metadata as a model."""
+    if reported is None:
+        if configured.casefold() in _ROUTING_ALIASES:
+            raise ProviderResponseError(
+                "Provider did not identify the model serving the routing alias"
+            )
+        reported = configured
+    if not isinstance(reported, str) or not _MODEL_ID_RE.fullmatch(reported.strip()):
+        raise ProviderResponseError("Provider response contained a malformed model identifier")
+    identifier = reported.strip()
+    if identifier.casefold() in _ROUTING_ALIASES:
+        raise ProviderResponseError("Provider did not identify the model serving the routing alias")
+    if identifier == api_key or (len(api_key) >= 8 and api_key in identifier):
+        raise ProviderResponseError("Provider response contained an invalid model identifier")
+    return identifier
+
+
+def _require_complete_generation(reason: Any) -> None:
+    # Some compatible endpoints omit finish_reason on complete responses. When
+    # furnished, reject length limits, moderation/filtering or tool-only results.
+    if reason is not None and (
+        not isinstance(reason, str) or reason.casefold() not in {"stop", "eos", "completed"}
+    ):
+        raise ProviderResponseError("Provider generation did not finish normally")
+
+
+def _json_mode_incompatible(exc: ProviderResponseError) -> bool:
+    if exc.status_code != 400:
+        return False
+    detail = str(exc).lower()
+    return any(
+        marker in detail
+        for marker in (
+            "json_validate_failed",
+            "validate json",
+            "response_format",
+            "response format",
+            "json_object",
+            "json mode",
+            "json schema",
+            "structured output",
+        )
+    )
+
+
 class GeminiProvider:
     """Native Google Gemini REST API client using httpx."""
 
@@ -133,6 +208,7 @@ class GeminiProvider:
         self.key_slot = key_slot
         self.model = model.strip()
         self.last_model: str | None = None
+        self.timeout_seconds = timeout_seconds
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -171,13 +247,14 @@ class GeminiProvider:
             "Content-Type": "application/json",
             "x-goog-api-key": self._api_key,
         }
-        try:
-            await asyncio.to_thread(reserve_model_attempt)
-            response = await self._client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise ProviderResponseError("Gemini request timed out") from exc
-        except httpx.RequestError as exc:
-            raise ProviderResponseError(f"Gemini request failed: {type(exc).__name__}") from exc
+        response = await _post_json(
+            self._client,
+            url,
+            headers,
+            payload,
+            provider="Gemini",
+            timeout_seconds=self.timeout_seconds,
+        )
 
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
@@ -196,6 +273,8 @@ class GeminiProvider:
             raise ProviderResponseError("Gemini response contained no candidates")
 
         first = candidates[0]
+        if isinstance(first, dict):
+            _require_complete_generation(first.get("finishReason"))
         content = first.get("content") if isinstance(first, dict) else None
         parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(parts, list):
@@ -214,7 +293,7 @@ class GeminiProvider:
         combined = "".join(texts).strip()
         if not combined:
             raise ProviderResponseError("Gemini response contained empty text output")
-        self.last_model = body.get("modelVersion") or self.model
+        self.last_model = _serving_model(body.get("modelVersion"), self.model, self._api_key)
         return combined
 
     async def generate_json(
@@ -256,6 +335,7 @@ class GroqProvider:
         self.key_slot = key_slot
         self.model = model.strip()
         self.last_model: str | None = None
+        self.timeout_seconds = timeout_seconds
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -294,13 +374,14 @@ class GroqProvider:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
-        try:
-            await asyncio.to_thread(reserve_model_attempt)
-            response = await self._client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise ProviderResponseError("Groq request timed out") from exc
-        except httpx.RequestError as exc:
-            raise ProviderResponseError(f"Groq request failed: {type(exc).__name__}") from exc
+        response = await _post_json(
+            self._client,
+            url,
+            headers,
+            payload,
+            provider="Groq",
+            timeout_seconds=self.timeout_seconds,
+        )
 
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
@@ -319,11 +400,13 @@ class GroqProvider:
             raise ProviderResponseError("Groq response contained no choices")
 
         first = choices[0]
+        if isinstance(first, dict):
+            _require_complete_generation(first.get("finish_reason"))
         message = first.get("message") if isinstance(first, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ProviderResponseError("Groq response contained empty message content")
-        self.last_model = body.get("model") or self.model
+        self.last_model = _serving_model(body.get("model"), self.model, self._api_key)
         return content.strip()
 
     async def generate_json(
@@ -344,12 +427,7 @@ class GroqProvider:
             )
             return parse_json_object(raw)
         except ProviderResponseError as exc:
-            err_lower = str(exc).lower()
-            is_json_mode_400 = "http 400" in err_lower and any(
-                marker in err_lower
-                for marker in ("json_validate_failed", "validate json", "response_format", "json")
-            )
-            if not is_json_mode_400:
+            if not _json_mode_incompatible(exc):
                 raise
             raw = await self.generate_text(
                 system_prompt=system_prompt,
@@ -382,6 +460,7 @@ class OpenRouterProvider:
         self._api_key = api_key.strip()
         self.model = model.strip()
         self.last_model: str | None = None
+        self.timeout_seconds = timeout_seconds
         self.base_url = base_url.strip().rstrip("/")
         self._owns_client = http_client is None
         self._client = (
@@ -421,13 +500,14 @@ class OpenRouterProvider:
             "Authorization": f"Bearer {self._api_key}",
             "X-Title": "Agentic RAG Platform",
         }
-        try:
-            await asyncio.to_thread(reserve_model_attempt)
-            response = await self._client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise ProviderResponseError("OpenRouter request timed out") from exc
-        except httpx.RequestError as exc:
-            raise ProviderResponseError(f"OpenRouter request failed: {type(exc).__name__}") from exc
+        response = await _post_json(
+            self._client,
+            url,
+            headers,
+            payload,
+            provider="OpenRouter",
+            timeout_seconds=self.timeout_seconds,
+        )
 
         if response.status_code >= 400:
             detail = _extract_error_detail(response, self._api_key)
@@ -446,11 +526,13 @@ class OpenRouterProvider:
             raise ProviderResponseError("OpenRouter response contained no choices")
 
         first = choices[0]
+        if isinstance(first, dict):
+            _require_complete_generation(first.get("finish_reason"))
         message = first.get("message") if isinstance(first, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ProviderResponseError("OpenRouter response contained empty message content")
-        self.last_model = body.get("model") or self.model
+        self.last_model = _serving_model(body.get("model"), self.model, self._api_key)
         return content.strip()
 
     async def generate_json(
@@ -471,7 +553,7 @@ class OpenRouterProvider:
             )
             return parse_json_object(raw)
         except ProviderResponseError as exc:
-            if "http 400" not in str(exc).lower():
+            if not _json_mode_incompatible(exc):
                 raise
             raw = await self.generate_text(
                 system_prompt=system_prompt,
@@ -491,6 +573,7 @@ class FallbackProvider:
         providers: Sequence[LLMProvider],
         *,
         on_status: Callable[[ProviderStatusEvent], Awaitable[None]] | None = None,
+        deadline: float | None = None,
     ) -> None:
         if not providers:
             raise ValueError("FallbackProvider requires at least one provider")
@@ -499,10 +582,11 @@ class FallbackProvider:
         self.name = self.providers[0].name
         self.model = self.providers[0].model
         self.on_status = on_status
+        self.deadline = deadline
 
     async def aclose(self) -> None:
-        for provider in self.providers:
-            await provider.aclose()
+        # A failed close must not leak every later provider's connection pool.
+        await asyncio.gather(*(p.aclose() for p in self.providers), return_exceptions=True)
 
     async def _report(
         self,
@@ -525,7 +609,7 @@ class FallbackProvider:
         # Never send raw response bodies, exception text, or credentials.
         model = (
             model
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}", model)
+            if isinstance(model, str) and _MODEL_ID_RE.fullmatch(model)
             else "configured model"
         )
         if phase == "trying":
@@ -564,8 +648,22 @@ class FallbackProvider:
         errors: list[str] = []
         for idx in range(self._start_index, len(self.providers)):
             provider = self.providers[idx]
-            await self._report(provider, "trying")
+            native = isinstance(provider, (GeminiProvider, GroqProvider, OpenRouterProvider))
+            previous_timeout = provider.timeout_seconds if native else None
+            if self.deadline is not None:
+                remaining = self.deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise ChatDeadlineExceeded(
+                        "Chat deadline reached before all profiles were tried"
+                    )
+                if native and previous_timeout is not None:
+                    # Give every remaining profile a fair share, with headroom for
+                    # quota reservation/response parsing. Only HTTP time is bounded
+                    # here; admission errors still propagate as application errors.
+                    share = 0.85 * remaining / (len(self.providers) - idx)
+                    provider.timeout_seconds = min(previous_timeout, max(0.01, share))
             try:
+                await self._report(provider, "trying")
                 result = await getattr(provider, fn_name)(**kwargs)
                 self._start_index = idx
                 self.name = provider.name
@@ -587,6 +685,9 @@ class FallbackProvider:
                     f", HTTP {code}" if code is not None else "",
                     f"; falling back to {self.providers[idx + 1].name}" if has_next else "",
                 )
+            finally:
+                if native and previous_timeout is not None:
+                    provider.timeout_seconds = previous_timeout
         raise ProviderResponseError("All LLM providers failed: " + " | ".join(errors))
 
     async def generate_text(
