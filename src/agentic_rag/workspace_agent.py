@@ -22,7 +22,7 @@ from agentic_rag.answer_validation import (
     model_provenance,
     parse_live_draft,
 )
-from agentic_rag.claim_safety import has_unsupported_cited_date
+from agentic_rag.claim_safety import find_claim_support_errors
 from agentic_rag.config import Settings
 from agentic_rag.effective_schedule import resolve_schedule
 from agentic_rag.models import (
@@ -31,7 +31,7 @@ from agentic_rag.models import (
     EvidenceItem,
     ToolTrace,
 )
-from agentic_rag.numeric_grounding import cited_table_money, has_unsupported_currency_claim
+from agentic_rag.numeric_grounding import cited_table_money
 from agentic_rag.providers import LLMProvider, UnverifiedAnswerError
 from agentic_rag.table_identifiers import is_identifier_column
 from agentic_rag.table_text import format_evidence_row, inline_table_text
@@ -1715,6 +1715,15 @@ class WorkspaceAgent:
             else set()
         )
 
+        structured_context = (
+            json.dumps(
+                {"calculations": calcs, "row_queries": row_queries},
+                ensure_ascii=False,
+                default=str,
+            )
+            if calcs or row_queries
+            else ""
+        )
         evidence_by_id = {item.id: item for item in evidence_items}
         while True:
             feedback = ""
@@ -1737,6 +1746,7 @@ class WorkspaceAgent:
             # A bad draft gets one chance to repair its citations; transport failures are
             # already handled by the provider chain, never by a canned answer.
             for _ in range(2):
+                claim_issue = ""
                 raw = await self.provider.generate_json(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt + feedback,
@@ -1772,23 +1782,19 @@ class WorkspaceAgent:
                     )
                     if errors or not valid_citations:
                         raise ValueError("A factual answer requires verified source citations")
-                    if has_unsupported_currency_claim(
+                    claim_errors = find_claim_support_errors(
                         answer_text,
                         (citation.excerpt for citation in valid_citations),
-                        f"{question} {previous_question}"
+                        question=f"{question} {previous_question}"
                         if previous_question and self._may_reference_previous(question)
                         else question,
                         structured_money=cited_table_money(valid_citations, calcs, row_queries),
-                    ):
-                        raise ValueError(
-                            "A monetary amount lacks cited inputs or checked arithmetic"
-                        )
-                    if has_unsupported_cited_date(
-                        answer_text,
-                        (citation.excerpt for citation in valid_citations),
-                        question=question,
-                    ):
-                        raise ValueError("An explicit date is not present in the cited evidence")
+                        structured_context=structured_context,
+                        allow_conflicting_sources=bool(contradictions or precedence_pairs),
+                    )
+                    if claim_errors:
+                        claim_issue = " ".join(claim_errors)
+                        raise ValueError(claim_issue)
                     if conflict_documents - {cite.document_id for cite in valid_citations}:
                         raise ValueError(
                             "Explicit discrepancy questions require both conflicting sources"
@@ -1835,7 +1841,9 @@ class WorkspaceAgent:
                         for quote in ranked[:2]:
                             options.append({"evidence_id": item.id, "quote": quote})
                     feedback = (
-                        "\nYour last draft could not be verified. Use only the provided evidence IDs. "
+                        "\nYour last draft could not be verified. "
+                        + (f"Claim-support error: {claim_issue} " if claim_issue else "")
+                        + "Use only the provided evidence IDs. "
                         "Copy exact original input facts into citations, never cite a derived total as a "
                         "source quote. If useful, select a relevant exact quote from these source-data "
                         "options; otherwise copy directly from the supplied evidence. "
