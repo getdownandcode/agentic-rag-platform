@@ -212,3 +212,94 @@ export async function getDocumentPreview(
     content_url: safeContentUrl,
   };
 }
+
+export async function listConversations(workspaceId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/conversations`, options);
+  if (!Array.isArray(data?.conversations)) {
+    throw new ChatRequestError('The server returned an invalid conversation list.', {
+      code: 'INVALID_INVENTORY',
+    });
+  }
+  return data;
+}
+
+export async function createConversation(
+  workspaceId,
+  { title = 'New chat', conversation_id, selected_document_ids } = {},
+  options = {},
+) {
+  const ws = encodeURIComponent(workspaceId);
+  const payload = {
+    title: typeof title === 'string' && title.trim() ? title.trim() : 'New chat',
+  };
+  if (conversation_id) {
+    payload.conversation_id = conversation_id;
+  }
+  if (Array.isArray(selected_document_ids)) {
+    payload.selected_document_ids = selected_document_ids;
+  }
+  const { data } = await requestJson(`/api/workspaces/${ws}/conversations`, {
+    ...options,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  return data;
+}
+
+export async function getConversation(workspaceId, conversationId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const cid = encodeURIComponent(conversationId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/conversations/${cid}`, options);
+  if (!data || typeof data !== 'object' || !data.conversation || !Array.isArray(data.messages)) {
+    throw new ChatRequestError('The server returned an invalid conversation payload.', {
+      code: 'INVALID_INVENTORY',
+    });
+  }
+  return data;
+}
+
+export async function updateConversation(
+  workspaceId,
+  conversationId,
+  { title, selected_document_ids } = {},
+  options = {},
+) {
+  const ws = encodeURIComponent(workspaceId);
+  const cid = encodeURIComponent(conversationId);
+  const payload = {};
+  if (typeof title === 'string') {
+    const trimmed = title.trim();
+    if (!trimmed) {
+      throw new ChatRequestError('Enter a conversation title.', { code: 'INVALID_INPUT' });
+    }
+    payload.title = trimmed;
+  }
+  if (Array.isArray(selected_document_ids)) {
+    payload.selected_document_ids = selected_document_ids;
+  }
+  const { data } = await requestJson(`/api/workspaces/${ws}/conversations/${cid}`, {
+    ...options,
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  return data;
+}
+
+export async function deleteConversation(workspaceId, conversationId, options = {}) {
+  const ws = encodeURIComponent(workspaceId);
+  const cid = encodeURIComponent(conversationId);
+  const { data } = await requestJson(`/api/workspaces/${ws}/conversations/${cid}`, {
+    ...options,
+    method: 'DELETE',
+  });
+  return data;
+}

@@ -23,10 +23,13 @@ from pydantic import BaseModel
 
 from agentic_rag.agent import FinancialAgent, Searcher, load_searcher
 from agentic_rag.api_policy import (
+    CreateConversationRequest,
     CreateWorkspaceRequest,
     DocumentPreviewRequest,
+    UpdateConversationRequest,
     is_hosted_demo,
     is_sandbox_mode,
+    parse_conversation_id,
     parse_upload_metadata,
     parse_workspace_id,
     require_uploads_enabled,
@@ -44,6 +47,7 @@ from agentic_rag.indexer import QdrantWorkspaceIndex, WorkspaceIndexer
 from agentic_rag.models import (
     AnswerEvent,
     ChatRequest,
+    ConversationTurnContext,
     ErrorEvent,
     HealthResponse,
     ProviderStatusEvent,
@@ -85,7 +89,7 @@ from agentic_rag.semantic_vectors import MODEL as BUNDLED_EMBEDDING_MODEL
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent, WorkspaceInputError
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
-from agentic_rag.workspace_store import WorkspaceStore
+from agentic_rag.workspace_store import ConversationScopeError, WorkspaceStore
 
 logger = logging.getLogger(__name__)
 
@@ -298,7 +302,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=active_settings.cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -799,6 +803,121 @@ def create_app(
     ) -> JSONResponse:
         return await preview_response(workspace_id, document_id, http_request, selectors)
 
+    async def get_conversation_mutation_store(
+        wid: str,
+        http_request: Request,
+    ) -> tuple[WorkspaceStore, SandboxManager | None, str | None]:
+        cfg: Settings = fastapi_app.state.settings
+        require_writable_workspace(cfg, wid)
+        if is_sandbox_mode(cfg):
+            manager = await prepare_sandbox(http_request, wid, mutate=True)
+            visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
+            if wid != visitor_sb_id:
+                raise HTTPException(status_code=404, detail="Workspace not found.")
+            manager.store.upsert_sandbox_session(
+                visitor_sb_id,
+                SANDBOX_WORKSPACE_NAME,
+                cfg.sandbox_ttl_seconds,
+            )
+            return manager.store, manager, cookie_value
+        require_uploads_enabled(cfg)
+        return get_workspace_store(), None, None
+
+    @fastapi_app.get("/api/workspaces/{workspace_id}/conversations")
+    async def list_conversations(workspace_id: str, http_request: Request) -> dict[str, Any]:
+        cfg: Settings = fastapi_app.state.settings
+        wid = parse_workspace_id(workspace_id)
+        if is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID:
+            return {"conversations": []}
+        store = await get_document_store(wid, http_request, not_found="Workspace not found.")
+        return {"conversations": store.list_conversations(wid)}
+
+    @fastapi_app.post("/api/workspaces/{workspace_id}/conversations")
+    async def create_conversation(
+        workspace_id: str,
+        body: CreateConversationRequest,
+        http_request: Request,
+    ) -> JSONResponse:
+        wid = parse_workspace_id(workspace_id)
+        store, manager, cookie_value = await get_conversation_mutation_store(wid, http_request)
+        try:
+            conv = store.create_conversation(
+                wid,
+                title=body.title,
+                selected_document_ids=body.selected_document_ids,
+                conversation_id=body.conversation_id,
+            )
+        except ConversationScopeError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        response = JSONResponse(status_code=201, content={"conversation": conv})
+        if manager is not None:
+            manager.refresh_cookie(response, http_request, cookie_value)
+        return response
+
+    @fastapi_app.get("/api/workspaces/{workspace_id}/conversations/{conversation_id}")
+    async def get_conversation(
+        workspace_id: str,
+        conversation_id: str,
+        http_request: Request,
+    ) -> dict[str, Any]:
+        cfg: Settings = fastapi_app.state.settings
+        wid = parse_workspace_id(workspace_id)
+        cid = parse_conversation_id(conversation_id)
+        if is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        store = await get_document_store(wid, http_request, not_found="Conversation not found.")
+        conv = store.get_conversation(wid, cid)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        messages = conv.pop("messages", [])
+        return {"conversation": conv, "messages": messages}
+
+    @fastapi_app.patch("/api/workspaces/{workspace_id}/conversations/{conversation_id}")
+    async def update_conversation(
+        workspace_id: str,
+        conversation_id: str,
+        body: UpdateConversationRequest,
+        http_request: Request,
+    ) -> JSONResponse:
+        wid = parse_workspace_id(workspace_id)
+        cid = parse_conversation_id(conversation_id)
+        store, manager, cookie_value = await get_conversation_mutation_store(wid, http_request)
+        try:
+            conv = store.update_conversation(
+                wid,
+                cid,
+                title=body.title,
+                selected_document_ids=body.selected_document_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        response = JSONResponse(content={"conversation": conv})
+        if manager is not None:
+            manager.refresh_cookie(response, http_request, cookie_value)
+        return response
+
+    @fastapi_app.delete("/api/workspaces/{workspace_id}/conversations/{conversation_id}")
+    async def delete_conversation(
+        workspace_id: str,
+        conversation_id: str,
+        http_request: Request,
+    ) -> JSONResponse:
+        wid = parse_workspace_id(workspace_id)
+        cid = parse_conversation_id(conversation_id)
+        store, manager, cookie_value = await get_conversation_mutation_store(wid, http_request)
+        deleted = store.delete_conversation(wid, cid)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        response = JSONResponse(content={"deleted": True, "id": cid})
+        if manager is not None:
+            manager.refresh_cookie(response, http_request, cookie_value)
+        return response
+
     @fastapi_app.get("/demo/financials.csv")
     async def get_demo_financials_csv() -> FileResponse:
         cfg: Settings = fastapi_app.state.settings
@@ -867,6 +986,66 @@ def create_app(
         elif not cfg_check.effective_uploads_enabled and not use_sample:
             raise HTTPException(status_code=404, detail="Workspace not found.")
 
+        can_persist_conversation = (
+            workspace_id is not None
+            and not use_sample
+            and (sandbox_active or cfg_check.effective_uploads_enabled)
+        )
+        if can_persist_conversation and request.conversation_id is not None:
+            check_store = (
+                manager.store if sandbox_active and manager is not None else get_workspace_store()
+            )
+            owner_wid = await asyncio.to_thread(
+                check_store.get_conversation_workspace, request.conversation_id
+            )
+            if owner_wid is not None and owner_wid != workspace_id:
+                raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        def _hydrate_scoped_history(
+            store: WorkspaceStore, scope_id: str
+        ) -> list[ConversationTurnContext]:
+            if (
+                not can_persist_conversation
+                or request.conversation_id is None
+                or request.history
+                or not request.document_ids
+            ):
+                return []
+            conv = store.get_conversation(scope_id, request.conversation_id)
+            if conv is None:
+                return []
+            expected_docs = set(request.document_ids)
+            hydrated: list[ConversationTurnContext] = []
+            for msg in conv.get("messages", []):
+                if msg.get("workspace_id") != scope_id:
+                    continue
+                if set(msg.get("document_ids") or []) != expected_docs:
+                    continue
+                question_text = str(msg.get("question") or "").strip()[:1000]
+                if not question_text:
+                    continue
+                is_verified_llm = (
+                    msg.get("answer_mode") != "extractive"
+                    and bool(msg.get("answer_model"))
+                    and bool(msg.get("answer_provider"))
+                    and bool(msg.get("citations"))
+                )
+                raw_answer = msg.get("answer")
+                answer_text = (
+                    str(raw_answer).strip()[:1500]
+                    if is_verified_llm and isinstance(raw_answer, str) and raw_answer.strip()
+                    else None
+                )
+                hydrated.append(
+                    ConversationTurnContext(
+                        question=question_text,
+                        answer=answer_text,
+                        workspace_id=scope_id,
+                        document_ids=list(request.document_ids),
+                    )
+                )
+            return hydrated[-6:]
+
         async def event_stream() -> AsyncIterator[str]:
             queue: asyncio.Queue[tuple[str | object, Any]] = asyncio.Queue()
 
@@ -916,11 +1095,24 @@ def create_app(
                             provider=provider,
                         )
 
+                    effective_history = request.scoped_history(workspace_id)
+                    effective_previous = request.scoped_previous_question(workspace_id)
+                    if (
+                        not effective_history
+                        and request.conversation_id is not None
+                        and not use_sample
+                    ):
+                        effective_history = await asyncio.to_thread(
+                            _hydrate_scoped_history, store, scope_id
+                        )
+                        if effective_previous is None and effective_history:
+                            effective_previous = effective_history[-1].question
+
                     kwargs = dict(
                         workspace_id=scope_id,
                         document_ids=request.document_ids,
-                        previous_question=request.scoped_previous_question(workspace_id),
-                        conversation_history=request.scoped_history(workspace_id),
+                        previous_question=effective_previous,
+                        conversation_history=effective_history,
                         conversation_id=request.conversation_id,
                         on_status=push_status,
                     )
@@ -1020,6 +1212,29 @@ def create_app(
                         answer_event.answer_mode = "llm"
                     if request.conversation_id and answer_event.conversation_id is None:
                         answer_event.conversation_id = request.conversation_id
+                    if can_persist_conversation and request.conversation_id is not None:
+                        persist_store = (
+                            manager.store
+                            if sandbox_active and manager is not None
+                            else get_workspace_store()
+                        )
+                        try:
+                            await asyncio.to_thread(
+                                persist_store.append_conversation_turn,
+                                workspace_id,
+                                request.conversation_id,
+                                question=request.question,
+                                answer_event=answer_event,
+                                document_ids=request.document_ids,
+                            )
+                        except ConversationScopeError as exc:
+                            raise HTTPException(
+                                status_code=404, detail="Conversation not found."
+                            ) from exc
+                        if hosted and sandbox_active:
+                            snap = current_snapshot.get()
+                            if snap is not None:
+                                await asyncio.to_thread(snap.commit)
                     if cfg.history_database_url and not hosted_demo and not sandbox_active:
                         try:
                             await asyncio.to_thread(
@@ -1032,11 +1247,16 @@ def create_app(
                     # A streamed response already began; the explicit error still explains reset.
                     queue.put_nowait(("error", ErrorEvent(message=str(exc.detail))))
                 except HTTPException as exc:
-                    message = (
-                        "The public demo model budget is exhausted. Please try again later."
-                        if exc.status_code == 429
-                        else "The demo service is unavailable. Please retry shortly."
-                    )
+                    if exc.status_code in (409, 413):
+                        message = str(exc.detail)
+                    elif exc.status_code == 404:
+                        message = str(exc.detail)
+                    elif exc.status_code == 429:
+                        message = (
+                            "The public demo model budget is exhausted. Please try again later."
+                        )
+                    else:
+                        message = "The demo service is unavailable. Please retry shortly."
                     queue.put_nowait(("error", ErrorEvent(message=message)))
                 except WorkspaceInputError as exc:
                     queue.put_nowait(("error", ErrorEvent(message=str(exc))))

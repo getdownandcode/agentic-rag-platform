@@ -21,6 +21,8 @@ from agentic_rag import semantic_vectors
 DocumentStatus = Literal["queued", "indexing", "ready", "failed"]
 
 _WORKSPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_CONVERSATION_TITLE_CHARS = 120
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _FTS_STOPWORDS = frozenset(
     {
@@ -73,12 +75,48 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class ConversationScopeError(ValueError):
+    """Raised when a conversation identifier belongs to another workspace."""
+
+
 def validate_workspace_id(workspace_id: str) -> str:
     """Validate a workspace identifier safe for paths and SQL filters."""
     candidate = workspace_id.strip().lower()
     if not _WORKSPACE_ID_RE.fullmatch(candidate):
         raise ValueError("workspace_id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
     return candidate
+
+
+def validate_conversation_id(conversation_id: str) -> str:
+    """Validate a conversation identifier safe for URLs and SQL filters."""
+    candidate = conversation_id.strip()
+    if not _CONVERSATION_ID_RE.fullmatch(candidate):
+        raise ValueError("conversation_id must match ^[A-Za-z0-9_-]{1,64}$")
+    return candidate
+
+
+def _normalize_conversation_title(title: str | None, *, fallback: str = "New chat") -> str:
+    if isinstance(title, str):
+        collapsed = re.sub(r"\s+", " ", title).strip()
+        if collapsed:
+            return collapsed[:_MAX_CONVERSATION_TITLE_CHARS]
+    return fallback
+
+
+def _normalize_document_ids(document_ids: Sequence[str] | None) -> list[str]:
+    if not document_ids:
+        return []
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in document_ids:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        unique.append(cleaned)
+    return unique
 
 
 def _slugify_id(name: str) -> str:
@@ -304,6 +342,41 @@ class WorkspaceStore:
                     window_start REAL NOT NULL,
                     count INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    selected_document_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversations_workspace_updated
+                    ON conversations (workspace_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    ord INTEGER NOT NULL,
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    answer_model TEXT,
+                    answer_provider TEXT,
+                    answer_mode TEXT,
+                    abstained INTEGER NOT NULL DEFAULT 0,
+                    document_ids_json TEXT NOT NULL DEFAULT '[]',
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    tools_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_messages_conv_ord
+                    ON conversation_messages (conversation_id, ord ASC);
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_messages_ws_conv
+                    ON conversation_messages (workspace_id, conversation_id);
                 """
             )
 
@@ -1202,6 +1275,326 @@ class WorkspaceStore:
             conn.execute("DELETE FROM chunks_fts WHERE workspace_id = ?", (wid,))
             conn.execute("DELETE FROM workspaces WHERE id = ?", (wid,))
             return storage_paths
+
+    def _row_to_conversation(self, row: sqlite3.Row, *, message_count: int = 0) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "workspace_id": row["workspace_id"],
+            "title": row["title"],
+            "selected_document_ids": json.loads(row["selected_document_ids_json"] or "[]"),
+            "message_count": int(message_count),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _row_to_conversation_message(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "conversation_id": row["conversation_id"],
+            "workspace_id": row["workspace_id"],
+            "ord": int(row["ord"]),
+            "question": row["question"],
+            "answer": row["answer"],
+            "answer_model": row["answer_model"],
+            "answer_provider": row["answer_provider"],
+            "answer_mode": row["answer_mode"],
+            "abstained": bool(row["abstained"]),
+            "document_ids": json.loads(row["document_ids_json"] or "[]"),
+            "citations": json.loads(row["citations_json"] or "[]"),
+            "tools": json.loads(row["tools_json"] or "[]"),
+            "created_at": row["created_at"],
+        }
+
+    def list_conversations(self, workspace_id: str) -> list[dict[str, Any]]:
+        """List saved conversations for a workspace ordered by most recently updated."""
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.*, COUNT(m.id) AS message_count
+                FROM conversations c
+                LEFT JOIN conversation_messages m
+                    ON m.conversation_id = c.id AND m.workspace_id = c.workspace_id
+                WHERE c.workspace_id = ?
+                GROUP BY c.id
+                ORDER BY c.updated_at DESC, c.rowid DESC
+                """,
+                (wid,),
+            ).fetchall()
+            return [
+                self._row_to_conversation(row, message_count=int(row["message_count"]))
+                for row in rows
+            ]
+
+    def get_conversation_workspace(self, conversation_id: str) -> str | None:
+        """Return the owning workspace ID for a conversation, or None if absent."""
+        cid = validate_conversation_id(conversation_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT workspace_id FROM conversations WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            return str(row["workspace_id"]) if row is not None else None
+
+    def get_conversation(self, workspace_id: str, conversation_id: str) -> dict[str, Any] | None:
+        """Return a workspace-owned conversation with ordered messages, or None."""
+        wid = validate_workspace_id(workspace_id)
+        cid = validate_conversation_id(conversation_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE id = ? AND workspace_id = ?",
+                (cid, wid),
+            ).fetchone()
+            if row is None:
+                return None
+            msg_rows = conn.execute(
+                """
+                SELECT * FROM conversation_messages
+                WHERE conversation_id = ? AND workspace_id = ?
+                ORDER BY ord ASC, rowid ASC
+                """,
+                (cid, wid),
+            ).fetchall()
+            messages = [self._row_to_conversation_message(r) for r in msg_rows]
+            conv = self._row_to_conversation(row, message_count=len(messages))
+            conv["messages"] = messages
+            return conv
+
+    def create_conversation(
+        self,
+        workspace_id: str,
+        *,
+        title: str | None = None,
+        selected_document_ids: Sequence[str] | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a conversation in workspace_id without overwriting cross-workspace IDs."""
+        wid = validate_workspace_id(workspace_id)
+        cid = (
+            validate_conversation_id(conversation_id)
+            if conversation_id is not None
+            else uuid.uuid4().hex
+        )
+        normalized_title = _normalize_conversation_title(title, fallback="New chat")
+        docs_json = json.dumps(_normalize_document_ids(selected_document_ids), ensure_ascii=False)
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT workspace_id FROM conversations WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if existing is not None:
+                if existing["workspace_id"] != wid:
+                    raise ConversationScopeError("Conversation belongs to another workspace.")
+                raise ValueError("Conversation already exists.")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workspaces (id, name, is_sample, created_at)
+                VALUES (?, ?, 0, ?)
+                """,
+                (wid, wid.replace("-", " ").title()[:120], now),
+            )
+            conn.execute(
+                """
+                INSERT INTO conversations (
+                    id, workspace_id, title, selected_document_ids_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (cid, wid, normalized_title, docs_json, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE id = ? AND workspace_id = ?",
+                (cid, wid),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_conversation(row, message_count=0)
+
+    def update_conversation(
+        self,
+        workspace_id: str,
+        conversation_id: str,
+        *,
+        title: str | None = None,
+        selected_document_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update a conversation's title and/or selected document scope."""
+        wid = validate_workspace_id(workspace_id)
+        cid = validate_conversation_id(conversation_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE id = ? AND workspace_id = ?",
+                (cid, wid),
+            ).fetchone()
+            if row is None:
+                return None
+            next_title = row["title"]
+            if title is not None:
+                collapsed = re.sub(r"\s+", " ", title).strip()
+                if not collapsed:
+                    raise ValueError("Conversation title must not be empty.")
+                next_title = collapsed[:_MAX_CONVERSATION_TITLE_CHARS]
+            next_docs_json = (
+                json.dumps(_normalize_document_ids(selected_document_ids), ensure_ascii=False)
+                if selected_document_ids is not None
+                else row["selected_document_ids_json"]
+            )
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE conversations
+                SET title = ?, selected_document_ids_json = ?, updated_at = ?
+                WHERE id = ? AND workspace_id = ?
+                """,
+                (next_title, next_docs_json, now, cid, wid),
+            )
+            updated = conn.execute(
+                "SELECT * FROM conversations WHERE id = ? AND workspace_id = ?",
+                (cid, wid),
+            ).fetchone()
+            assert updated is not None
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM conversation_messages WHERE conversation_id = ? AND workspace_id = ?",
+                (cid, wid),
+            ).fetchone()
+            return self._row_to_conversation(
+                updated, message_count=int(count_row["cnt"]) if count_row else 0
+            )
+
+    def delete_conversation(self, workspace_id: str, conversation_id: str) -> bool:
+        """Delete a workspace-owned conversation and its cascaded messages."""
+        wid = validate_workspace_id(workspace_id)
+        cid = validate_conversation_id(conversation_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM conversations WHERE id = ? AND workspace_id = ?",
+                (cid, wid),
+            )
+            return cur.rowcount > 0
+
+    def append_conversation_turn(
+        self,
+        workspace_id: str,
+        conversation_id: str,
+        *,
+        question: str,
+        answer_event: Any,
+        document_ids: Sequence[str] | None = None,
+        default_title: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a completed chat turn into a workspace-scoped conversation."""
+        wid = validate_workspace_id(workspace_id)
+        cid = validate_conversation_id(conversation_id)
+        if hasattr(answer_event, "model_dump"):
+            payload = answer_event.model_dump(mode="json")
+        elif isinstance(answer_event, dict):
+            payload = dict(answer_event)
+        else:
+            raise TypeError("answer_event must be a mapping or Pydantic model")
+
+        norm_docs = _normalize_document_ids(document_ids) if document_ids is not None else None
+        msg_docs_json = json.dumps(norm_docs or [], ensure_ascii=False)
+        citations_json = json.dumps(payload.get("citations") or [], ensure_ascii=False)
+        tools_json = json.dumps(payload.get("tools") or [], ensure_ascii=False)
+        answer_text = str(payload.get("answer") or "")
+        answer_model = payload.get("answer_model")
+        answer_provider = payload.get("answer_provider")
+        answer_mode = payload.get("answer_mode")
+        abstained = 1 if payload.get("abstained") else 0
+        now = utc_now_iso()
+        msg_id = uuid.uuid4().hex
+
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if existing is not None:
+                if existing["workspace_id"] != wid:
+                    raise ConversationScopeError("Conversation belongs to another workspace.")
+                if norm_docs is not None:
+                    conn.execute(
+                        """
+                        UPDATE conversations
+                        SET selected_document_ids_json = ?, updated_at = ?
+                        WHERE id = ? AND workspace_id = ?
+                        """,
+                        (json.dumps(norm_docs, ensure_ascii=False), now, cid, wid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ? AND workspace_id = ?",
+                        (now, cid, wid),
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO workspaces (id, name, is_sample, created_at)
+                    VALUES (?, ?, 0, ?)
+                    """,
+                    (wid, wid.replace("-", " ").title()[:120], now),
+                )
+                title = _normalize_conversation_title(
+                    default_title if default_title is not None else question,
+                    fallback="New chat",
+                )
+                conn.execute(
+                    """
+                    INSERT INTO conversations (
+                        id, workspace_id, title, selected_document_ids_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, wid, title, msg_docs_json, now, now),
+                )
+
+            ord_row = conn.execute(
+                "SELECT COALESCE(MAX(ord), 0) + 1 AS next_ord FROM conversation_messages WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            next_ord = int(ord_row["next_ord"]) if ord_row is not None else 1
+            conn.execute(
+                """
+                INSERT INTO conversation_messages (
+                    id, conversation_id, workspace_id, ord, question, answer,
+                    answer_model, answer_provider, answer_mode, abstained,
+                    document_ids_json, citations_json, tools_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    cid,
+                    wid,
+                    next_ord,
+                    question.strip(),
+                    answer_text,
+                    answer_model,
+                    answer_provider,
+                    answer_mode,
+                    abstained,
+                    msg_docs_json,
+                    citations_json,
+                    tools_json,
+                    now,
+                ),
+            )
+            msg_row = conn.execute(
+                "SELECT * FROM conversation_messages WHERE id = ?",
+                (msg_id,),
+            ).fetchone()
+            assert msg_row is not None
+            return self._row_to_conversation_message(msg_row)
+
+    def delete_workspace_conversations(self, workspace_id: str) -> int:
+        """Delete all conversations and cascaded messages for a workspace."""
+        wid = validate_workspace_id(workspace_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM conversations WHERE workspace_id = ?",
+                (wid,),
+            )
+            return cur.rowcount
 
     def consume_rate_limit(
         self,

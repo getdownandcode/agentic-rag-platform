@@ -923,6 +923,164 @@ label[for] {
   overflow: visible;
 }
 
+.conversations-section {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--cf-hairline);
+  background-color: var(--cf-elevated);
+}
+
+.conversations-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+}
+
+.conversations-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--cf-text-strong);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.conversations-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-chevron {
+  flex-shrink: 0;
+  color: var(--cf-text-subtle);
+  transition: transform 140ms ease;
+}
+
+.conv-chevron-open {
+  transform: rotate(90deg);
+}
+
+.conversations-body {
+  max-height: 184px;
+  overflow-y: auto;
+  padding: 0 12px 10px;
+  overscroll-behavior: contain;
+}
+
+.conversations-empty {
+  margin: 2px 0 4px;
+  font-size: 0.8125rem;
+  color: var(--cf-text-subtle);
+}
+
+.conversations-error {
+  margin: 2px 0 4px;
+  font-size: 0.8125rem;
+  color: var(--status-danger-text);
+}
+
+.conv-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.conv-row {
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background-color: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.conv-row:hover {
+  background-color: var(--cf-recessed);
+}
+
+.conv-row-active {
+  border-color: var(--cf-action-border);
+  background-color: var(--cf-action-soft);
+}
+
+.conv-row-active:hover {
+  background-color: var(--cf-action-soft);
+}
+
+.conv-row-main {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.conv-select-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--cf-text-strong);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.conv-select-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-select-count {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  color: var(--cf-text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.conv-row-actions,
+.conv-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.conv-rename-form {
+  display: grid;
+  gap: 6px;
+}
+
+.conv-rename-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 0.8125rem;
+}
+
+.conv-rename-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 .library-controls {
   flex-shrink: 0;
   padding: 12px;

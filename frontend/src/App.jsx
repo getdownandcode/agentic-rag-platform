@@ -7,15 +7,32 @@ import { MessageTurn } from './components/MessageTurn.jsx';
 import { SourcesPanel } from './components/SourcesPanel.jsx';
 import {
   createWorkspace,
+  deleteConversation,
   deleteDocument,
   getConfig,
+  getConversation,
+  listConversations,
   listDocuments,
   listWorkspaces,
   loadHarborDeskSample,
   resetSandbox,
   retryDocument,
+  updateConversation,
   uploadDocument,
 } from './lib/api.js';
+import {
+  clearWorkspaceConversationStorage,
+  createConversationId,
+  deleteSampleConversation,
+  filterReadyDocumentIds,
+  mapMessagesToTurns,
+  readActiveConversationId,
+  readSampleConversationState,
+  renameSampleConversation,
+  upsertSampleConversationTurn,
+  writeActiveConversationId,
+  writeSampleConversationState,
+} from './lib/conversations.js';
 import {
   DEFAULT_CONFIG,
   HARBORDESK_SAMPLE_WORKSPACE_ID,
@@ -45,14 +62,8 @@ import { ChatRequestError, sameDocumentIds, streamChat } from './lib/sse.js';
 
 const DESKTOP_MEDIA_QUERY = '(min-width: 1120px)';
 const NO_DOCUMENTS = [];
+const NO_CONVERSATIONS = [];
 const MAX_CLIENT_HISTORY_TURNS = 6;
-
-function createConversationId() {
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
-  return `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function getBrowserStorage() {
   if (typeof window === 'undefined') {
@@ -115,6 +126,10 @@ export default function App() {
   const [sandboxNowMs, setSandboxNowMs] = useState(() => Date.now());
 
   const [turnsByWorkspace, setTurnsByWorkspace] = useState({});
+  const [conversationsByWorkspace, setConversationsByWorkspace] = useState({});
+  const [activeConversationIdByWorkspace, setActiveConversationIdByWorkspace] = useState({});
+  const [isLoadingConversations, setIsLoadingConversations] = useState(false);
+  const [conversationsError, setConversationsError] = useState('');
   const [draftsByWorkspace, setDraftsByWorkspace] = useState({});
   const question = workspaceDraft(draftsByWorkspace, activeWorkspaceId);
   const setQuestion = useCallback(
@@ -186,6 +201,7 @@ export default function App() {
   const followUpRef = useRef(null);
   const conversationIdsRef = useRef({});
   const documentRequestRef = useRef(0);
+  const conversationRequestRef = useRef(0);
   const workspaceRequestRef = useRef(0);
   const expiryCheckRef = useRef('');
   const nextIdRef = useRef(1);
@@ -195,11 +211,19 @@ export default function App() {
   const libraryTriggerRef = useRef(null);
   const mountedRef = useRef(true);
   const activeWorkspaceRef = useRef('');
+  const workspacesRef = useRef([]);
   const preserveUploadMessageRef = useRef(false);
 
   activeWorkspaceRef.current = activeWorkspaceId;
+  workspacesRef.current = workspaces;
 
   const documents = documentList.workspaceId === activeWorkspaceId ? documentList.documents : NO_DOCUMENTS;
+  const conversations = activeWorkspaceId
+    ? conversationsByWorkspace[activeWorkspaceId] || NO_CONVERSATIONS
+    : NO_CONVERSATIONS;
+  const activeConversationId = activeWorkspaceId
+    ? activeConversationIdByWorkspace[activeWorkspaceId] || ''
+    : '';
 
   const turns = useMemo(
     () => (activeWorkspaceId ? turnsByWorkspace[activeWorkspaceId] || [] : []),
@@ -409,7 +433,56 @@ export default function App() {
     }
   }, [bootstrapError, activeWorkspaceId, refreshDocuments]);
 
-  // Fetch documents when active workspace changes.
+  const isWorkspaceReadOnly = useCallback(
+    (workspaceId) => {
+      const ws = workspacesRef.current.find((item) => item.id === workspaceId) ?? null;
+      return Boolean(
+        ws?.is_sample ||
+          (workspaceId === HARBORDESK_SAMPLE_WORKSPACE_ID && !config?.uploads_enabled) ||
+          (!config?.uploads_enabled && !isSandboxMode),
+      );
+    },
+    [config?.uploads_enabled, isSandboxMode],
+  );
+
+  const applyRestoredConversation = useCallback((workspaceId, conv, messages, docs) => {
+    const ready = Array.isArray(docs) ? docs.filter((doc) => doc.status === 'ready') : [];
+    const restoredTurns = mapMessagesToTurns(messages, docs);
+    const restoredDocIds = filterReadyDocumentIds(conv?.selected_document_ids, ready);
+    conversationIdsRef.current[workspaceId] = conv.id;
+    setActiveConversationIdByWorkspace((prev) => ({ ...prev, [workspaceId]: conv.id }));
+    writeActiveConversationId(getBrowserStorage(), workspaceId, conv.id);
+    setTurnsByWorkspace((prev) => ({ ...prev, [workspaceId]: restoredTurns }));
+    setSelectedDocIds(restoredDocIds);
+    const lastTurn = restoredTurns[restoredTurns.length - 1] ?? null;
+    setSelectedTurnId(lastTurn?.id ?? null);
+    setActiveCitationId(lastTurn?.citations?.[0]?.id ?? null);
+    setHasJumpBackTarget(false);
+    setSourcesOpen(false);
+    if (
+      lastTurn &&
+      lastTurn.answerMode !== 'extractive' &&
+      lastTurn.answerModel &&
+      lastTurn.answerProvider &&
+      lastTurn.citations.length > 0 &&
+      lastTurn.requestDocIds.length > 0 &&
+      sameDocumentIds(lastTurn.requestDocIds, restoredDocIds.length ? restoredDocIds : ready.map((d) => d.id))
+    ) {
+      followUpRef.current = {
+        token: null,
+        context: {
+          question: lastTurn.question,
+          workspaceId,
+          documentIds: lastTurn.requestDocIds,
+        },
+        scopeDocIds: lastTurn.requestDocIds,
+      };
+    } else {
+      followUpRef.current = null;
+    }
+  }, []);
+
+  // Fetch documents and saved conversations when active workspace changes.
   useEffect(() => {
     if (!activeWorkspaceId) {
       return;
@@ -425,10 +498,85 @@ export default function App() {
     setActiveCitationId(null);
     setHasJumpBackTarget(false);
     setInputError('');
+    setConversationsError('');
     lastTriggerRef.current = null;
     followUpRef.current = null;
-    void refreshDocuments(activeWorkspaceId);
-  }, [activeWorkspaceId, refreshDocuments]);
+
+    const wid = activeWorkspaceId;
+    const requestId = ++conversationRequestRef.current;
+    const isCurrentConvLoad = () =>
+      mountedRef.current &&
+      activeWorkspaceRef.current === wid &&
+      conversationRequestRef.current === requestId;
+
+    const docsPromise = refreshDocuments(wid);
+    const readOnly = isWorkspaceReadOnly(wid);
+
+    if (readOnly) {
+      setIsLoadingConversations(false);
+      void docsPromise.then((docs) => {
+        if (!isCurrentConvLoad()) return;
+        const sampleState = readSampleConversationState(getBrowserStorage());
+        setConversationsByWorkspace((prev) => ({ ...prev, [wid]: sampleState.conversations }));
+        const storedId = readActiveConversationId(getBrowserStorage(), wid);
+        const targetConv =
+          sampleState.conversations.find((item) => item.id === storedId) ||
+          sampleState.conversations.find((item) => item.id === sampleState.activeId) ||
+          sampleState.conversations[0] ||
+          null;
+        if (targetConv) {
+          applyRestoredConversation(wid, targetConv, sampleState.messagesById[targetConv.id] || [], docs);
+        } else {
+          const freshId = createConversationId();
+          conversationIdsRef.current[wid] = freshId;
+          setActiveConversationIdByWorkspace((prev) => ({ ...prev, [wid]: freshId }));
+          clearWorkspaceConversationStorage(getBrowserStorage(), wid);
+        }
+      });
+      return;
+    }
+
+    setIsLoadingConversations(true);
+    void (async () => {
+      try {
+        const [docsResult, convListResult] = await Promise.allSettled([
+          docsPromise,
+          listConversations(wid),
+        ]);
+        if (!isCurrentConvLoad()) return;
+        const docs = docsResult.status === 'fulfilled' ? docsResult.value : [];
+        if (convListResult.status === 'rejected') {
+          setConversationsError(convListResult.reason?.message || 'Unable to load saved chats.');
+          return;
+        }
+        const convList = Array.isArray(convListResult.value?.conversations)
+          ? convListResult.value.conversations
+          : [];
+        setConversationsByWorkspace((prev) => ({ ...prev, [wid]: convList }));
+        const storedId = readActiveConversationId(getBrowserStorage(), wid);
+        const targetConv = convList.find((item) => item.id === storedId) || convList[0] || null;
+        if (targetConv) {
+          try {
+            const detail = await getConversation(wid, targetConv.id);
+            if (!isCurrentConvLoad()) return;
+            applyRestoredConversation(wid, detail.conversation, detail.messages, docs);
+          } catch (error) {
+            if (!isCurrentConvLoad()) return;
+            setConversationsError(error?.message || 'Unable to restore saved conversation.');
+          }
+        } else {
+          const freshId = createConversationId();
+          conversationIdsRef.current[wid] = freshId;
+          setActiveConversationIdByWorkspace((prev) => ({ ...prev, [wid]: freshId }));
+          clearWorkspaceConversationStorage(getBrowserStorage(), wid);
+        }
+      } finally {
+        if (isCurrentConvLoad()) {
+          setIsLoadingConversations(false);
+        }
+      }
+    })();
+  }, [activeWorkspaceId, applyRestoredConversation, isWorkspaceReadOnly, refreshDocuments]);
 
   // Refresh sandbox remaining time every 30 seconds while active.
   useEffect(() => {
@@ -521,6 +669,17 @@ export default function App() {
         delete next[expiredId];
         return next;
       });
+      setConversationsByWorkspace((prev) => {
+        const next = { ...prev };
+        delete next[expiredId];
+        return next;
+      });
+      setActiveConversationIdByWorkspace((prev) => {
+        const next = { ...prev };
+        delete next[expiredId];
+        return next;
+      });
+      clearWorkspaceConversationStorage(getBrowserStorage(), expiredId);
       setDraftsByWorkspace((prev) => updateWorkspaceDraft(prev, expiredId, ''));
       if (followUpRef.current?.context?.workspaceId === expiredId) followUpRef.current = null;
       delete conversationIdsRef.current[expiredId];
@@ -693,13 +852,28 @@ export default function App() {
         setSourcesOpen(false);
         setConfirmingClearThread(false);
       }
-      if (targetId) {
-        const wipedIds = new Set([targetId, sandboxWorkspace?.id].filter(Boolean));
+      const wipedIds = targetId
+        ? new Set([targetId, sandboxWorkspace?.id].filter(Boolean))
+        : new Set();
+      if (wipedIds.size > 0) {
         setTurnsByWorkspace((prev) => {
           const next = { ...prev };
           for (const id of wipedIds) delete next[id];
           return next;
         });
+        setConversationsByWorkspace((prev) => {
+          const next = { ...prev };
+          for (const id of wipedIds) delete next[id];
+          return next;
+        });
+        setActiveConversationIdByWorkspace((prev) => {
+          const next = { ...prev };
+          for (const id of wipedIds) delete next[id];
+          return next;
+        });
+        for (const id of wipedIds) {
+          clearWorkspaceConversationStorage(getBrowserStorage(), id);
+        }
         setDraftsByWorkspace((prev) => {
           const next = { ...prev };
           for (const id of wipedIds) delete next[id];
@@ -711,6 +885,14 @@ export default function App() {
       await refreshWorkspaces(activeWorkspaceRef.current || targetId);
       if (activeWorkspaceRef.current) {
         await refreshDocuments(activeWorkspaceRef.current, { silent: true });
+        if (wipedIds.has(activeWorkspaceRef.current)) {
+          const freshId = createConversationId();
+          conversationIdsRef.current[activeWorkspaceRef.current] = freshId;
+          setActiveConversationIdByWorkspace((prev) => ({
+            ...prev,
+            [activeWorkspaceRef.current]: freshId,
+          }));
+        }
       }
       setSandboxNowMs(Date.now());
       setUploadMessage({
@@ -866,9 +1048,15 @@ export default function App() {
       }
       abortControllerRef.current?.abort();
       const matchesCurrentScope = sameDocumentIds(requestDocIds, currentRequestDocIds);
+      const followUpMatches = Boolean(
+        followUpRef.current &&
+          (followUpRef.current.token === contextScopeToken ||
+            (followUpRef.current.scopeDocIds &&
+              sameDocumentIds(followUpRef.current.scopeDocIds, requestDocIds))),
+      );
       const previousContext = !matchesCurrentScope ? null : scopeOverride
         ? (scopeOverride.contextScopeToken === contextScopeToken ? scopeOverride.previousContext : null)
-        : (followUpRef.current?.token === contextScopeToken ? followUpRef.current.context : null);
+        : (followUpMatches ? followUpRef.current.context : null);
       followUpRef.current = null;
 
       const turnId = `turn-${nextIdRef.current}`;
@@ -969,14 +1157,21 @@ export default function App() {
             citations,
             tools,
           }) => {
-            if (responseConversationId && isCurrent()) {
-              conversationIdsRef.current[targetWorkspaceId] = responseConversationId;
+            const resolvedConvId = responseConversationId || conversationId;
+            if (resolvedConvId && isCurrent()) {
+              conversationIdsRef.current[targetWorkspaceId] = resolvedConvId;
+              setActiveConversationIdByWorkspace((prev) => ({
+                ...prev,
+                [targetWorkspaceId]: resolvedConvId,
+              }));
+              writeActiveConversationId(getBrowserStorage(), targetWorkspaceId, resolvedConvId);
             }
             if (answerMode !== 'extractive' && matchesCurrentScope && requestDocIds.length && answerModel && answerProvider
                 && citations.length > 0 && isCurrent()) {
               followUpRef.current = {
                 token: contextScopeToken,
                 context: { question: trimmed, workspaceId: targetWorkspaceId, documentIds: requestDocIds },
+                scopeDocIds: requestDocIds,
               };
             }
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
@@ -991,6 +1186,42 @@ export default function App() {
               tools,
               error: null,
             }));
+            if (isWorkspaceReadOnly(targetWorkspaceId)) {
+              const nextSample = upsertSampleConversationTurn(
+                readSampleConversationState(getBrowserStorage()),
+                {
+                  conversationId: resolvedConvId,
+                  question: trimmed,
+                  answer,
+                  answerModel,
+                  answerProvider,
+                  answerMode,
+                  abstained: false,
+                  documentIds: requestDocIds,
+                  citations,
+                  tools,
+                  setActive: isCurrent(),
+                },
+              );
+              writeSampleConversationState(getBrowserStorage(), nextSample);
+              if (mountedRef.current) {
+                setConversationsByWorkspace((prev) => ({
+                  ...prev,
+                  [targetWorkspaceId]: nextSample.conversations,
+                }));
+              }
+            } else {
+              void listConversations(targetWorkspaceId)
+                .then((data) => {
+                  if (mountedRef.current && Array.isArray(data?.conversations)) {
+                    setConversationsByWorkspace((prev) => ({
+                      ...prev,
+                      [targetWorkspaceId]: data.conversations,
+                    }));
+                  }
+                })
+                .catch(() => null);
+            }
             if (isCurrent()) {
               setSelectedTurnId(turnId);
               setActiveCitationId(citations[0]?.id ?? null);
@@ -1080,11 +1311,17 @@ export default function App() {
     [isStreaming, submitQuestion],
   );
 
-  const handleClearThread = useCallback(() => {
+  const handleNewConversation = useCallback(() => {
     handleStop();
     followUpRef.current = null;
     if (activeWorkspaceId) {
-      delete conversationIdsRef.current[activeWorkspaceId];
+      const freshId = createConversationId();
+      conversationIdsRef.current[activeWorkspaceId] = freshId;
+      setActiveConversationIdByWorkspace((prev) => ({
+        ...prev,
+        [activeWorkspaceId]: freshId,
+      }));
+      clearWorkspaceConversationStorage(getBrowserStorage(), activeWorkspaceId);
       setTurnsByWorkspace((prev) => ({
         ...prev,
         [activeWorkspaceId]: [],
@@ -1096,12 +1333,199 @@ export default function App() {
     setHasJumpBackTarget(false);
     setSourcesOpen(false);
     setInputError('');
-    setQuestion('');
+    setConversationsError('');
     setIsStreaming(false);
-    setAnnouncement('Conversation cleared.');
+    setAnnouncement('Started a new conversation.');
     lastTriggerRef.current = null;
     inputRef.current?.focus();
-  }, [activeWorkspaceId, handleStop, setQuestion]);
+  }, [activeWorkspaceId, handleStop]);
+
+  const handleSelectConversation = useCallback(
+    async (conversationId) => {
+      const wid = activeWorkspaceId;
+      if (!wid || !conversationId || conversationId === activeConversationId) {
+        return;
+      }
+      handleStop();
+      setIsStreaming(false);
+      setInputError('');
+      setConfirmingClearThread(false);
+      setConversationsError('');
+      lastTriggerRef.current = null;
+      followUpRef.current = null;
+
+      if (isWorkspaceReadOnly(wid)) {
+        const sampleState = readSampleConversationState(getBrowserStorage());
+        const conv = sampleState.conversations.find((item) => item.id === conversationId);
+        if (!conv) return;
+        writeSampleConversationState(getBrowserStorage(), {
+          ...sampleState,
+          activeId: conv.id,
+        });
+        applyRestoredConversation(wid, conv, sampleState.messagesById[conv.id] || [], documents);
+        setAnnouncement(`Loaded conversation ${conv.title}.`);
+        return;
+      }
+
+      const requestId = ++conversationRequestRef.current;
+      setIsLoadingConversations(true);
+      try {
+        const detail = await getConversation(wid, conversationId);
+        if (
+          !mountedRef.current ||
+          activeWorkspaceRef.current !== wid ||
+          conversationRequestRef.current !== requestId
+        ) {
+          return;
+        }
+        applyRestoredConversation(wid, detail.conversation, detail.messages, documents);
+        setAnnouncement(`Loaded conversation ${detail.conversation.title}.`);
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          activeWorkspaceRef.current === wid &&
+          conversationRequestRef.current === requestId
+        ) {
+          setConversationsError(error?.message || 'Unable to load conversation.');
+        }
+      } finally {
+        if (
+          mountedRef.current &&
+          activeWorkspaceRef.current === wid &&
+          conversationRequestRef.current === requestId
+        ) {
+          setIsLoadingConversations(false);
+        }
+      }
+    },
+    [activeConversationId, activeWorkspaceId, applyRestoredConversation, documents, handleStop, isWorkspaceReadOnly],
+  );
+
+  const handleRenameConversation = useCallback(
+    async (conversationId, nextTitle) => {
+      const wid = activeWorkspaceId;
+      if (!wid || !conversationId) return;
+      const trimmed = typeof nextTitle === 'string' ? nextTitle.trim() : '';
+      if (!trimmed) return;
+      setConversationsError('');
+      if (isWorkspaceReadOnly(wid)) {
+        const nextState = renameSampleConversation(
+          readSampleConversationState(getBrowserStorage()),
+          conversationId,
+          trimmed,
+        );
+        writeSampleConversationState(getBrowserStorage(), nextState);
+        setConversationsByWorkspace((prev) => ({
+          ...prev,
+          [wid]: nextState.conversations,
+        }));
+        setAnnouncement('Conversation renamed.');
+        return;
+      }
+      try {
+        const result = await updateConversation(wid, conversationId, { title: trimmed });
+        const updated = result?.conversation;
+        if (updated && mountedRef.current) {
+          setConversationsByWorkspace((prev) => ({
+            ...prev,
+            [wid]: (prev[wid] || []).map((item) => (item.id === conversationId ? updated : item)),
+          }));
+          setAnnouncement('Conversation renamed.');
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setConversationsError(error?.message || 'Unable to rename conversation.');
+        }
+      }
+    },
+    [activeWorkspaceId, isWorkspaceReadOnly],
+  );
+
+  const handleDeleteConversation = useCallback(
+    async (conversationId) => {
+      const wid = activeWorkspaceId;
+      if (!wid || !conversationId) return;
+      setConversationsError('');
+      const isDeletingActive = activeConversationId === conversationId;
+      if (isWorkspaceReadOnly(wid)) {
+        const nextState = deleteSampleConversation(
+          readSampleConversationState(getBrowserStorage()),
+          conversationId,
+        );
+        writeSampleConversationState(getBrowserStorage(), nextState);
+        setConversationsByWorkspace((prev) => ({
+          ...prev,
+          [wid]: nextState.conversations,
+        }));
+        if (isDeletingActive) {
+          if (nextState.conversations.length > 0) {
+            const nextConv = nextState.conversations[0];
+            applyRestoredConversation(
+              wid,
+              nextConv,
+              nextState.messagesById[nextConv.id] || [],
+              documents,
+            );
+          } else {
+            handleNewConversation();
+          }
+        }
+        setAnnouncement('Conversation deleted.');
+        return;
+      }
+      try {
+        await deleteConversation(wid, conversationId);
+        if (!mountedRef.current) return;
+        const remaining = (conversationsByWorkspace[wid] || []).filter(
+          (item) => item.id !== conversationId,
+        );
+        setConversationsByWorkspace((prev) => ({
+          ...prev,
+          [wid]: remaining,
+        }));
+        if (isDeletingActive && activeWorkspaceRef.current === wid) {
+          handleStop();
+          setIsStreaming(false);
+          followUpRef.current = null;
+          setSourcesOpen(false);
+          if (remaining.length > 0) {
+            const requestId = ++conversationRequestRef.current;
+            const detail = await getConversation(wid, remaining[0].id);
+            if (
+              mountedRef.current &&
+              activeWorkspaceRef.current === wid &&
+              conversationRequestRef.current === requestId
+            ) {
+              applyRestoredConversation(wid, detail.conversation, detail.messages, documents);
+            }
+          } else {
+            handleNewConversation();
+          }
+        }
+        setAnnouncement('Conversation deleted.');
+      } catch (error) {
+        if (mountedRef.current) {
+          setConversationsError(error?.message || 'Unable to delete conversation.');
+        }
+      }
+    },
+    [
+      activeConversationId,
+      activeWorkspaceId,
+      applyRestoredConversation,
+      conversationsByWorkspace,
+      documents,
+      handleNewConversation,
+      handleStop,
+      isWorkspaceReadOnly,
+    ],
+  );
+
+  const handleClearThread = useCallback(() => {
+    handleNewConversation();
+    setQuestion('');
+    setAnnouncement('Conversation cleared.');
+  }, [handleNewConversation, setQuestion]);
 
   const handleSelectCitation = useCallback(
     (turnId, citationId, triggerEl) => {
@@ -1219,6 +1643,14 @@ export default function App() {
           onResize={handleLibraryResize}
           onOpen={openLibrary}
           onClose={closeLibrary}
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          isLoadingConversations={isLoadingConversations}
+          conversationsError={conversationsError}
+          onSelectConversation={handleSelectConversation}
+          onNewConversation={handleNewConversation}
+          onRenameConversation={handleRenameConversation}
+          onDeleteConversation={handleDeleteConversation}
           documents={documents}
           selectedDocIds={selectedDocIds}
           onToggleDoc={handleToggleDoc}
