@@ -35,7 +35,14 @@ Cloudflare Workers Free permits 100,000 requests per day with 10 ms CPU per requ
 
 ## Full stack
 
-Run `docker compose up -d` for local PostgreSQL and Qdrant, then configure the API and ingest reports locally. The Docker image serves the compiled web UI and the query API. Run Docling ingestion as a separate process with the `ingest` extra. For Qdrant Cloud, use a Free cluster and a collection-scoped API key. Its current allowance is one node with 0.5 vCPU, 1 GB memory, and 4 GB disk. Inactive clusters are suspended after one week and may be removed after four weeks. See [Qdrant Cloud cluster tiers](https://qdrant.tech/documentation/cloud/create-cluster/).
+[`compose.yaml`](../compose.yaml) defines the standalone `app` service alongside optional `postgres` and `qdrant` services:
+
+- Run `docker compose up --build app` (with `LOCAL_POSTGRES_PASSWORD` set in `.env` or your environment for Compose interpolation) to serve the compiled React UI and FastAPI backend on `127.0.0.1:8000` using SQLite and the bundled `potion-base-2m` embedder, with no dependency on Postgres or Qdrant.
+- Run `docker compose up -d postgres qdrant` when you want external PostgreSQL financial tables or Qdrant hybrid retrieval.
+- [`Dockerfile`](../Dockerfile) runs as non-root user `rag` (uid `10001`), installs `poppler-utils` (`pdftotext`) alongside `pypdf`, exposes a `HEALTHCHECK` against `http://127.0.0.1:8000/health`, and sets `RAG_STORAGE_DIR=/app/data/storage` backed by a persistent `VOLUME` (`app-data:/app/data/storage` in Compose).
+- Pass `--build-arg INSTALL_INGEST=true` (or `INSTALL_INGEST=true` for Compose) to include the `ingest` extra (Docling) in the image, or run Docling ingestion as a separate process with `uv sync --locked --extra ingest`.
+
+For Qdrant Cloud, use a Free cluster and a collection-scoped API key. Its current allowance is one node with 0.5 vCPU, 1 GB memory, and 4 GB disk. Inactive clusters are suspended after one week and may be removed after four weeks. See [Qdrant Cloud cluster tiers](https://qdrant.tech/documentation/cloud/create-cluster/).
 
 For AWS, create a zero-spend budget alert first and verify the account's active allowances and hard spend controls. A budget alert reports spending and does not cap charges by itself. Amplify Basic can host the built React app with an allowance that pauses at its limits. Its backend database is accessed through Amplify's managed interface. Keep the Python model service separately hosted unless the AWS account explicitly covers its compute and storage. See [Amplify pricing](https://aws.amazon.com/amplify/pricing/) and [AWS Free Tier tracking](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/tracking-free-tier-usage.html).
 
@@ -55,7 +62,7 @@ When deploying for regular hosted multi-user use, enable permanent accounts and 
 
 Operational requirements for `RAG_AUTH_ENABLED=true`:
 
-- **HTTPS:** Always terminate TLS in front of the API in production. Session cookies (`rag_session`) use `HttpOnly`, `SameSite=Lax`, and set `Secure` automatically when `request.url.scheme == "https"` or `X-Forwarded-Proto: https`. Browser mutations under `/api/` also enforce a same-origin `Origin` / `Sec-Fetch-Site` check.
+- **HTTPS:** Always terminate TLS in front of the API in production (and pass `--proxy-headers` to `uvicorn` behind a TLS-terminating reverse proxy). Session cookies (`rag_session`) use `HttpOnly`, `SameSite=Lax`, and set `Secure` automatically when `request.url.scheme == "https"` or `X-Forwarded-Proto: https`. Browser mutations under `/api/` also enforce a same-origin `Origin` / `Sec-Fetch-Site` check.
 - **Persistent disk and backups:** Account records, hashed passwords (`scrypt`), session token hashes, workspaces, chunks, and conversations live in `RAG_WORKSPACE_DB_PATH` (default `<storage_dir>/platform.db`), and uploaded source files live under `<storage_dir>/files`. Mount persistent storage and schedule regular backups of both the SQLite database (using `.backup` or `VACUUM INTO`) and uploaded files directory.
 - **Single-instance vs. multi-instance:** The built-in SQLite + local disk storage is intended for single-instance deployments (or single-writer container deployments with a persistent volume). Multi-instance horizontal production deployments require migrating account/workspace metadata and uploaded files to a shared relational database and shared object storage rather than a single local SQLite file.
 

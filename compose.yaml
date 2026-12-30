@@ -1,4 +1,22 @@
 services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_INGEST: ${INSTALL_INGEST:-false}
+    ports:
+      - '127.0.0.1:8000:8000'
+    volumes:
+      - app-data:/app/data/storage
+    environment:
+      RAG_STORAGE_DIR: /app/data/storage
+      RAG_PDF_PARSER: ${RAG_PDF_PARSER:-auto}
+      RAG_ALLOW_EXTRACTIVE_FALLBACK: ${RAG_ALLOW_EXTRACTIVE_FALLBACK:-false}
+      RAG_AUTH_ENABLED: ${RAG_AUTH_ENABLED:-false}
+      RAG_ALLOW_REGISTRATION: ${RAG_ALLOW_REGISTRATION:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
   postgres:
     image: postgres:17-alpine
     environment:
@@ -23,5 +41,6 @@ services:
     volumes:
       - qdrant-data:/qdrant/storage
 volumes:
+  app-data:
   postgres-data:
   qdrant-data:
