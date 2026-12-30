@@ -209,6 +209,7 @@ export default function App() {
   const conversationIdsRef = useRef({});
   const documentRequestRef = useRef(0);
   const conversationRequestRef = useRef(0);
+  const pendingConversationDeletesRef = useRef(new Set());
   const workspaceRequestRef = useRef(0);
   const expiryCheckRef = useRef('');
   const nextIdRef = useRef(1);
@@ -300,7 +301,7 @@ export default function App() {
     || Boolean(activeWorkspaceId && documentList.workspaceId !== activeWorkspaceId && !docsError);
   const canAsk = canAskWorkspace({
     workspaceId: activeWorkspaceId, inventoryWorkspaceId: documentList.workspaceId,
-    readyCount: readyDocs.length, loading: loadingDocuments || Boolean(loadError),
+    readyCount: readyDocs.length, loading: loadingDocuments || isLoadingConversations || Boolean(loadError),
     resetting: isResettingSandbox || activeSandboxExpired,
   });
 
@@ -1189,8 +1190,16 @@ export default function App() {
         setInputError('Sandbox expired. Reload to start a new session.');
         return;
       }
+      // The ref closes the same-render window before React applies loading state.
+      if (pendingConversationDeletesRef.current.has(
+        JSON.stringify([activeWorkspaceId, conversationIdsRef.current[activeWorkspaceId]]),
+      )) {
+        setInputError('Wait for the conversation to be deleted.');
+        return;
+      }
       if (!canAsk) {
         setInputError(loadError ? 'Retry loading the document library before asking a question.'
+          : isLoadingConversations ? 'Wait for the saved conversation to load.'
           : loadingDocuments ? 'Wait for the document library to load.'
           : 'Add a ready document before asking a question.');
         return;
@@ -1280,9 +1289,11 @@ export default function App() {
       };
 
       const controller = new AbortController();
+      const conversationGeneration = conversationRequestRef.current;
       abortControllerRef.current = controller;
       const isCurrent = () => mountedRef.current && activeWorkspaceRef.current === targetWorkspaceId
-        && abortControllerRef.current === controller;
+        && conversationIdsRef.current[targetWorkspaceId] === conversationId
+        && abortControllerRef.current === controller && !controller.signal.aborted;
 
       setInputError('');
       setQuestion('');
@@ -1308,6 +1319,7 @@ export default function App() {
           history,
           signal: controller.signal,
           onStatus: (message, routing) => {
+            if (!isCurrent()) return;
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               statusMessage: message,
@@ -1325,6 +1337,8 @@ export default function App() {
             citations,
             tools,
           }) => {
+            // A stopped, deleted, or replaced chat must not be persisted by a late event.
+            if (!isCurrent()) return;
             const resolvedConvId = responseConversationId || conversationId;
             if (resolvedConvId && isCurrent()) {
               conversationIdsRef.current[targetWorkspaceId] = resolvedConvId;
@@ -1381,7 +1395,9 @@ export default function App() {
             } else {
               void listConversations(targetWorkspaceId)
                 .then((data) => {
-                  if (mountedRef.current && Array.isArray(data?.conversations)) {
+                  if (mountedRef.current &&
+                      conversationRequestRef.current === conversationGeneration &&
+                      Array.isArray(data?.conversations)) {
                     setConversationsByWorkspace((prev) => ({
                       ...prev,
                       [targetWorkspaceId]: data.conversations,
@@ -1401,6 +1417,7 @@ export default function App() {
             }
           },
           onError: ({ message }) => {
+            if (!isCurrent()) return;
             updateTurn(targetWorkspaceId, turnId, (turn) => ({
               ...turn,
               status: 'error',
@@ -1449,7 +1466,7 @@ export default function App() {
         }
       }
     },
-    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, loadError, loadingDocuments, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, turnsByWorkspace, scrollThreadToBottom, updateTurn, setQuestion],
+    [activeWorkspaceId, activeWorkspace?.is_sandbox, sandboxExpiry, canAsk, loadError, loadingDocuments, isLoadingConversations, readyDocs, selectedReadyDocs, currentRequestDocIds, contextScopeToken, turnsByWorkspace, scrollThreadToBottom, updateTurn, setQuestion],
   );
 
   const handleComposerSubmit = useCallback(() => {
@@ -1483,6 +1500,9 @@ export default function App() {
   );
 
   const handleNewConversation = useCallback(() => {
+    // Explicit navigation supersedes both initial restoration and pending detail reads.
+    conversationRequestRef.current += 1;
+    setIsLoadingConversations(false);
     handleStop();
     followUpRef.current = null;
     if (activeWorkspaceId) {
@@ -1514,9 +1534,11 @@ export default function App() {
   const handleSelectConversation = useCallback(
     async (conversationId) => {
       const wid = activeWorkspaceId;
-      if (!wid || !conversationId || conversationId === activeConversationId) {
+      if (!wid || !conversationId || conversationId === activeConversationId ||
+          pendingConversationDeletesRef.current.has(JSON.stringify([wid, conversationId]))) {
         return;
       }
+      const requestId = ++conversationRequestRef.current;
       handleStop();
       setIsStreaming(false);
       setInputError('');
@@ -1526,6 +1548,7 @@ export default function App() {
       followUpRef.current = null;
 
       if (isWorkspaceReadOnly(wid)) {
+        setIsLoadingConversations(false);
         const sampleState = readSampleConversationState(getBrowserStorage());
         const conv = sampleState.conversations.find((item) => item.id === conversationId);
         if (!conv) return;
@@ -1538,7 +1561,6 @@ export default function App() {
         return;
       }
 
-      const requestId = ++conversationRequestRef.current;
       setIsLoadingConversations(true);
       try {
         const detail = await getConversation(wid, conversationId);
@@ -1623,8 +1645,22 @@ export default function App() {
       const wid = activeWorkspaceId;
       if (!wid || !conversationId) return;
       setConversationsError('');
-      const isDeletingActive = activeConversationId === conversationId;
-      if (isWorkspaceReadOnly(wid)) {
+      const isDeletingActive = conversationIdsRef.current[wid] === conversationId;
+      const readOnly = isWorkspaceReadOnly(wid);
+      const deletionKey = JSON.stringify([wid, conversationId]);
+      const pendingDeletes = pendingConversationDeletesRef.current;
+      // Serialize deletes within each workspace so concurrent responses cannot
+      // supersede navigation to a conversation that is itself being deleted.
+      if ([...pendingDeletes].some((key) => JSON.parse(key)[0] === wid)) return;
+      const requestId = ++conversationRequestRef.current;
+      setIsLoadingConversations(isDeletingActive && !readOnly);
+      if (isDeletingActive) {
+        handleStop();
+        setIsStreaming(false);
+        followUpRef.current = null;
+        setSourcesOpen(false);
+      }
+      if (readOnly) {
         const nextState = deleteSampleConversation(
           readSampleConversationState(getBrowserStorage()),
           conversationId,
@@ -1650,23 +1686,28 @@ export default function App() {
         setAnnouncement('Conversation deleted.');
         return;
       }
+      pendingDeletes.add(deletionKey);
       try {
         await deleteConversation(wid, conversationId);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeWorkspaceRef.current !== wid) return;
+        // Successful deletion is independent of the current navigation generation.
+        // Reconcile the latest list, without replacing any chats added meanwhile.
+        setConversationsByWorkspace((prev) => ({
+          ...prev,
+          [wid]: (prev[wid] || []).filter((item) => item.id !== conversationId),
+        }));
+        // Only the still-current navigation may choose or announce a replacement.
+        if (conversationRequestRef.current !== requestId) return;
         const remaining = (conversationsByWorkspace[wid] || []).filter(
           (item) => item.id !== conversationId,
         );
-        setConversationsByWorkspace((prev) => ({
-          ...prev,
-          [wid]: remaining,
-        }));
         if (isDeletingActive && activeWorkspaceRef.current === wid) {
           handleStop();
           setIsStreaming(false);
           followUpRef.current = null;
           setSourcesOpen(false);
           if (remaining.length > 0) {
-            const requestId = ++conversationRequestRef.current;
+            setIsLoadingConversations(true);
             const detail = await getConversation(wid, remaining[0].id);
             if (
               mountedRef.current &&
@@ -1679,18 +1720,27 @@ export default function App() {
             handleNewConversation();
           }
         }
-        setAnnouncement('Conversation deleted.');
+        if (mountedRef.current && activeWorkspaceRef.current === wid &&
+            conversationRequestRef.current === requestId) {
+          setAnnouncement('Conversation deleted.');
+        }
       } catch (error) {
         if (error?.status === 401 && handleUnauthorized()) {
           return;
         }
-        if (mountedRef.current) {
+        if (mountedRef.current && activeWorkspaceRef.current === wid &&
+            conversationRequestRef.current === requestId) {
           setConversationsError(error?.message || 'Unable to delete conversation.');
+        }
+      } finally {
+        pendingDeletes.delete(deletionKey);
+        if (mountedRef.current && activeWorkspaceRef.current === wid &&
+            conversationRequestRef.current === requestId) {
+          setIsLoadingConversations(false);
         }
       }
     },
     [
-      activeConversationId,
       activeWorkspaceId,
       applyRestoredConversation,
       conversationsByWorkspace,

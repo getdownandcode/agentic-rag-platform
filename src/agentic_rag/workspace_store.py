@@ -23,6 +23,8 @@ DocumentStatus = Literal["queued", "indexing", "ready", "failed"]
 _WORKSPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_CONVERSATION_TITLE_CHARS = 120
+# Longer than the maximum supported chat deadline (240 seconds).
+_CONVERSATION_RESERVATION_TTL_SECONDS = 600
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _FTS_STOPWORDS = frozenset(
     {
@@ -76,7 +78,7 @@ def utc_now_iso() -> str:
 
 
 class ConversationScopeError(ValueError):
-    """Raised when a conversation identifier belongs to another workspace."""
+    """Raised when a conversation is inaccessible or an in-flight turn was invalidated."""
 
 
 def validate_workspace_id(workspace_id: str) -> str:
@@ -376,6 +378,19 @@ class WorkspaceStore:
 
                 CREATE INDEX IF NOT EXISTS idx_conversations_workspace_updated
                     ON conversations (workspace_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS conversation_turn_reservations (
+                    token TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    expires_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_turn_reservations_id
+                    ON conversation_turn_reservations (conversation_id, workspace_id);
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_turn_reservations_expiry
+                    ON conversation_turn_reservations (expires_at);
 
                 CREATE TABLE IF NOT EXISTS conversation_messages (
                     id TEXT PRIMARY KEY,
@@ -1662,16 +1677,59 @@ class WorkspaceStore:
                 updated, message_count=int(count_row["cnt"]) if count_row else 0
             )
 
+    def reserve_conversation_turn(self, workspace_id: str, conversation_id: str) -> str:
+        """Register a pending turn without creating a visible conversation.
+
+        A delete/wipe atomically invalidates scoped reservations. Expiration
+        bounds cleanup after process failure and exceeds any chat deadline.
+        """
+        wid = validate_workspace_id(workspace_id)
+        cid = validate_conversation_id(conversation_id)
+        token = uuid.uuid4().hex
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            # Acquire SQLite's write lock before checking scope, even across store instances.
+            conn.execute("DELETE FROM conversation_turn_reservations WHERE expires_at <= ?", (now,))
+            if conn.execute("SELECT 1 FROM workspaces WHERE id = ?", (wid,)).fetchone() is None:
+                raise ConversationScopeError("Workspace not found.")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM conversations WHERE id = ? AND workspace_id != ?",
+                    (cid, wid),
+                ).fetchone()
+                is not None
+                or conn.execute(
+                    "SELECT 1 FROM conversation_turn_reservations WHERE conversation_id = ? AND workspace_id != ?",
+                    (cid, wid),
+                ).fetchone()
+                is not None
+            ):
+                raise ConversationScopeError("Conversation belongs to another workspace.")
+            conn.execute(
+                "INSERT INTO conversation_turn_reservations (token, conversation_id, workspace_id, expires_at) VALUES (?, ?, ?, ?)",
+                (token, cid, wid, now + _CONVERSATION_RESERVATION_TTL_SECONDS),
+            )
+        return token
+
+    def release_conversation_turn(self, token: str) -> None:
+        """Discard a completed, failed, or canceled turn's reservation."""
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM conversation_turn_reservations WHERE token = ?", (token,))
+
     def delete_conversation(self, workspace_id: str, conversation_id: str) -> bool:
         """Delete a workspace-owned conversation and its cascaded messages."""
         wid = validate_workspace_id(workspace_id)
         cid = validate_conversation_id(conversation_id)
         with self._lock, self._connect() as conn:
+            pending = conn.execute(
+                "DELETE FROM conversation_turn_reservations WHERE conversation_id = ? AND workspace_id = ?",
+                (cid, wid),
+            )
             cur = conn.execute(
                 "DELETE FROM conversations WHERE id = ? AND workspace_id = ?",
                 (cid, wid),
             )
-            return cur.rowcount > 0
+            return cur.rowcount > 0 or pending.rowcount > 0
 
     def append_conversation_turn(
         self,
@@ -1682,8 +1740,9 @@ class WorkspaceStore:
         answer_event: Any,
         document_ids: Sequence[str] | None = None,
         default_title: str | None = None,
+        reservation: str | None = None,
     ) -> dict[str, Any]:
-        """Persist a completed chat turn into a workspace-scoped conversation."""
+        """Persist a completed turn, consuming its reservation atomically if provided."""
         wid = validate_workspace_id(workspace_id)
         cid = validate_conversation_id(conversation_id)
         if hasattr(answer_event, "model_dump"):
@@ -1706,6 +1765,14 @@ class WorkspaceStore:
         msg_id = uuid.uuid4().hex
 
         with self._lock, self._connect() as conn:
+            if reservation is not None:
+                consumed = conn.execute(
+                    """DELETE FROM conversation_turn_reservations
+                    WHERE token = ? AND conversation_id = ? AND workspace_id = ? AND expires_at > ?""",
+                    (reservation, cid, wid, time.time()),
+                )
+                if consumed.rowcount != 1:
+                    raise ConversationScopeError("Conversation not found.")
             existing = conn.execute(
                 "SELECT * FROM conversations WHERE id = ?",
                 (cid,),
@@ -1791,6 +1858,9 @@ class WorkspaceStore:
         """Delete all conversations and cascaded messages for a workspace."""
         wid = validate_workspace_id(workspace_id)
         with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM conversation_turn_reservations WHERE workspace_id = ?", (wid,)
+            )
             cur = conn.execute(
                 "DELETE FROM conversations WHERE workspace_id = ?",
                 (wid,),

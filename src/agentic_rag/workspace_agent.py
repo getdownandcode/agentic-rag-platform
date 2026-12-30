@@ -323,7 +323,7 @@ _PLURAL_DOC_REF = (
 _PLURAL_DOC_REF_RE = re.compile(_PLURAL_DOC_REF, re.IGNORECASE)
 _DOC_REF = rf"(?P<obj>{_PLURAL_DOC_REF}|{_SINGULAR_DOC_REF})"
 _POLITE_PREFIX = r"(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
-_OVERVIEW_TRAILING = r"\s*[?.!]*"
+_OVERVIEW_TRAILING = r"(?:\s+(?:in\s+detail|briefly|concisely))?\s*[?.!]*"
 _SCOPED_OVERVIEW_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Explicit summarize requests must reference the document(s), not a narrow topic.
     re.compile(
@@ -439,6 +439,37 @@ def _comparison_topic(query: str, documents: Sequence[dict[str, Any]]) -> str:
         topic = re.sub(pattern, " ", topic, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", topic).strip()
     return cleaned if extract_query_terms(cleaned) else query
+
+
+def _cited_quantity_excerpts(
+    citations: Sequence[Citation], evidence_by_id: dict[str, EvidenceItem]
+) -> list[str]:
+    """Retain units from the header of an exact cited Markdown table row.
+
+    A short quote can omit a column header (e.g. ``EU | 36``). Only the
+    unambiguously matching row supplies values; other rows never authorize a claim.
+    """
+    excerpts = [citation.excerpt for citation in citations]
+    for citation in citations:
+        evidence = evidence_by_id.get(citation.id)
+        if evidence is None or "|" not in citation.excerpt:
+            continue
+        header: list[str] = []
+        candidates: list[str] = []
+        previous: list[str] = []
+        for line in evidence.text.splitlines():
+            if "|" not in line:
+                header, previous = [], []
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                header = previous
+            elif header and len(header) == len(cells) and citation.excerpt in line:
+                candidates.append(", ".join(f"{key}={value}" for key, value in zip(header, cells)))
+            previous = cells
+        if len(candidates) == 1:
+            excerpts.append(candidates[0])
+    return excerpts
 
 
 def _cited_table_context(
@@ -1664,6 +1695,7 @@ class WorkspaceAgent:
         previous_question: str | None = None,
         conversation_history: Sequence[ConversationTurnContext] | None = None,
         named_table_overview: bool = False,
+        required_document_ids: set[str] | None = None,
     ) -> AnswerEvent:
         assert self.provider is not None
         blocked_docs = {
@@ -1862,6 +1894,8 @@ class WorkspaceAgent:
         while True:
             feedback = ""
             system_prompt = _SYNTH_SYSTEM_PROMPT
+            if required_document_ids:
+                system_prompt += "\nSummarize every requested document, with a verified citation for each; do not silently omit a document. If that is not possible, abstain explicitly."
             if identifier_missing_only:
                 system_prompt += "\nNo row matched the exact requested identifier. Abstain without citations, and ask the user to check the identifier; do not substitute a different identifier."
             if blocked_units_only:
@@ -1918,7 +1952,7 @@ class WorkspaceAgent:
                         raise ValueError("A factual answer requires verified source citations")
                     claim_errors = find_claim_support_errors(
                         answer_text,
-                        (citation.excerpt for citation in valid_citations),
+                        _cited_quantity_excerpts(valid_citations, evidence_by_id),
                         question=f"{question} {previous_question}"
                         if previous_question and self._may_reference_previous(question)
                         else question,
@@ -1930,6 +1964,13 @@ class WorkspaceAgent:
                     )
                     if claim_errors:
                         claim_issue = " ".join(claim_errors)
+                        raise ValueError(claim_issue)
+                    if required_document_ids and required_document_ids - {
+                        cite.document_id for cite in valid_citations
+                    }:
+                        claim_issue = (
+                            "The overview must summarize and cite every requested document."
+                        )
                         raise ValueError(claim_issue)
                     if conflict_documents - {cite.document_id for cite in valid_citations}:
                         raise ValueError(
@@ -2370,6 +2411,14 @@ class WorkspaceAgent:
             if prior_questions
             else question
         )
+        # A stated "what about <topic>" is a useful query in its own right.
+        # Try it before importing an older subject; related subtopics still find
+        # their own evidence, while genuine topic shifts do not inherit stale hits.
+        explicit_aspect = re.fullmatch(
+            r"\s*(?:and\s+)?(?:what|how)\s+about\s+(.+?)[?!.]*", question, re.I
+        )
+        if explicit_aspect:
+            search_question = question
         result, trace = self._execute_tool(
             workspace_id=workspace_id,
             document_ids=document_ids,
@@ -2378,6 +2427,15 @@ class WorkspaceAgent:
             original_question=question,
         )
         hits, traces = list(result or []), [trace]
+        if explicit_aspect and hits:
+            terms = set(extract_query_terms(explicit_aspect[1]))
+            matched = {
+                token
+                for hit in hits
+                for token in extract_query_terms(f"{hit.text} {hit.heading_path or ''}")
+            }
+            if terms and terms <= matched:
+                return search_question, hits, traces
         if prior_questions and any(h.metadata.get("query_corrections") for h in hits):
             ready_docs = self._ready_docs_in_scope(workspace_id, document_ids)
             for pq in reversed(prior_questions):
@@ -2646,7 +2704,9 @@ class WorkspaceAgent:
         await self._emit(on_status, "Synthesizing grounded overview...")
         if self.provider is not None:
             answer = await self._synthesize_with_llm(
-                **kwargs, named_table_overview=bool(csv_queries)
+                **kwargs,
+                named_table_overview=bool(csv_queries),
+                required_document_ids={doc["id"] for doc in docs},
             )
         else:
             answer = self._synthesize_multi_doc_overview(

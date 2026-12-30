@@ -62,6 +62,9 @@ When deploying for regular hosted multi-user use, enable permanent accounts and 
 
 Operational requirements for `RAG_AUTH_ENABLED=true`:
 
+- **Explicit scope:** Authenticated `/api/chat` calls must include `workspace_id`; private workspaces must belong to the signed-in user. The explicit read-only `sample` workspace remains available in hosted demo mode. The unscoped legacy chat API remains available only with accounts disabled.
+- **Trusted proxy identity:** Auth rate limits use the ASGI client address, not arbitrary `X-Forwarded-For`. Behind a reverse proxy, configure Uvicorn `--proxy-headers --forwarded-allow-ips=<trusted-proxy-addresses>` and prevent direct access around that proxy. Do not trust all peers on a publicly reachable API. Vercel uses its platform-overwritten `X-Vercel-Forwarded-For` header; otherwise the ASGI peer is used.
+
 - **HTTPS:** Always terminate TLS in front of the API in production (and pass `--proxy-headers` to `uvicorn` behind a TLS-terminating reverse proxy). Session cookies (`rag_session`) use `HttpOnly`, `SameSite=Lax`, and set `Secure` automatically when `request.url.scheme == "https"` or `X-Forwarded-Proto: https`. Browser mutations under `/api/` also enforce a same-origin `Origin` / `Sec-Fetch-Site` check.
 - **Persistent disk and backups:** Account records, hashed passwords (`scrypt`), session token hashes, workspaces, chunks, and conversations live in `RAG_WORKSPACE_DB_PATH` (default `<storage_dir>/platform.db`), and uploaded source files live under `<storage_dir>/files`. Mount persistent storage and schedule regular backups of both the SQLite database (using `.backup` or `VACUUM INTO`) and uploaded files directory.
 - **Single-instance vs. multi-instance:** The built-in SQLite + local disk storage is intended for single-instance deployments (or single-writer container deployments with a persistent volume). Multi-instance horizontal production deployments require migrating account/workspace metadata and uploaded files to a shared relational database and shared object storage rather than a single local SQLite file.
@@ -83,3 +86,14 @@ uv run --no-sync python scripts/release.py --notify-deployment dpl_EXACT_DEPLOYM
 ```
 
 An optional GitHub status-trigger workflow is configured for Vercel's successful production status. It verifies current main and the SHA actually served by the production alias, and deduplicates requests for that SHA. For end-to-end automatic dispatch on Git-linked Vercel deployments, configure **only** an EvalGate-repository fine-grained token with Actions: write permission as the RAG repository's `EVALGATE_DISPATCH_TOKEN` Actions secret. The standard workflow token is scoped to this RAG repository and cannot dispatch the separate EvalGate workflow. Without that optional token, the same successful-production status workflow instead runs one pinned, three-question canonical public EvalGate smoke **in the RAG repository**. It uses no judge or provider/observability credentials, verifies the served SHA before and after the run, and uploads the sanitized result as a RAG Actions artifact. Previous local and EvalGate attempts (including failures) are not repeated. The EvalGate dashboard cannot automatically mirror that cross-repository artifact without an authorized consumer; the optional cross-repository dispatch remains the route that refreshes Pages immediately. Never paste or commit a broad GitHub token.
+
+
+### Docker runtime configuration
+
+Compose loads the optional local `.env` at runtime (Docker Compose 2.24+); it is
+never copied into the image. Provider keys, numbered-key aliases, selected and
+fallback slots, model names, provider endpoints, and deadlines also accept shell
+exports. Other supported `RAG_` settings can be set in `.env`. The named volume
+always uses `/app/data/storage`; paths and service URLs in `.env` must refer to
+container paths and hostnames (for example `postgres` or `qdrant`), not host-only
+`127.0.0.1`. Do not publish the rendered Compose configuration: it contains secrets.

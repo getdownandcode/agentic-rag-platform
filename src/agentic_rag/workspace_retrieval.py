@@ -381,6 +381,21 @@ def contextualize_followup_from_history(question: str, prior_questions: Sequence
             return rewritten
         prior_named = _named_subjects(cleaned)
         if _is_elliptical_followup(cleaned) and not prior_named:
+            # An intervening follow-up can introduce the newest aspect. Keep it
+            # for a purely referential question instead of reverting to the root.
+            aspect = re.search(
+                r"\b(?:cover|include|about)\s+(?:the\s+)?([a-z][a-z -]{1,60})[?!.]*$",
+                cleaned,
+                re.I,
+            )
+            if aspect and (
+                _ANAPHORIC_PRONOUN_RE.search(question)
+                or _DEMONSTRATIVE_REF_RE.search(question)
+                or _VAGUE_FOLLOWUP_RE.match(question)
+            ):
+                topic = aspect[1].strip().rstrip("?!.")
+                if extract_query_terms(topic):
+                    return f"for {topic}, {followup}"
             continue
         if _COMPARISON_RE.search(cleaned) or len(prior_named) > 1:
             return question

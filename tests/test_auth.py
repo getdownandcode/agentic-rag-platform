@@ -471,3 +471,73 @@ def test_same_origin_csrf_guard_and_precedence_and_default_off(tmp_path: Path, m
         assert _register(client, "a@b.com", "password-123").status_code == 404
         assert client.post("/api/auth/logout").status_code == 404
         assert client.get("/api/workspaces").status_code == 200
+
+
+def test_account_chat_requires_explicit_workspace(tmp_path: Path) -> None:
+    with TestClient(create_app(settings=_auth_settings(tmp_path), provider=None)) as client:
+        assert _register(client, "workspace@example.com").status_code == 201
+        response = client.post("/api/chat", json={"question": "What is in the legacy corpus?"})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "workspace_id is required when accounts are enabled."
+
+
+def test_login_rate_uses_trusted_peer_not_forwarded_headers(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("VERCEL", raising=False)
+    with TestClient(
+        create_app(settings=_auth_settings(tmp_path, login_rate=1), provider=None)
+    ) as client:
+        payload = {"email": "missing@example.com", "password": "not-a-password"}
+        assert (
+            client.post(
+                "/api/auth/login", json=payload, headers={"X-Forwarded-For": "192.0.2.1"}
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/auth/login", json=payload, headers={"X-Forwarded-For": "192.0.2.2"}
+            ).status_code
+            == 429
+        )
+
+
+def test_vercel_client_identity_uses_only_platform_header(monkeypatch) -> None:
+    from starlette.requests import Request
+
+    from agentic_rag.auth import client_ip_hash
+
+    def request(headers):
+        return Request({"type": "http", "client": ("192.0.2.10", 1234), "headers": headers})
+
+    monkeypatch.setenv("VERCEL", "1")
+    salt = b"fictional-test-salt"
+    direct = client_ip_hash(request([]), salt)
+    assert client_ip_hash(request([(b"x-forwarded-for", b"192.0.2.11")]), salt) == direct
+    platform = [(b"x-vercel-forwarded-for", b"192.0.2.12")]
+    assert client_ip_hash(request(platform), salt) != direct
+    assert client_ip_hash(
+        request(platform + [(b"x-forwarded-for", b"192.0.2.11")]), salt
+    ) == client_ip_hash(request(platform), salt)
+
+
+def test_auth_off_keeps_unscoped_legacy_chat(tmp_path: Path) -> None:
+    cfg = _auth_settings(tmp_path, auth_enabled=False)
+    with TestClient(create_app(settings=cfg, provider=None)) as client:
+        response = client.post("/api/chat", json={"question": "What was revenue in 2024?"})
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+
+
+def test_account_mode_keeps_explicit_hosted_sample_chat(tmp_path: Path, monkeypatch) -> None:
+    # Read-only hosted-demo policy without requiring Vercel Blob infrastructure.
+    monkeypatch.delenv("VERCEL", raising=False)
+    cfg = _auth_settings(tmp_path, uploads_enabled=False, sandbox_mode=False)
+    with TestClient(create_app(settings=cfg, provider=None)) as client:
+        assert _register(client, "sample-reader@example.com").status_code == 201
+        response = client.post(
+            "/api/chat",
+            json={"workspace_id": "sample", "question": "What is the enterprise seat price?"},
+        )
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        assert "event: answer" in response.text

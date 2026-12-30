@@ -8,15 +8,36 @@ services:
       - '127.0.0.1:8000:8000'
     volumes:
       - app-data:/app/data/storage
+    # Runtime configuration stays outside the image; shell exports below override .env.
+    env_file:
+      - path: .env
+        required: false
     environment:
       RAG_STORAGE_DIR: /app/data/storage
       RAG_PDF_PARSER: ${RAG_PDF_PARSER:-auto}
       RAG_ALLOW_EXTRACTIVE_FALLBACK: ${RAG_ALLOW_EXTRACTIVE_FALLBACK:-false}
       RAG_AUTH_ENABLED: ${RAG_AUTH_ENABLED:-false}
       RAG_ALLOW_REGISTRATION: ${RAG_ALLOW_REGISTRATION:-true}
+      RAG_LLM_PROVIDER: ${RAG_LLM_PROVIDER:-auto}
+      RAG_LLM_TIMEOUT_SECONDS: ${RAG_LLM_TIMEOUT_SECONDS:-30}
+      RAG_CHAT_TIMEOUT_SECONDS: ${RAG_CHAT_TIMEOUT_SECONDS:-90}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_API_KEY_2: ${GEMINI_API_KEY_2:-${GEMINI_API_KEY2:-}}
+      GEMINI_API_KEY_3: ${GEMINI_API_KEY_3:-${GEMINI_API_KEY3:-}}
+      RAG_GEMINI_KEY_SLOT: ${RAG_GEMINI_KEY_SLOT:-1}
+      RAG_GEMINI_FALLBACK_SLOTS: ${RAG_GEMINI_FALLBACK_SLOTS:-}
+      RAG_GEMINI_MODEL: ${RAG_GEMINI_MODEL:-gemini-3.5-flash-lite}
+      RAG_GEMINI_BASE_URL: ${RAG_GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_API_KEY_2: ${GROQ_API_KEY_2:-${GROQ_API_KEY2:-}}
+      GROQ_API_KEY_3: ${GROQ_API_KEY_3:-${GROQ_API_KEY3:-}}
+      RAG_GROQ_KEY_SLOT: ${RAG_GROQ_KEY_SLOT:-1}
+      RAG_GROQ_FALLBACK_SLOTS: ${RAG_GROQ_FALLBACK_SLOTS:-}
+      RAG_GROQ_MODEL: ${RAG_GROQ_MODEL:-openai/gpt-oss-120b}
+      RAG_GROQ_BASE_URL: ${RAG_GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      RAG_OPENROUTER_MODEL: ${RAG_OPENROUTER_MODEL:-openrouter/free}
+      RAG_OPENROUTER_BASE_URL: ${RAG_OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
   postgres:
     image: postgres:17-alpine
     environment:
