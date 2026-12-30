@@ -15,6 +15,7 @@ from agentic_rag.models import (
     FinancialRow,
     HealthResponse,
     PlannerDecision,
+    PreviousQuestionContext,
     ToolTrace,
 )
 
@@ -95,6 +96,7 @@ def test_answer_event_serializes_expected_shape() -> None:
         "answer_provider",
         "abstained",
         "retrieval_mode",
+        "conversation_id",
         "citations",
         "tools",
         "retrieved_sources",
@@ -176,4 +178,81 @@ def test_previous_question_context_is_bounded_and_scope_checked() -> None:
     with pytest.raises(ValidationError):
         ChatRequest(
             question="What is the total?", previous_context={**context, "answer": "not a source"}
+        )
+
+
+def test_conversation_history_and_conversation_id_validation_and_scoping() -> None:
+    req = ChatRequest(
+        question="And what about local taxes?",
+        workspace_id="ws-1",
+        document_ids=["travel", "expenses"],
+        conversation_id="  conv_abc-123  ",
+        history=[
+            {
+                "question": "What is the hotel reimbursement limit?",
+                "answer": "Up to $220 per night [1].",
+                "workspace_id": "ws-1",
+                "document_ids": ["expenses", "travel"],
+            },
+            {
+                "question": "Does it cover meals?",
+                "answer": "   ",
+                "workspace_id": "ws-1",
+                "document_ids": ["expenses", "travel"],
+            },
+            {
+                "question": "Wrong workspace question",
+                "answer": "Should be excluded",
+                "workspace_id": "other-ws",
+                "document_ids": ["expenses", "travel"],
+            },
+            {
+                "question": "Wrong docs question",
+                "answer": "Should be excluded",
+                "workspace_id": "ws-1",
+                "document_ids": ["travel"],
+            },
+        ],
+    )
+    assert req.conversation_id == "conv_abc-123"
+    scoped = req.scoped_history("ws-1")
+    assert [t.question for t in scoped] == [
+        "What is the hotel reimbursement limit?",
+        "Does it cover meals?",
+    ]
+    assert scoped[0].answer == "Up to $220 per night [1]."
+    assert scoped[1].answer is None
+    assert req.scoped_history("unmatched-ws") == []
+    assert req.model_copy(update={"document_ids": None}).scoped_history("ws-1") == []
+    assert req.scoped_previous_question("ws-1") == "Does it cover meals?"
+
+    # Explicit previous_context preserves its own strict matching without falling back to history.
+    with_prev = req.model_copy(
+        update={
+            "previous_context": PreviousQuestionContext(
+                question="Explicit previous",
+                workspace_id="other-ws",
+                document_ids=["expenses", "travel"],
+            )
+        }
+    )
+    assert with_prev.scoped_previous_question("ws-1") is None
+
+    blank_conv = ChatRequest(question="Hello?", conversation_id="   ")
+    assert blank_conv.conversation_id is None
+
+    with pytest.raises(ValidationError):
+        ChatRequest(question="Hello?", conversation_id="bad id!")
+
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            question="Hello?",
+            history=[
+                {
+                    "question": "Q",
+                    "workspace_id": "ws-1",
+                    "document_ids": ["d1"],
+                    "extra": "forbidden",
+                }
+            ],
         )

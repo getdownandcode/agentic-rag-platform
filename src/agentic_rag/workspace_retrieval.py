@@ -29,6 +29,26 @@ _NAMED_SUBJECT_RE = re.compile(
 _FOLLOWUP_START_RE = re.compile(
     r"^\s*(?:and\b|what about\b|how about\b|its\b|their\b)", re.IGNORECASE
 )
+_ANAPHORIC_PRONOUN_RE = re.compile(
+    r"\b(?:it|It|its|Its|[Tt]hey|[Tt]heir|[Tt]hem|[Tt]hese|[Tt]hose)\b"
+)
+_DEMONSTRATIVE_REF_RE = re.compile(
+    r"(?:^|\b(?:is|are|was|were|do|does|did|can|could|will|would|about|for|of|in|on|with|"
+    r"explain|clarify|elaborate|include|includes|cover|covers|mean|means|apply|applies)\s+)"
+    r"(?:this|that)\b",
+    re.IGNORECASE,
+)
+_VAGUE_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:explain|clarify|elaborate|tell\s+me\s+more|more\s+details?)"
+    r"(?:\s+(?:that|this|it|more|further))?\s*[?!.]*$",
+    re.IGNORECASE,
+)
+_TOPIC_PREFIX_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|are|was|were)\s+(?:the\s+|an?\s+)?|"
+    r"how\s+much\s+(?:is|are|does|do)\s+(?:the\s+|an?\s+)?|"
+    r"(?:tell\s+me\s+about|describe|explain|summarize)\s+(?:the\s+|an?\s+)?)",
+    re.IGNORECASE,
+)
 # A short cost question with only financial and discourse terms refers to the
 # previous topic, not a new named product or a different document.
 _PRICE_REFERENCE_TERMS = frozenset(
@@ -260,6 +280,50 @@ def _named_subjects(text: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(found))
 
 
+def is_dependent_price_followup(question: str) -> bool:
+    """Return True when question is a pure dependent price/cost reference."""
+    price_terms = set(extract_query_terms(question))
+    return (
+        bool(_PRICE_REFERENCE_RE.search(question))
+        and bool(price_terms & _PRICE_TERMS)
+        and price_terms <= _PRICE_REFERENCE_TERMS
+    )
+
+
+def _is_elliptical_followup(question: str) -> bool:
+    """Return True when question depends on anaphora or elliptical follow-up framing."""
+    # Check only the leading clause for pronouns so intra-sentential anaphora
+    # (e.g. "Which service ... and how much does it cost?") isn't misclassified.
+    leading_clause = re.split(
+        r"\s+(?:and|while|whereas|then)\s+|[,;]", question, maxsplit=1, flags=re.IGNORECASE
+    )[0]
+    return bool(
+        _FOLLOWUP_START_RE.search(question)
+        or is_dependent_price_followup(question)
+        or _ANAPHORIC_PRONOUN_RE.search(leading_clause)
+        or _DEMONSTRATIVE_REF_RE.search(leading_clause)
+        or _VAGUE_FOLLOWUP_RE.match(question)
+    )
+
+
+def _extract_followup_topic(prior_question: str) -> str | None:
+    """Extract a concise concrete topic phrase from a non-elliptical prior question."""
+    prior = _named_subjects(prior_question)
+    if len(prior) == 1:
+        return f"{prior[0][0]} {prior[0][1]}"
+    if len(prior) > 1 or _COMPARISON_RE.search(prior_question):
+        return None
+    topic = _focused_topic_query(prior_question)
+    topic = _TOPIC_PREFIX_RE.sub("", topic).strip().rstrip("?!.")
+    if (
+        1 <= len(extract_query_terms(topic)) <= 6
+        and not _COMPARISON_RE.search(topic)
+        and not re.search(r"[;,?]|\b(?:and|or)\b", topic, re.I)
+    ):
+        return topic
+    return None
+
+
 def contextualize_named_followup(question: str, previous_question: str | None) -> str:
     """Keep a literal prior subject only for an explicitly dependent follow-up.
 
@@ -268,12 +332,7 @@ def contextualize_named_followup(question: str, previous_question: str | None) -
     """
     if not previous_question:
         return question
-    price_terms = set(extract_query_terms(question))
-    dependent_price = (
-        bool(_PRICE_REFERENCE_RE.search(question))
-        and bool(price_terms & _PRICE_TERMS)
-        and price_terms <= _PRICE_REFERENCE_TERMS
-    )
+    dependent_price = is_dependent_price_followup(question)
     if not (_FOLLOWUP_START_RE.search(question) or dependent_price):
         return question
     if _named_subjects(question) or _NAMED_TARGET_RE.search(question):
@@ -294,6 +353,41 @@ def contextualize_named_followup(question: str, previous_question: str | None) -
             and not re.search(r"[;,?]|\b(?:and|or)\b", topic, re.I)
         ):
             return f"for {topic}, {followup}"
+    return question
+
+
+def contextualize_followup_from_history(question: str, prior_questions: Sequence[str]) -> str:
+    """Walk backward through prior questions (newest to oldest) to resolve elliptical follow-ups.
+
+    Standalone or unrelated questions, and questions that introduce an explicit
+    named subject/target, are returned unchanged. When the immediately preceding
+    turn was itself elliptical, walking backward recovers the concrete subject
+    from the nearest informative prior turn.
+    """
+    if not prior_questions:
+        return question
+    if not _is_elliptical_followup(question):
+        return question
+    if _named_subjects(question) or _NAMED_TARGET_RE.search(question):
+        return question
+
+    followup = re.sub(r"^\s*and\s+", "", question.strip(), flags=re.IGNORECASE)
+    for prior_q in reversed(prior_questions):
+        cleaned = (prior_q or "").strip()
+        if not cleaned or cleaned.casefold() == question.strip().casefold():
+            continue
+        rewritten = contextualize_named_followup(question, cleaned)
+        if rewritten != question:
+            return rewritten
+        prior_named = _named_subjects(cleaned)
+        if _is_elliptical_followup(cleaned) and not prior_named:
+            continue
+        if _COMPARISON_RE.search(cleaned) or len(prior_named) > 1:
+            return question
+        topic = _extract_followup_topic(cleaned)
+        if topic:
+            return f"for {topic}, {followup}"
+        return question
     return question
 
 

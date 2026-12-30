@@ -30,6 +30,25 @@ class PreviousQuestionContext(BaseModel):
     document_ids: list[DocumentIdentifier] = Field(max_length=200)
 
 
+class ConversationTurnContext(BaseModel):
+    """A completed conversation turn supplied as untrusted referential context."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    question: str = Field(min_length=1, max_length=1000)
+    answer: str | None = Field(default=None, max_length=1500)
+    workspace_id: str = Field(min_length=1, max_length=64)
+    document_ids: list[DocumentIdentifier] = Field(max_length=200)
+
+    @field_validator("answer", mode="before")
+    @classmethod
+    def _normalize_optional_answer(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+
 class ChatRequest(BaseModel):
     """Request body accepted by POST /api/chat."""
 
@@ -41,21 +60,38 @@ class ChatRequest(BaseModel):
     workspace_id: str | None = Field(default=None, min_length=1, max_length=64)
     document_ids: list[DocumentIdentifier] | None = Field(default=None, max_length=200)
     previous_context: PreviousQuestionContext | None = None
+    conversation_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    history: list[ConversationTurnContext] | None = Field(default=None, max_length=12)
+
+    def scoped_history(self, workspace_id: str | None) -> list[ConversationTurnContext]:
+        """Only use prior conversation turns matching the exact explicit document scope."""
+        if not self.history or workspace_id is None or not self.document_ids:
+            return []
+        expected_docs = set(self.document_ids)
+        return [
+            turn
+            for turn in self.history
+            if turn.workspace_id == workspace_id and set(turn.document_ids) == expected_docs
+        ]
 
     def scoped_previous_question(self, workspace_id: str | None) -> str | None:
         """Only use client context with the same explicit document scope."""
         previous = self.previous_context
-        if (
-            previous is not None
-            and workspace_id is not None
-            and previous.workspace_id == workspace_id
-            and self.document_ids
-            and set(previous.document_ids) == set(self.document_ids)
-        ):
-            return previous.question
-        return None
+        if previous is not None:
+            if (
+                workspace_id is not None
+                and previous.workspace_id == workspace_id
+                and self.document_ids
+                and set(previous.document_ids) == set(self.document_ids)
+            ):
+                return previous.question
+            return None
+        scoped = self.scoped_history(workspace_id)
+        return scoped[-1].question if scoped else None
 
-    @field_validator("company", "workspace_id", mode="before")
+    @field_validator("company", "workspace_id", "conversation_id", mode="before")
     @classmethod
     def _normalize_optional_text(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -143,6 +179,7 @@ class AnswerEvent(BaseModel):
     answer_mode: Literal["llm", "extractive"] | None = None
     abstained: bool | None = None
     retrieval_mode: str | None = None
+    conversation_id: str | None = None
     answer_provider: str | None = Field(
         default=None, description="Provider that produced the answer."
     )

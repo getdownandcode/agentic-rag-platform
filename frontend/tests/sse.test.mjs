@@ -141,6 +141,93 @@ describe('buildChatPayload', () => {
     assert.throws(() => buildChatPayload({ question: 'a'.repeat(1001) }), /1000/);
     assert.equal(buildChatPayload({ question: 'a'.repeat(1000) }).question.length, 1000);
   });
+
+  it('includes conversation_id and bounded scoped history while preserving previous_context', () => {
+    const turns = Array.from({ length: 8 }, (_, index) => ({
+      question: `  Question ${index + 1} ${'q'.repeat(1100)}  `,
+      answer: `  Answer ${index + 1} ${'a'.repeat(1600)}  `,
+      workspaceId: 'sample',
+      documentIds: ['b', 'a'],
+    }));
+    turns.splice(
+      3,
+      0,
+      {
+        question: 'Wrong workspace turn',
+        answer: 'Should be dropped',
+        workspaceId: 'private',
+        documentIds: ['a', 'b'],
+      },
+      {
+        question: 'Wrong document scope turn',
+        answer: 'Should be dropped',
+        workspaceId: 'sample',
+        documentIds: ['a'],
+      },
+    );
+
+    const payload = buildChatPayload({
+      question: 'And what about local taxes?',
+      workspaceId: 'sample',
+      documentIds: ['a', 'b', 'a'],
+      conversationId: '  conv_123-abc  ',
+      previousContext: {
+        question: 'Question 8',
+        workspaceId: 'sample',
+        documentIds: ['b', 'a'],
+      },
+      history: turns,
+    });
+
+    assert.equal(payload.conversation_id, 'conv_123-abc');
+    assert.deepEqual(payload.previous_context, {
+      question: 'Question 8',
+      workspace_id: 'sample',
+      document_ids: ['a', 'b'],
+    });
+    assert.equal(payload.history.length, 6);
+    assert.ok(payload.history[0].question.startsWith('Question 3 '));
+    assert.ok(payload.history[5].question.startsWith('Question 8 '));
+    for (const entry of payload.history) {
+      assert.equal(entry.workspace_id, 'sample');
+      assert.deepEqual(entry.document_ids, ['a', 'b']);
+      assert.equal(entry.question.length, 1000);
+      assert.equal(entry.answer.length, 1500);
+    }
+
+    const withoutAnswer = buildChatPayload({
+      question: 'Follow up?',
+      workspaceId: 'sample',
+      documentIds: ['a'],
+      conversationId: '   ',
+      history: [
+        { question: 'Extractive turn', workspaceId: 'sample', documentIds: ['a'] },
+        { question: 'Blank answer turn', answer: '   ', workspaceId: 'sample', documentIds: ['a'] },
+      ],
+    });
+    assert.equal(withoutAnswer.conversation_id, undefined);
+    assert.deepEqual(withoutAnswer.history, [
+      { question: 'Extractive turn', workspace_id: 'sample', document_ids: ['a'] },
+      { question: 'Blank answer turn', workspace_id: 'sample', document_ids: ['a'] },
+    ]);
+  });
+
+  it('passes conversation_id through onAnswer in streamChat', async () => {
+    let received = null;
+    const result = await streamChat({
+      question: 'What is the limit?',
+      conversationId: 'conv-42',
+      fetchImpl: async () =>
+        makeSseResponse([
+          'event: answer\ndata: {"answer":"$220 per night [1].","conversation_id":"conv-42","citations":[],"tools":[]}\n\n',
+        ]),
+      onAnswer: (payload) => {
+        received = payload;
+      },
+    });
+    assert.equal(result.outcome, 'answer');
+    assert.equal(received.conversationId, 'conv-42');
+  });
 });
 
 describe('createSseParser', () => {
