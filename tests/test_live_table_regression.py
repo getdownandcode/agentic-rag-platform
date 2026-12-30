@@ -1,0 +1,193 @@
+"""Reproduce real hosted calculation-planning/citation failures with scripted model calls."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from test_hosted_sandbox import config
+from test_workspace_m2 import _build_env, _ingest_text_doc
+
+from agentic_rag.api import create_app
+from agentic_rag.table_units import UNIT_AGGREGATION_WARNING
+
+DOC = "harbordesk-q3-cloud-spend"
+
+
+class ScriptedTableProvider:
+    name = "scripted"
+    model = "test-model"
+
+    def __init__(self, choices, answer):
+        self.choices = iter(choices)
+        self.answer = answer
+        self.evidence = []
+        self.planner_prompts = []
+
+    async def generate_json(self, *, system_prompt, user_prompt, **kwargs):
+        if "bounded planner" in system_prompt:
+            self.planner_prompts.append(system_prompt)
+            return next(self.choices, {"action": "answer"})
+        self.evidence = json.loads(
+            user_prompt.split("<untrusted_source_data>")[1].split("</untrusted_source_data>")[0]
+        )
+        return self.answer(self.evidence)
+
+
+def result_event(client, question, workspace_id="sample"):
+    response = client.post("/api/chat", json={"question": question, "workspace_id": workspace_id})
+    assert response.status_code == 200
+    events = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    assert "event: answer" in response.text, events
+    return events[-1]
+
+
+def quote_row(item, row):
+    return next(line for line in item["text"].splitlines() if line.startswith(f"Row {row}:"))
+
+
+def grouped_answer(items):
+    calc = next(
+        (
+            item
+            for item in items
+            if item["kind"] == "calculation" and "Result: 5330\n" in item["text"]
+        ),
+        None,
+    )
+    if calc is None:
+        return {"answer": UNIT_AGGREGATION_WARNING, "citations": [], "abstained": True}
+    ident = calc["evidence_id"]
+    return {
+        "answer": f"us-east totals $8670.50 and eu-west totals $3340.50, a difference of $5330.00 [{ident}].",
+        "citations": [{"evidence_id": ident, "quote": quote_row(calc, 2)}],
+        "abstained": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "choice", ["malformed", "valid_group", "skipped_calculation", "all_row_calls"]
+)
+def test_live_group_comparison_reconciles_clear_scope(tmp_path, shared_objects, choice):
+    row_query = {
+        "action": "query_table_rows",
+        "document_id": DOC,
+        "filters": [{"column": "region", "op": "eq", "value": "us-east"}],
+    }
+    base = {
+        "action": "calculate_from_table",
+        "document_id": DOC,
+        "operation": "diff",
+        "column": "monthly_cost_usd",
+    }
+    if choice == "malformed":
+        plan = [row_query, {**base, "compare_column": "region"}]
+    elif choice == "valid_group":
+        plan = [{**base, "group_column": "region", "group_a": "us-east", "group_b": "eu-west"}]
+    elif choice == "all_row_calls":
+        plan = [{**row_query, "limit": limit} for limit in range(1, 5)]
+    else:
+        plan = [row_query]
+    provider = ScriptedTableProvider(plan, grouped_answer)
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as client:
+        result = result_event(client, "Difference in monthly_cost_usd totals: us-east vs eu-west?")
+    assert not result["abstained"], result
+    assert "$5330.00" in result["answer"]
+    assert "$8670.50" in result["answer"] and "$3340.50" in result["answer"]
+    correct = [
+        tool
+        for tool in result["tools"]
+        if tool["name"] == "calculate_from_table" and tool["status"] == "ok"
+    ]
+    assert len(correct) == 1
+    assert correct[0]["input"]["group_column"] == "region"
+    assert correct[0]["input"]["group_a"].casefold() == "us-east"
+    assert correct[0]["input"]["group_b"].casefold() == "eu-west"
+    assert all(UNIT_AGGREGATION_WARNING not in item["text"] for item in provider.evidence)
+    assert len(result["tools"]) <= 6
+
+
+def maximum_answer(items):
+    calc = next(item for item in items if item["kind"] == "calculation")
+    row = next(item for item in items if item["kind"] == "table")
+    ids = calc["evidence_id"], row["evidence_id"]
+    return {
+        "answer": f"postgres-primary costs $3100.00 [{ids[0]}], [{ids[1]}].",
+        "citations": [
+            {"evidence_id": ids[0], "quote": quote_row(calc, 4)},
+            {"evidence_id": ids[1], "quote": quote_row(row, 4)},
+        ],
+        "abstained": False,
+    }
+
+
+def test_model_quoted_extreme_calculation_has_winning_row_locator(tmp_path, shared_objects):
+    provider = ScriptedTableProvider(
+        [
+            {
+                "action": "calculate_from_table",
+                "document_id": DOC,
+                "operation": "max",
+                "column": "monthly_cost_usd",
+            },
+            {
+                "action": "query_table_rows",
+                "document_id": DOC,
+                "filters": [{"column": "service", "op": "eq", "value": "postgres-primary"}],
+            },
+        ],
+        maximum_answer,
+    )
+    with TestClient(
+        create_app(settings=config(tmp_path), sandbox_objects=shared_objects, provider=provider)
+    ) as client:
+        result = result_event(client, "Which service has maximum monthly_cost_usd, and how much?")
+    assert not result["abstained"]
+    assert "$3100.00" in result["answer"]
+    assert len(result["citations"]) >= 1
+    assert all(c["row_start"] == c["row_end"] == 4 for c in result["citations"])
+    calc = next(item for item in provider.evidence if item["kind"] == "calculation")
+    assert "Row 4:" in calc["text"] and "Row 2:" not in calc["text"]
+
+
+def test_mixed_currency_group_comparison_remains_blocked_with_live_planner(tmp_path):
+    settings, store, _, _ = _build_env(tmp_path)
+    doc = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="test",
+        filename="receipts.csv",
+        file_format="csv",
+        content="region,currency,amount\neast,USD,18\nwest,EUR,35\n",
+    )
+    provider = ScriptedTableProvider(
+        [
+            {"action": "query_table_rows", "document_id": doc["id"]},
+            {
+                "action": "calculate_from_table",
+                "document_id": doc["id"],
+                "operation": "diff",
+                "column": "amount",
+                "compare_column": "region",
+            },
+        ],
+        lambda items: {"answer": UNIT_AGGREGATION_WARNING, "citations": [], "abstained": True},
+    )
+    with TestClient(
+        create_app(settings=settings, workspace_store=store, provider=provider)
+    ) as client:
+        result = result_event(
+            client, "Difference in amount totals: east vs west in receipts.csv?", "test"
+        )
+    assert result["abstained"] and result["answer"] == UNIT_AGGREGATION_WARNING
+    assert not result["citations"]
+    assert all("Row " not in item["text"] for item in provider.evidence)
+    assert any(
+        t["name"] == "calculate_from_table"
+        and t["status"] == "empty"
+        and t["input"].get("group_column") == "region"
+        for t in result["tools"]
+    )

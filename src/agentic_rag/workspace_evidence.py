@@ -368,7 +368,7 @@ _CONTRAST_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 _PRECEDENCE_VERB_RE = re.compile(
-    r"\b(?:overrid(?:e[sd]?|ing)|supersed(?:e[sd]?|ing)|replac(?:e[sd]?|ing))\b",
+    r"\b(?:overrid(?:e[sd]?|ing|den)|supersed(?:e[sd]?|ing)|replac(?:e[sd]?|ing))\b",
     re.IGNORECASE,
 )
 
@@ -518,20 +518,76 @@ def _explicit_precedence(conflict: _Contradiction) -> tuple[_Claim, _Claim] | No
         (conflict.claim_a, conflict.claim_b),
         (conflict.claim_b, conflict.claim_a),
     ):
-        text = preferred.sentence
-        current = re.search(re.escape(preferred.raw_match), text, re.IGNORECASE)
-        prior = re.search(re.escape(replaced.raw_match), text, re.IGNORECASE)
-        relation = _PRECEDENCE_VERB_RE.search(text)
-        if not current or not prior or not relation:
-            continue
-        if current.end() <= relation.start() <= relation.end() <= prior.start():
-            return preferred, replaced
-        if relation.end() <= prior.start() < prior.end() <= current.start() and re.search(
-            r"\b(?:with|to|by)\b", text[prior.end() : current.start()], re.IGNORECASE
+        if _states_precedence(
+            preferred.sentence,
+            preferred.raw_match,
+            replaced.raw_match,
+            relation_pattern=_PRECEDENCE_VERB_RE,
+        ) and not _states_precedence(
+            preferred.sentence,
+            replaced.raw_match,
+            preferred.raw_match,
+            relation_pattern=_PRECEDENCE_VERB_RE,
         ):
             directions.append((preferred, replaced))
     # If both sources explicitly assert conflicting priority, don't invent a winner.
     return directions[0] if len(directions) == 1 else None
+
+
+_ANSWER_PRECEDENCE_RE = re.compile(
+    r"\b(?:overrid(?:e[sd]?|ing|den)|supersed(?:e[sd]?|ing)|replac(?:e[sd]?|ing)"
+    r"|takes?\s+precedence\s+over|prevails?\s+over|instead\s+of|rather\s+than"
+    r"|in\s+place\s+of)\b",
+    re.IGNORECASE,
+)
+
+
+def _quantity_pattern(raw_match: str) -> re.Pattern[str]:
+    tokens = raw_match.split()
+    if tokens and tokens[-1].isalpha() and tokens[-1].endswith("s"):
+        tokens[-1] = re.escape(tokens[-1][:-1]) + "s?"
+        pattern = r"[\s-]+".join([*[re.escape(t) for t in tokens[:-1]], tokens[-1]])
+    else:
+        pattern = r"[\s-]+".join(re.escape(t) for t in tokens)
+    return re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.I)
+
+
+def _quantity_mentioned(text: str, raw_match: str) -> bool:
+    return bool(_quantity_pattern(raw_match).search(text.replace("**", "")))
+
+
+def _states_precedence(
+    text: str,
+    preferred: str,
+    replaced: str,
+    *,
+    relation_pattern: re.Pattern[str] = _ANSWER_PRECEDENCE_RE,
+) -> bool:
+    """Recognize an explicit direction linking the actual two source quantities."""
+    current_pattern, prior_pattern = _quantity_pattern(preferred), _quantity_pattern(replaced)
+    for sentence in _split_claim_sentences(text.replace("**", "")):
+        for relation in relation_pattern.finditer(sentence):
+            prefix = sentence[max(0, relation.start() - 24) : relation.start()]
+            if re.search(r"\b(?:not|never|no longer|doesn['’]t|cannot|can['’]t)\s*$", prefix, re.I):
+                continue
+            passive = bool(
+                re.search(r"\b(?:is|was|were|are|be|been)\s*$", prefix, re.I)
+                and re.match(r"\s+by\b", sentence[relation.end() :], re.I)
+            )
+            for current in current_pattern.finditer(sentence):
+                for prior in prior_pattern.finditer(sentence):
+                    if current.end() <= relation.start() <= relation.end() <= prior.start():
+                        if not passive:
+                            return True
+                    if prior.end() <= relation.start() <= relation.end() <= current.start():
+                        if passive:
+                            return True
+                    if relation.end() <= prior.start() < prior.end() <= current.start():
+                        if re.search(
+                            r"\b(?:with|to|by)\b", sentence[prior.end() : current.start()], re.I
+                        ):
+                            return True
+    return False
 
 
 def _split_claim_sentences(text: str) -> list[str]:

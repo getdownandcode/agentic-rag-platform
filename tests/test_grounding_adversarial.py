@@ -383,3 +383,115 @@ def test_explicit_conflict_question_cannot_discard_a_known_contradiction(
     assert result[-1][0] == ("answer" if both_sources else "error")
     if both_sources:
         assert len(result[-1][1]["citations"]) == 2
+
+
+CANCELLATION_QUESTION = "Required cancellation notice before renewal?"
+CANCELLATION_DOCS = ["harbordesk-enterprise-addendum", PRICE_DOC]
+OVERRIDE_CLAUSE = (
+    "Enterprise customers must provide 30 days written cancellation notice before the renewal "
+    "date (overriding the standard 45 days cancellation notice period)."
+)
+
+
+def cancellation_draft(prompt, variant):
+    items = evidence(prompt)
+    enterprise = next(i for i in items if "30 days written cancellation notice" in i["text"])
+    standard = next(i for i in items if "provides 45 days written cancellation notice" in i["text"])
+    preferred_id, baseline_id = enterprise["evidence_id"], standard["evidence_id"]
+    answer = {
+        "contrast": (
+            f"There is a discrepancy. Enterprise customers must provide 30 days [{preferred_id}]. "
+            f"However, the standard SLA specifies 45 days [{baseline_id}]."
+        ),
+        "reversed": f"The standard 45 days [{baseline_id}] overrides Enterprise's 30 days [{preferred_id}].",
+        "short_quote": f"Enterprise's 30 days [{preferred_id}] takes precedence over the standard 45 days [{baseline_id}].",
+        "proper": f"Enterprise's 30-day notice [{preferred_id}] overrides the standard 45-day notice [{baseline_id}].",
+    }[variant]
+    return {
+        "answer": answer,
+        "citations": [
+            {
+                "evidence_id": preferred_id,
+                "quote": OVERRIDE_CLAUSE
+                if variant != "short_quote"
+                else OVERRIDE_CLAUSE.split(" (")[0],
+            },
+            {
+                "evidence_id": baseline_id,
+                "quote": "provides 45 days written cancellation notice before the renewal date.",
+            },
+        ],
+        "abstained": False,
+    }
+
+
+@pytest.mark.parametrize("variant", ["contrast", "reversed", "short_quote", "proper"])
+def test_live_explicit_precedence_requires_verified_direction(tmp_path, monkeypatch, variant):
+    client, provider = make_client(tmp_path, monkeypatch, lambda p: cancellation_draft(p, variant))
+    with client:
+        result = ask(client, CANCELLATION_QUESTION, CANCELLATION_DOCS)
+    assert result[-1][0] == ("answer" if variant == "proper" else "error")
+    if variant != "proper":
+        assert len(provider.prompts) == 2
+
+
+def test_missing_precedence_retries_live_profiles_before_offline(tmp_path, monkeypatch):
+    client, primary = make_client(
+        tmp_path, monkeypatch, lambda p: cancellation_draft(p, "contrast")
+    )
+    secondary = ScriptedProvider(lambda p: cancellation_draft(p, "proper"))
+    secondary.name, secondary.model = "groq", "backup-fixture"
+    monkeypatch.setattr(
+        "agentic_rag.api.build_provider", lambda _: FallbackProvider([primary, secondary])
+    )
+    with client:
+        result = ask(client, CANCELLATION_QUESTION, CANCELLATION_DOCS)
+    assert result[-1][0] == "answer"
+    assert result[-1][1]["answer_provider"] == "groq"
+    assert len(primary.prompts) == 2 and len(secondary.prompts) == 1
+    assert "explicit_precedence" in secondary.prompts[0]
+    assert "overrides" in result[-1][1]["answer"]
+
+
+@pytest.mark.parametrize(
+    ("priority_clause", "baseline_clause", "expected"),
+    [
+        (
+            "New escalation target is 2 hours, overriding 8 hours.",
+            "Default escalation is 8 hours.",
+            True,
+        ),
+        ("The old 8 hours is overridden by 2 hours.", "Default escalation is 8 hours.", True),
+        (
+            "2 hours does not override the standard 8 hours.",
+            "Default escalation is 8 hours.",
+            False,
+        ),
+        ("2 hours overrides 8 hours.", "8 hours overrides 2 hours.", False),
+    ],
+)
+def test_detected_precedence_respects_direction_negation_and_ambiguity(
+    priority_clause, baseline_clause, expected
+):
+    from decimal import Decimal
+
+    from agentic_rag.workspace_evidence import _Claim, _Contradiction, _explicit_precedence
+
+    def claim(doc, hours, sentence):
+        return _Claim(
+            doc_id=doc,
+            filename=f"{doc}.txt",
+            location="Lines 1–1",
+            evidence_index=0 if hours == 2 else 1,
+            unit_family="time",
+            unit_label="hour",
+            normalized_value=Decimal(hours),
+            raw_match=f"{hours} hours",
+            sentence=sentence,
+            topic_tokens=frozenset({"escalation", "target"}),
+        )
+
+    priority = claim("priority-policy", 2, priority_clause)
+    original = claim("default-policy", 8, baseline_clause)
+    direction = _explicit_precedence(_Contradiction(priority, original, ["escalation", "target"]))
+    assert direction == ((priority, original) if expected else None)

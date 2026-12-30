@@ -454,6 +454,8 @@ class WorkspaceTableEngine:
                 "operation": normalized_op,
                 "column": resolved_col,
                 "group_by": resolved_group_col,
+                "compare_groups": [group_a, group_b],
+                **({"filters": applied_filters} if applied_filters else {}),
                 "result": None,
                 "formula": f"{normalized_op}({resolved_col}) [incompatible units]",
                 "inputs": [],
@@ -479,6 +481,8 @@ class WorkspaceTableEngine:
                 "operation": normalized_op,
                 "column": resolved_col,
                 "group_by": resolved_group_col,
+                "compare_groups": [group_a, group_b],
+                **({"filters": applied_filters} if applied_filters else {}),
                 "result": None,
                 "formula": (
                     f"{normalized_op}({resolved_col}: {group_a} vs {group_b}) [missing group rows]"
