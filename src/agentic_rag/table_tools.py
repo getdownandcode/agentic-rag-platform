@@ -7,6 +7,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 
 from agentic_rag.parsers import parse_numeric_value
+from agentic_rag.table_units import UNIT_AGGREGATION_WARNING, compatible_units
 from agentic_rag.workspace_store import WorkspaceStore
 
 ALLOWED_FILTER_OPS = frozenset({"eq", "neq", "contains", "gt", "gte", "lt", "lte"})
@@ -148,6 +149,9 @@ def _compute_single_group(
             used,
             warnings,
         )
+
+    if not compatible_units(rows, column, compare_column):
+        return None, f"{op}({column}) [incompatible units]", [], [UNIT_AGGREGATION_WARNING]
 
     if op in _COMPARE_OPS:
         assert compare_column is not None
@@ -381,6 +385,8 @@ class WorkspaceTableEngine:
                         "warnings": g_warnings,
                     }
                 )
+                if result is None and g_result is not None:
+                    used_rows.extend(g_used)
 
         payload: dict[str, Any] = {
             "document_id": schema["document_id"],
@@ -395,6 +401,8 @@ class WorkspaceTableEngine:
             "groups": groups,
             "warnings": warnings,
         }
+        if UNIT_AGGREGATION_WARNING in warnings:
+            payload["blocked_reason"] = "incompatible_units"
         if resolved_compare is not None:
             payload["compare_column"] = resolved_compare
         if resolved_group_by is not None:
@@ -439,6 +447,20 @@ class WorkspaceTableEngine:
             for r in base_rows
             if str(r["data"].get(resolved_group_col, "")).strip().lower() == group_b.strip().lower()
         ]
+        if rows_a and rows_b and not compatible_units([*rows_a, *rows_b], resolved_col):
+            return {
+                "document_id": schema["document_id"],
+                "filename": schema["filename"],
+                "operation": normalized_op,
+                "column": resolved_col,
+                "group_by": resolved_group_col,
+                "result": None,
+                "formula": f"{normalized_op}({resolved_col}) [incompatible units]",
+                "inputs": [],
+                "groups": [],
+                "warnings": [UNIT_AGGREGATION_WARNING],
+                "blocked_reason": "incompatible_units",
+            }
         sum_a_str, _, used_a, warn_a = _compute_single_group(
             rows=rows_a, op="sum", column=resolved_col, compare_column=None
         )
@@ -467,6 +489,11 @@ class WorkspaceTableEngine:
                 ],
                 "groups": [],
                 "warnings": warnings,
+                **(
+                    {"blocked_reason": "incompatible_units"}
+                    if UNIT_AGGREGATION_WARNING in warnings
+                    else {}
+                ),
             }
 
         with localcontext() as ctx:

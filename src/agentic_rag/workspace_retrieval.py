@@ -20,6 +20,16 @@ _RRF_K = 60
 _MIN_QDRANT_SCORE = 0.28
 _MIN_LOCAL_SCORE = 0.34
 _NAMED_TARGET_RE = re.compile(r"\b(?i:of|for|from|about)\s+([A-Z][A-Za-z0-9]{3,})\s*[?!.]*$")
+# A proper name modifying a concrete source subject is a literal anchor, not
+# a synonym (e.g. a branch location or named membership tier).
+_NAMED_SUBJECT_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9]{1,}(?:\s+[A-Z][A-Za-z0-9]{1,}){0,2})"
+    r"\s+((?i:branch|campus|office|warehouse|site|location|plan|tier|package|pass|badge))\b"
+)
+_FOLLOWUP_START_RE = re.compile(
+    r"^\s*(?:and\b|what about\b|how about\b|its\b|their\b)", re.IGNORECASE
+)
+
 
 # Don't separate coordinates inside a quoted value or parenthesized list.
 _CLAUSE_RE = re.compile(
@@ -48,6 +58,24 @@ _BENEFIT_FOLLOWUP_RE = re.compile(
     re.IGNORECASE,
 )
 _LOOKS_LIKE_RE = re.compile(r"\s+looks?\s+like\s*[?!.]*\s*$", re.IGNORECASE)
+# Question scaffolding describes the desired measurement, not the named topic.
+_MEASUREMENT_FRAME_RE = re.compile(
+    r"\bhow\s+(?:long|soon|quickly|frequently|often)\b(?:\s+after\b)?",
+    re.IGNORECASE,
+)
+_MEASUREMENT_SUBJECT_RE = re.compile(
+    r"^\s*how\s+(?:long|soon|quickly|frequently|often)\s+(.+?)"
+    r"(?:(?:\s+for\s+)|[,;?!.]*$)",
+    re.IGNORECASE,
+)
+_EVIDENCE_UNIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}|\n(?=\|)")
+
+# A possessive follow-up asks for another property of the preceding subject,
+# rather than a new source. Keep the whole question, and check that a candidate
+# independently supports the specifically requested property.
+_DEPENDENT_PROPERTY_RE = re.compile(
+    r"(?:[,;]|\band)\s+(?:its|their|his|her)\s+([^,;?]+)", re.IGNORECASE
+)
 
 
 STOPWORDS = frozenset(
@@ -208,6 +236,35 @@ def _near_spelling(word: str, vocabulary: set[str]) -> str | None:
     return ranked[0][1]
 
 
+def _named_subjects(text: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for name, kind in _NAMED_SUBJECT_RE.findall(text):
+        words = name.split()
+        while words and words[0].lower() in STOPWORDS:
+            words.pop(0)
+        if words:
+            found.append((" ".join(words), kind))
+    return list(dict.fromkeys(found))
+
+
+def contextualize_named_followup(question: str, previous_question: str | None) -> str:
+    """Keep a literal prior subject only for an explicitly dependent follow-up.
+
+    Scope authorization belongs to ChatRequest; this only clarifies retrieval
+    within that already validated scope. An explicitly new named subject wins.
+    """
+    if not previous_question or not _FOLLOWUP_START_RE.search(question):
+        return question
+    if _named_subjects(question) or _NAMED_TARGET_RE.search(question):
+        return question
+    prior = _named_subjects(previous_question)
+    if len(prior) != 1:
+        return question
+    name, kind = prior[0]
+    followup = re.sub(r"^\s*and\s+", "", question, flags=re.IGNORECASE)
+    return f"for {name} {kind}, {followup}"
+
+
 def _focused_topic_query(query: str) -> str:
     """Remove generic benefit/appearance question frames, not actual subject words."""
     focused = _BENEFIT_FOLLOWUP_RE.sub("", query).strip()
@@ -355,6 +412,55 @@ class WorkspaceSearcher:
             unknown - corrections.keys(),
         )
 
+    def _corroborate_dependent_property(
+        self,
+        workspace_id: str,
+        query: str,
+        main: Sequence[WorkspaceChunkHit],
+        hits: list[WorkspaceChunkHit],
+        document_ids: Sequence[str] | None,
+        limit: int,
+    ) -> list[WorkspaceChunkHit]:
+        """Confirm one full-topic candidate through a separately named property.
+
+        This is not a global threshold relaxation: the full query must already
+        be strongly similar, and a property-only search must independently pass
+        the normal relevance gates on the same chunk. Keep alternatives as
+        candidates for the model, not proof for extractive fallback.
+        """
+        if not main or any(not h.metadata.get("semantic_rescue") for h in main):
+            return hits[:limit]
+        eligible = {
+            h.chunk_id: h
+            for h in main
+            if h.metadata.get("semantic_score", 0) >= 0.50
+            and h.metadata.get("semantic_concept_affinity", 0) >= 0.37
+            and not h.metadata.get("subject_unconfirmed")
+        }
+        if not eligible:
+            return hits[:limit]
+        supported: set[str] = set()
+        for property_query in _DEPENDENT_PROPERTY_RE.findall(query)[:3]:
+            if len(extract_query_terms(property_query)) < 2:
+                continue
+            for hit in self._search_single(
+                workspace_id, property_query, document_ids=document_ids, limit=max(4, limit)
+            ):
+                if not hit.metadata.get("semantic_rescue") and hit.chunk_id in eligible:
+                    supported.add(hit.chunk_id)
+        if not supported:
+            return hits[:limit]
+        # Original ranking breaks ties; choose one whole-topic source rather
+        # than enumerating unrelated matches to the property alone.
+        winner = max(
+            (h for h in eligible.values() if h.chunk_id in supported),
+            key=lambda h: h.metadata["semantic_score"],
+        )
+        metadata = {**winner.metadata, "corroborated_by_property": True}
+        metadata.pop("semantic_rescue", None)
+        corroborated = replace(winner, metadata=metadata)
+        return ([corroborated] + [h for h in hits if h.chunk_id != winner.chunk_id])[:limit]
+
     def search(
         self,
         workspace_id: str,
@@ -411,7 +517,9 @@ class WorkspaceSearcher:
         main = self._search_single(workspace_id, query, document_ids=document_ids, limit=safe_limit)
         clauses = split_search_clauses(query)
         if len(clauses) < 2 or safe_limit < 2:
-            return main
+            return self._corroborate_dependent_property(
+                workspace_id, query, main, main, document_ids, safe_limit
+            )
         winners: dict[str, WorkspaceChunkHit] = {}
         for clause in clauses:
             hits = self._search_single(workspace_id, clause, document_ids=document_ids, limit=1)
@@ -423,7 +531,9 @@ class WorkspaceSearcher:
                 )
         for hit in main:
             winners.setdefault(hit.chunk_id, hit)
-        return list(winners.values())[:safe_limit]
+        return self._corroborate_dependent_property(
+            workspace_id, query, main, list(winners.values()), document_ids, safe_limit
+        )
 
     def _search_single(
         self,
@@ -432,6 +542,32 @@ class WorkspaceSearcher:
         *,
         document_ids: Sequence[str] | None = None,
         limit: int = 8,
+    ) -> list[WorkspaceChunkHit]:
+        """Try topical framing only if the full query lacks accepted evidence."""
+        primary = self._rank_single(workspace_id, query, document_ids=document_ids, limit=limit)
+        topical = _MEASUREMENT_FRAME_RE.sub("", query).strip()
+        if topical != query.strip() and not any(
+            not hit.metadata.get("semantic_rescue") for hit in primary
+        ):
+            refined = self._rank_single(
+                workspace_id,
+                topical,
+                document_ids=document_ids,
+                limit=limit,
+                original_query=query,
+            )
+            if any(not hit.metadata.get("semantic_rescue") for hit in refined) or not primary:
+                return refined
+        return primary
+
+    def _rank_single(
+        self,
+        workspace_id: str,
+        query: str,
+        *,
+        document_ids: Sequence[str] | None = None,
+        limit: int = 8,
+        original_query: str | None = None,
     ) -> list[WorkspaceChunkHit]:
         """Rank a single query within the selected ready documents."""
         if document_ids is not None and len(document_ids) == 0:
@@ -445,8 +581,66 @@ class WorkspaceSearcher:
         doc_list = list(document_ids) if document_ids is not None else None
         candidate_limit = max(safe_limit * 3, 24)
 
+        # For "how long is [specific policy] for [beneficiary]", the policy
+        # must be established as a cohesive subject before extractive use.
+        # Separate words in unrelated clauses (paid invoices, cancellations,
+        # company headings) do not establish that the measured policy exists.
+        measurement = _MEASUREMENT_SUBJECT_RE.search(original_query or query)
+        measured_terms = extract_query_terms(measurement.group(1)) if measurement else []
+        original_term_count = len(measured_terms)
+        # A generic carrier verb ("how often are snapshots made") is not the
+        # subject being measured. Don't discard noun modifiers ("parental"
+        # versus "bereavement") or average their absence away.
+        if len(measured_terms) >= 3 and measured_terms[-1] in {
+            "made",
+            "created",
+            "generated",
+            "performed",
+            "done",
+            "happen",
+            "happened",
+            "occur",
+            "occurred",
+            "due",
+            "kept",
+            "stored",
+            "retained",
+        }:
+            measured_terms.pop()
+        # Longer unqualified requests can be genuine multi-fact questions.
+        # Their normal hybrid and per-clause gates remain responsible.
+        if (
+            measurement
+            and original_term_count > 3
+            and not re.search(r"\bfor\s+", original_query or query, re.IGNORECASE)
+        ):
+            measured_terms = []
+        measured_match = (
+            semantic_vectors.topic_matcher(
+                measured_terms, minimum_coverage=1.0 if len(measured_terms) <= 3 else 0.75
+            )
+            if len(measured_terms) >= 2
+            else None
+        )
+        subject_support: dict[str, bool] = {}
+
+        def subject_established(hit: WorkspaceChunkHit) -> bool:
+            if measured_match is None:
+                return True
+            if hit.chunk_id not in subject_support:
+                subject_support[hit.chunk_id] = any(
+                    measured_match(extract_query_terms(unit))
+                    for unit in _EVIDENCE_UNIT_RE.split(hit.text)[:64]
+                    if unit.strip()
+                )
+            return subject_support[hit.chunk_id]
+
         named = _NAMED_TARGET_RE.search(query)
         named_term = named.group(1).lower() if named else None
+        if named_term is None and not _COMPARISON_RE.search(query):
+            subjects = {name.lower() for name, _ in _named_subjects(query)}
+            if len(subjects) == 1:
+                named_term = next(iter(subjects))
 
         def source_matches(hit: WorkspaceChunkHit) -> bool:
             if hit.workspace_id != workspace_id:
@@ -454,12 +648,13 @@ class WorkspaceSearcher:
             if allowed_doc_ids is not None and hit.document_id not in allowed_doc_ids:
                 return False
             if named_term and named_term not in STOPWORDS:
-                return bool(
-                    re.search(
-                        rf"(?<![a-z0-9]){re.escape(named_term)}(?![a-z0-9])",
-                        f"{hit.text} {hit.heading_path or ''} {hit.filename}".lower(),
-                    )
+                # A compound reference such as "Acme Enterprise plan" can
+                # have its company in the page title and tier in the body.
+                # Require every literal named anchor, not contiguous wording.
+                body_terms = set(
+                    _TOKEN_RE.findall(f"{hit.text} {hit.heading_path or ''} {hit.filename}".lower())
                 )
+                return set(_TOKEN_RE.findall(named_term)) <= body_terms
             return True
 
         fts_hits = self.store.search_chunks_fts(
@@ -515,8 +710,16 @@ class WorkspaceSearcher:
                 hit = hydrated.get(cid)
                 if hit is None or not source_matches(hit):
                     continue
-                if topic_supported is not None and not topic_supported(
-                    extract_query_terms(hit.text)
+                if topic_supported is not None and (
+                    not subject_established(hit)
+                    or not topic_supported(extract_query_terms(hit.text))
+                    # A weak vector-only outlier relative to the strongest pooled
+                    # results is still a candidate, not corroborated proof.
+                    or (
+                        score < 0.40
+                        and vector_results[0][1] - score >= 0.15
+                        and not _is_lexical_match(query_terms, hit)
+                    )
                 ):
                     semantic_candidates.append((hit, float(score)))
                     continue
@@ -532,6 +735,8 @@ class WorkspaceSearcher:
             hit = fts_by_id.get(cid) or vector_hits[cid]
             in_fts = cid in fts_rank
             vscore = vector_scores.get(cid)
+            if not subject_established(hit):
+                continue
             if vscore is None and not _is_lexical_match(query_terms, hit):
                 continue
 
@@ -568,7 +773,7 @@ class WorkspaceSearcher:
             names = [name for name in names if len(name.split()) > 1]
             top_score = semantic_candidates[0][1]
             second = vector_results[1][1] if len(vector_results) > 1 else 0.0
-            for hit, score in semantic_candidates[:5]:
+            for hit, score in semantic_candidates[:8]:
                 source = " ".join(
                     word
                     for word in _TOKEN_RE.findall(
@@ -587,7 +792,11 @@ class WorkspaceSearcher:
                     and coverage >= 0.35
                 )
                 anchored = score >= 0.40 and coverage >= 0.50
-                if strong or separated or anchored:
+                # A small contextual pool helps the model disambiguate a
+                # compositional paraphrase when the top static embedding is
+                # misleading. These remain candidate-only, never extractive proof.
+                secondary = top_score >= 0.50 and score >= 0.36 and coverage >= 0.37
+                if strong or separated or anchored or secondary:
                     scored.append(
                         replace(
                             hit,
@@ -599,6 +808,11 @@ class WorkspaceSearcher:
                                 "semantic_score": round(score, 6),
                                 "semantic_concept_affinity": round(coverage, 6),
                                 "semantic_rescue": True,
+                                **(
+                                    {"subject_unconfirmed": True}
+                                    if not subject_established(hit)
+                                    else {}
+                                ),
                             },
                         )
                     )

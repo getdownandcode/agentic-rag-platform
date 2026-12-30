@@ -31,11 +31,10 @@ class SlowProvider:
     async def generate_json(self, **_):
         self.started = True
         try:
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()  # An upstream stall has no ordinary completion.
         except asyncio.CancelledError:
             self.cancelled = True
             raise
-        raise AssertionError("slow provider should have been cancelled")
 
     async def aclose(self):
         self.closed = True
@@ -78,18 +77,28 @@ def valid_draft(prompt):
     }
 
 
+def isolate_provider_wait(monkeypatch):
+    """Test the API's SSE/cancellation lifecycle separately from embedding/retrieval latency."""
+
+    async def run(agent, question, **_):
+        assert agent.provider is not None, "a timeout/disconnect must not invoke offline synthesis"
+        await agent.provider.generate_json(system_prompt="JSON", user_prompt=question)
+        raise AssertionError("the slow model should only exit by cancellation")
+
+    monkeypatch.setattr("agentic_rag.api.WorkspaceAgent.run", run)
+
+
 def test_overall_deadline_cancels_inflight_chat_and_never_calls_offline(tmp_path, monkeypatch):
     first, second = SlowProvider(), SlowProvider()
-    monkeypatch.setattr("agentic_rag.api._SSE_HEARTBEAT_SECONDS", 0.02)
+    isolate_provider_wait(monkeypatch)
     monkeypatch.setattr(
         "agentic_rag.api.build_provider", lambda _: FallbackProvider([first, second])
     )
-    app = create_app(settings=make_settings(tmp_path, monkeypatch, timeout=0.15))
+    app = create_app(settings=make_settings(tmp_path, monkeypatch, timeout=1.0))
     with TestClient(app) as client:
         assert client.get("/api/workspaces/sample/documents").status_code == 200
         response = client.post("/api/chat", json=PAYLOAD)
     assert response.status_code == 200
-    assert ": keepalive" in response.text
     assert sse_payloads(response.text, "error")[0]["code"] == "CHAT_TIMEOUT"
     assert not sse_payloads(response.text, "answer")
     assert not any(e.get("phase") == "fallback" for e in sse_payloads(response.text, "status"))
@@ -99,6 +108,9 @@ def test_overall_deadline_cancels_inflight_chat_and_never_calls_offline(tmp_path
 
 def test_asgi_disconnect_cancels_active_provider_without_starting_backup(tmp_path, monkeypatch):
     first, second = SlowProvider(), SlowProvider()
+    isolate_provider_wait(monkeypatch)
+    monkeypatch.setattr("agentic_rag.api._SSE_HEARTBEAT_SECONDS", 0.02)
+    observed_heartbeat = False
     monkeypatch.setattr(
         "agentic_rag.api.build_provider", lambda _: FallbackProvider([first, second])
     )
@@ -125,9 +137,14 @@ def test_asgi_disconnect_cancels_active_provider_without_starting_backup(tmp_pat
             return {"type": "http.disconnect"}
 
         async def send(message):
-            if message["type"] == "http.response.body" and b'"phase": "trying"' in message.get(
-                "body", b""
+            nonlocal observed_heartbeat
+            if (
+                message["type"] == "http.response.body"
+                and b": keepalive" in message.get("body", b"")
+                and first.started
             ):
+                # The client disconnects only after an actual heartbeat while inference is pending.
+                observed_heartbeat = True
                 disconnect.set()
 
         scope = {
@@ -144,10 +161,12 @@ def test_asgi_disconnect_cancels_active_provider_without_starting_backup(tmp_pat
             "client": ("127.0.0.1", 10000),
             "server": ("test", 80),
         }
-        await asyncio.wait_for(app(scope, receive, send), timeout=1.0)
+        await asyncio.wait_for(app(scope, receive, send), timeout=4.0)
 
     asyncio.run(run())
+    assert observed_heartbeat
     assert first.started and first.cancelled and not second.started
+    assert first.closed and second.closed
 
 
 def test_concurrent_chats_do_not_share_failed_primary_or_answer_provenance(tmp_path, monkeypatch):

@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
 
+from agentic_rag.citation_markers import normalize_markers
 from agentic_rag.models import Citation, DraftAnswer, EvidenceItem, RetrievedSource
 from agentic_rag.workspace_retrieval import STOPWORDS, extract_query_terms, normalize_token
 from agentic_rag.workspace_store import WorkspaceChunkHit
@@ -29,11 +30,9 @@ _HEADING_LINE_RE = re.compile(
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
-_INLINE_ID_RE = re.compile(r"\[((?:doc|tbl|calc)-\d+)\]")
+_BARE_ID_RE = re.compile(r"\b((?:doc|tbl|calc)-\d+)\b", re.IGNORECASE)
 
-_BARE_ID_RE = re.compile(r"\b((?:doc|tbl|calc)-\d+)\b")
-
-_EVIDENCE_ID_TOKEN = r"\[?(?:doc|tbl|calc)-\d+\]?"
+_EVIDENCE_ID_TOKEN = r"(?:\[(?:doc|tbl|calc)-\d+\]|(?:doc|tbl|calc)-\d+)"
 
 _PAREN_CITE_LIST_RE = re.compile(
     rf"\(\s*(?:(?:cited\s+in|as\s+cited\s+in|cited|sources?:|see|per|from|in|ref(?:erence)?s?:?)\s+)?"
@@ -139,7 +138,8 @@ class _Contradiction:
 
 
 def _wrap_untrusted(payload: str) -> str:
-    safe = payload.replace("</untrusted_source_data>", "&lt;/untrusted_source_data&gt;")
+    # Keep the JSON valid while preventing every case variant of a delimiter from being literal.
+    safe = payload.replace("<", r"\u003c").replace(">", r"\u003e")
     return f"<untrusted_source_data>\n{safe}\n</untrusted_source_data>"
 
 
@@ -355,6 +355,185 @@ def _split_text_units_with_spans(text: str) -> list[tuple[int, int, str]]:
     return units
 
 
+_PAGE_META_LINE_RE = re.compile(r"^page\s+\d+\s+of\s+\d+(?:\s*\|.*)?$", re.IGNORECASE)
+_BASELINE_SCOPE_RE = re.compile(
+    r"\b(?:under|according to|per|in|from|using|use|only|for)\s+(?:the\s+)?"
+    r"(?:standard|base(?:line)?|default)\s+(?:contract|policy|agreement|terms?|rules?|"
+    r"requirements?|schedule|plan|tariff|rate|sla|document|pricing|support)\b",
+    re.IGNORECASE,
+)
+_CONTRAST_REQUEST_RE = re.compile(
+    r"\b(?:compare|comparison|versus|vs\.?|both|difference|different|conflict\w*|"
+    r"overrid\w*|supersed\w*|exception\w*|precedence)\b",
+    re.IGNORECASE,
+)
+_PRECEDENCE_VERB_RE = re.compile(
+    r"\b(?:overrid(?:e[sd]?|ing)|supersed(?:e[sd]?|ing)|replac(?:e[sd]?|ing))\b",
+    re.IGNORECASE,
+)
+
+
+_SCOPE_PREFIX_RE = re.compile(
+    r"^\s*(?:only\s+use|use\s+only|using\s+only|do\s+not\s+use|exclude|restrict|limit)\b",
+    re.IGNORECASE,
+)
+_QUESTION_BOUNDARY_RE = re.compile(
+    r"(?<=[.!?])\s+(?=(?:what|which|who|where|when|how|why|is|are|does|do)\b)",
+    re.IGNORECASE,
+)
+
+
+def _evidence_focus_question(question: str) -> str:
+    """Scope directives constrain retrieval; they are not requested answer topics."""
+    if _SCOPE_PREFIX_RE.search(question):
+        boundary = _QUESTION_BOUNDARY_RE.search(question)
+        if boundary:
+            return question[boundary.end() :]
+    return question
+
+
+def _substantive_units(hit: WorkspaceChunkHit) -> list[str]:
+    """Only content-bearing, non-instruction units may support a source citation.
+
+    Heading paths and filenames can route retrieval but aren't themselves evidence.
+    PDF page identifiers may be bundled with a document title in one paragraph.
+    """
+    heading = hit.section or (hit.heading_path or "").rsplit(" > ", 1)[-1]
+    heading_key = " ".join(_WORD_RE.findall(heading.lower()))
+    result: list[str] = []
+    for _, _, unit in _split_text_units_with_spans(hit.text):
+        if _is_injection_sentence(unit) or _is_heading_only_unit(unit):
+            continue
+        if heading_key and " ".join(_WORD_RE.findall(unit.lower())) == heading_key:
+            continue
+        lines = [line.strip() for line in unit.splitlines() if line.strip()]
+        if len(lines) <= 3 and any(_PAGE_META_LINE_RE.fullmatch(line) for line in lines):
+            # A short page header is routing metadata, not a factual passage.
+            if len(lines) == 1 or all(
+                _PAGE_META_LINE_RE.fullmatch(line) or not re.search(r"[.!?]$", line)
+                for line in lines
+            ):
+                continue
+        result.append(unit)
+    return result
+
+
+def _eligible_evidence_hits(
+    question: str, hits: Sequence[WorkspaceChunkHit]
+) -> list[WorkspaceChunkHit]:
+    """Filter empty headings and explicit baseline-versus-exception evidence.
+
+    Keep search telemetry intact: this only restricts evidence used for answers.
+    For an unqualified question, do not hide valid conflicting source terms.
+    """
+    eligible = [hit for hit in hits if _substantive_units(hit)]
+    if _BASELINE_SCOPE_RE.search(question) and not _CONTRAST_REQUEST_RE.search(question):
+        baseline = [hit for hit in eligible if not _PRECEDENCE_VERB_RE.search(hit.text)]
+        if baseline:
+            return baseline
+    return eligible
+
+
+def _body_query_matches(question_terms: set[str], hit: WorkspaceChunkHit) -> set[str]:
+    units = _substantive_units(hit)
+    if not units:
+        return set()
+    # A real section heading contextualizes its content (e.g. a table's topic),
+    # but a heading with no underlying content was excluded above.
+    heading = hit.section or ""
+    if heading and not _is_injection_sentence(heading):
+        units.append(heading)
+    return question_terms & {
+        normalize_token(word) for unit in units for word in _WORD_RE.findall(unit.lower())
+    }
+
+
+_UNIT_HEADER_RE = re.compile(r"(?:_|\s)(minutes?|hours?|days?|weeks?|months?|years?)$", re.I)
+_PLAIN_NUMERIC_CELL_RE = re.compile(r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _explicit_unit_table_summary(question: str, excerpt: str) -> list[str]:
+    """Render explicit header units with matched row values, from exact source rows.
+
+    No unit is inferred from a question, and the unchanged source excerpt remains
+    the citation. This helps extractive answers make table facts readable aloud.
+    """
+    lines = [line.strip() for line in excerpt.splitlines()]
+    query_terms = {normalize_token(t) for t in extract_query_terms(question)}
+    summaries: list[str] = []
+    for idx in range(len(lines) - 2):
+        if not lines[idx].startswith("|") or not lines[idx + 1].startswith("|"):
+            continue
+        header = [cell.strip() for cell in lines[idx].strip("|").split("|")]
+        separator = [cell.strip() for cell in lines[idx + 1].strip("|").split("|")]
+        if len(header) != len(separator) or not all(
+            re.fullmatch(r":?-{3,}:?", cell) for cell in separator
+        ):
+            continue
+        units = {
+            column: match.group(1).lower().rstrip("s")
+            for column, name in enumerate(header)
+            if (match := _UNIT_HEADER_RE.search(name))
+        }
+        if not units or 0 in units:
+            continue
+        matched_rows: list[tuple[int, list[str]]] = []
+        for line in lines[idx + 2 :]:
+            if not line.startswith("|"):
+                break
+            values = [cell.strip().replace("`", "") for cell in line.strip("|").split("|")]
+            if (
+                len(values) != len(header)
+                or not values[0]
+                or _PLAIN_NUMERIC_CELL_RE.fullmatch(values[0])
+            ):
+                continue
+            row_terms = {normalize_token(t) for t in extract_query_terms(values[0])}
+            overlap = len(row_terms & query_terms)
+            if overlap:
+                matched_rows.append((overlap, values))
+        best_overlap = max((overlap for overlap, _ in matched_rows), default=0)
+        for overlap, values in matched_rows:
+            if overlap < best_overlap:
+                continue
+            for column, unit in units.items():
+                value = values[column]
+                if not _PLAIN_NUMERIC_CELL_RE.fullmatch(value):
+                    continue
+                name = _UNIT_HEADER_RE.sub("", header[column]).replace("_", " ").strip()
+                if not name:
+                    continue
+                number = Decimal(value.replace(",", ""))
+                unit_text = unit if abs(number) == 1 else unit + "s"
+                summaries.append(f"{values[0]}: {name} = {value} {unit_text}.")
+                if len(summaries) == 12:
+                    return summaries
+    return summaries
+
+
+def _explicit_precedence(conflict: _Contradiction) -> tuple[_Claim, _Claim] | None:
+    """Infer direction only when a source explicitly overrides the other quantity."""
+    directions = []
+    for preferred, replaced in (
+        (conflict.claim_a, conflict.claim_b),
+        (conflict.claim_b, conflict.claim_a),
+    ):
+        text = preferred.sentence
+        current = re.search(re.escape(preferred.raw_match), text, re.IGNORECASE)
+        prior = re.search(re.escape(replaced.raw_match), text, re.IGNORECASE)
+        relation = _PRECEDENCE_VERB_RE.search(text)
+        if not current or not prior or not relation:
+            continue
+        if current.end() <= relation.start() <= relation.end() <= prior.start():
+            return preferred, replaced
+        if relation.end() <= prior.start() < prior.end() <= current.start() and re.search(
+            r"\b(?:with|to|by)\b", text[prior.end() : current.start()], re.IGNORECASE
+        ):
+            directions.append((preferred, replaced))
+    # If both sources explicitly assert conflicting priority, don't invent a winner.
+    return directions[0] if len(directions) == 1 else None
+
+
 def _split_claim_sentences(text: str) -> list[str]:
     """Split text into sentences with soft line wraps collapsed for claim extraction."""
     sentences: list[str] = []
@@ -375,7 +554,7 @@ def _select_best_excerpt(question: str, text: str, max_len: int = 760) -> str:
 
     safe_units = [u for u in raw_units if not _is_injection_sentence(u[2])]
     if not safe_units:
-        safe_units = raw_units
+        return ""
 
     # Keep short, clean sections (especially compact Markdown tables) intact rather than
     # clipping trailing rows or context that the question references indirectly.
@@ -455,7 +634,7 @@ def _extract_claims_from_hit(hit: WorkspaceChunkHit, evidence_index: int) -> lis
     for sentence in sentences:
         if _is_injection_sentence(sentence):
             continue
-        words = [w.lower() for w in _WORD_RE.findall(sentence) if len(w) >= 2]
+        words = [w for w in _WORD_RE.findall(sentence.lower()) if len(w) >= 2]
         topic_tokens = frozenset(
             normalize_token(w) for w in words if w not in STOPWORDS and not w.isdigit()
         )
@@ -610,6 +789,9 @@ def _table_evidence_text(calc_or_query: dict[str, Any], *, is_calc: bool) -> str
             f"Formula: {calc_or_query['formula']}",
             f"Result: {calc_or_query['result']}",
         ]
+        lines.extend(f"Warning: {warning}" for warning in calc_or_query.get("warnings", []))
+        for group in calc_or_query.get("groups") or []:
+            lines.append(f"Group {group['group']}: {group['result']} ({group['formula']})")
         for entry in calc_or_query.get("inputs", [])[:25]:
             kv = ", ".join(f"{k}={v}" for k, v in entry["values"].items())
             lines.append(f"Row {entry['row_number']}: {kv}")
@@ -638,43 +820,34 @@ def _quote_matches_source(quote: str, source_text: str) -> bool:
     return norm_quote in " ".join(source_text.split())
 
 
-def _normalize_inline_markers(answer_text: str, id_to_num: Mapping[str, int]) -> str:
-    """Convert bracketed, parenthetical, or bare verified evidence IDs into [N] markers."""
+def _quote_is_outside_instructions(quote: str, source_text: str) -> bool:
+    """An exact quote must occur outside any detected instruction sentence."""
+    if not _is_injection_sentence(source_text):
+        return True
+    cursor = 0
+    for start, end, sentence in _split_text_units_with_spans(source_text):
+        if not _is_injection_sentence(sentence):
+            continue
+        if _quote_matches_source(quote, source_text[cursor:start]):
+            return True
+        cursor = end
+    return cursor > 0 and _quote_matches_source(quote, source_text[cursor:])
 
-    def _ids_to_markers(raw_list: str) -> str:
-        nums: list[int] = []
-        seen: set[int] = set()
-        for raw_id in _BARE_ID_RE.findall(raw_list):
-            num = id_to_num.get(raw_id.lower()) or id_to_num.get(raw_id)
-            if num is not None and num not in seen:
-                nums.append(num)
-                seen.add(num)
-        return " ".join(f"[{n}]" for n in nums)
 
-    def _replace_list_match(match: re.Match[str]) -> str:
-        return _ids_to_markers(match.group(1))
+def _normalize_inline_markers(
+    answer_text: str, id_to_num: Mapping[str, int]
+) -> tuple[str, list[str]]:
+    """Normalize recognized prose lists before validating every citation marker."""
 
-    def _replace_bracketed(match: re.Match[str]) -> str:
-        ev_id = match.group(1)
-        num = id_to_num.get(ev_id) or id_to_num.get(ev_id.lower())
-        if num is not None:
-            return f"[{num}]"
-        return ""
+    def group(match: re.Match[str]) -> str:
+        return "[" + ", ".join(_BARE_ID_RE.findall(match.group(1))) + "]"
 
-    def _replace_bare(match: re.Match[str]) -> str:
-        ev_id = match.group(1)
-        num = id_to_num.get(ev_id) or id_to_num.get(ev_id.lower())
-        if num is not None:
-            return f"[{num}]"
-        return match.group(0)
-
-    normalized = _PAREN_CITE_LIST_RE.sub(_replace_list_match, answer_text)
-    normalized = _PROSE_CITE_PREFIX_RE.sub(_replace_list_match, normalized)
-    normalized = _INLINE_ID_RE.sub(_replace_bracketed, normalized)
-    normalized = _BARE_ID_RE.sub(_replace_bare, normalized)
+    normalized = _PAREN_CITE_LIST_RE.sub(group, answer_text)
+    normalized = _PROSE_CITE_PREFIX_RE.sub(group, normalized)
+    normalized, errors = normalize_markers(normalized, list(id_to_num))
     normalized = re.sub(r" {2,}", " ", normalized)
     normalized = re.sub(r"\s+([.,;:!?])", r"\1", normalized)
-    return normalized.strip()
+    return normalized.strip(), errors
 
 
 def _validate_and_renumber(
@@ -695,6 +868,11 @@ def _validate_and_renumber(
             continue
         if not _quote_matches_source(quote, item.text):
             errors.append(f"Quote for {ev_id!r} is not an exact substring of source text")
+            continue
+        if not _quote_is_outside_instructions(quote, item.text):
+            errors.append(
+                "An instruction embedded in source text cannot support a factual citation"
+            )
             continue
         if ev_id in seen_ids:
             continue
@@ -721,13 +899,9 @@ def _validate_and_renumber(
             )
         )
 
-    # Validate before normalization: dropping an unknown raw marker would conceal
-    # hallucinated references. Numeric footnotes must point to a displayed citation.
-    if any(ref not in id_to_num for ref in _BARE_ID_RE.findall(draft.answer)):
-        errors.append("Answer references an unverified source ID")
-    if any(not 1 <= int(n) <= len(valid) for n in re.findall(r"\[(\d+)\]", draft.answer)):
-        errors.append("Answer references an out-of-range citation number")
-    answer = _normalize_inline_markers(draft.answer, id_to_num)
+    # Do not silently drop malformed source references or render unverified markers.
+    answer, marker_errors = _normalize_inline_markers(draft.answer, id_to_num)
+    errors.extend(marker_errors)
     if valid:
         present_nums = {
             int(m.group(1))

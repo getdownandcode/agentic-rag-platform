@@ -7,6 +7,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+DocumentIdentifier = Annotated[str, Field(min_length=1, max_length=128)]
+
 CitationKind = Literal["document", "financial", "calculation", "table"]
 ToolStatus = Literal["ok", "error", "empty", "skipped"]
 PlannerAction = Literal[
@@ -25,7 +27,7 @@ class PreviousQuestionContext(BaseModel):
 
     question: str = Field(min_length=1, max_length=1000)
     workspace_id: str = Field(min_length=1, max_length=64)
-    document_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=200)
+    document_ids: list[DocumentIdentifier] = Field(max_length=200)
 
 
 class ChatRequest(BaseModel):
@@ -37,7 +39,7 @@ class ChatRequest(BaseModel):
     company: str | None = Field(default=None, min_length=1, max_length=200)
     year: int | None = Field(default=None, ge=1900, le=2100)
     workspace_id: str | None = Field(default=None, min_length=1, max_length=64)
-    document_ids: list[str] | None = None
+    document_ids: list[DocumentIdentifier] | None = Field(default=None, max_length=200)
     previous_context: PreviousQuestionContext | None = None
 
     def scoped_previous_question(self, workspace_id: str | None) -> str | None:

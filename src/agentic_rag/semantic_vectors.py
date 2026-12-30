@@ -98,7 +98,9 @@ def similarities(query: bytes) -> Callable[[bytes], float]:
     return score
 
 
-def topic_matcher(query_terms: Sequence[str]) -> Callable[[Sequence[str]], bool]:
+def topic_matcher(
+    query_terms: Sequence[str], *, minimum_coverage: float = 0.5
+) -> Callable[[Sequence[str]], bool]:
     """Check that one incidental word did not dominate the pooled query vector.
 
     Compare query concepts to the strongest passage word, using the same learned
@@ -106,7 +108,7 @@ def topic_matcher(query_terms: Sequence[str]) -> Callable[[Sequence[str]], bool]
     """
     encode_word = lru_cache(maxsize=512)(encoder().encode)
     query = [similarities(encode_word(word)) for word in query_terms[:24]]
-    needed = max(1, math.ceil(len(query) / 2))
+    needed = max(1, math.ceil(len(query) * minimum_coverage))
 
     def supported(passage_terms: Sequence[str]) -> bool:
         vectors = [encode_word(word) for word in passage_terms[:256]]

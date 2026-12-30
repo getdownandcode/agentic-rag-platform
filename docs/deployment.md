@@ -43,7 +43,7 @@ For a private corpus, restrict ingress with your identity provider, use HTTPS, a
 
 ## Release plus EvalGate
 
-Every pushed main revision and PR runs the pinned public EvalGate full 15-case benchmark against **that checkout's real local RAG API**, without provider calls. CI uploads the JSON report and blocks any new failed case or required gate compared with the reviewed 14/15 offline baseline. The existing failed case remains a failed case; this is a no-new-regression rule, not a claim of 15/15. PRs never deploy to production or test the stale public alias.
+Every pushed main revision and PR runs both the canonical 15-case suite and the separately versioned 30-case HarborDesk v2 suite against **that checkout's real local RAG API**, using the exact pinned EvalGate revision and without provider calls. The `evalgate-offline` job fails if either suite fails its required gates; both suites require every labeled case to pass. The two JSON reports are uploaded separately even on failure. The older `scripts/check_evalgate_regression.py` comparator remains available for explicitly comparing historic 15-case reports, but CI no longer accepts any baseline exception. PRs never deploy to production or test the stale public alias. Offline checks evaluate retrieval, tools, and grounded synthesis; the separate live smoke verifies actual model responses after deployment.
 
 For a local production release, first commit the reviewed changes and push main, then run:
 

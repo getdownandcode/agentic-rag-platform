@@ -36,6 +36,7 @@ name = "agentic-rag-platform"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "pydantic-settings" },
@@ -68,6 +69,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "docling", marker = "extra == 'ingest'", specifier = ">=2.40,<3" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "fastembed", marker = "extra == 'retrieval'", specifier = ">=0.6,<1" },

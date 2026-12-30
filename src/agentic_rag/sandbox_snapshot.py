@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
 from agentic_rag.config import Settings
@@ -234,6 +234,10 @@ class HostedSandboxMiddleware:
             nonlocal replaced
             if replaced:
                 return
+            if message["type"] == "http.response.start" and scope["path"] != "/api/config":
+                # Hosted workspace lists, document metadata and chat streams can all
+                # contain session-scoped information, even if the route is not a file.
+                MutableHeaders(scope=message)["Cache-Control"] = "private, no-store"
             if (
                 message["type"] == "http.response.start"
                 and message["status"] < 300
@@ -245,7 +249,9 @@ class HostedSandboxMiddleware:
                 except HTTPException as exc:
                     replaced = True
                     await JSONResponse(
-                        {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+                        {"detail": exc.detail},
+                        status_code=exc.status_code,
+                        headers={**(exc.headers or {}), "Cache-Control": "private, no-store"},
                     )(scope, receive, send)
                     return
             await send(message)

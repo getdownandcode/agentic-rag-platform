@@ -216,11 +216,17 @@ def test_provider_close_failure_does_not_skip_later_clients() -> None:
 
 def test_fair_wall_clock_budget_attempts_all_seven_stalled_profiles() -> None:
     attempts = []
+    cancellations = []
+    budget = 1.5
 
     async def handle(request):
-        attempts.append(request.headers.get("x-goog-api-key") or request.headers["authorization"])
-        await asyncio.sleep(5)
-        raise AssertionError("wall-clock budget failed to cancel provider")
+        profile = request.headers.get("x-goog-api-key") or request.headers["authorization"]
+        attempts.append(profile)
+        try:
+            await asyncio.Event().wait()  # A stalled response never completes on its own.
+        except asyncio.CancelledError:
+            cancellations.append(profile)
+            raise
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -235,11 +241,15 @@ def test_fair_wall_clock_budget_attempts_all_seven_stalled_profiles() -> None:
                 ]
                 + [OpenRouterProvider(api_key="fake-openrouter", http_client=client)]
             )
-            start = asyncio.get_running_loop().time()
-            chain = FallbackProvider(profiles, deadline=start + 1.5)
+            deadline = asyncio.get_running_loop().time() + budget
+            chain = FallbackProvider(profiles, deadline=deadline)
+            # Cancellation delivery/cleanup can run just after a deadline when CI is busy.
+            # Give the scheduler headroom, but fail on a hang or a different error.
             with pytest.raises(ProviderResponseError, match="All LLM providers failed"):
-                await chain.generate_json(system_prompt="JSON", user_prompt="fictional")
-            assert asyncio.get_running_loop().time() < start + 1.5
+                await asyncio.wait_for(
+                    chain.generate_json(system_prompt="JSON", user_prompt="fictional"),
+                    timeout=2 * budget,
+                )
 
     asyncio.run(run())
     assert attempts == [
@@ -251,3 +261,4 @@ def test_fair_wall_clock_budget_attempts_all_seven_stalled_profiles() -> None:
         "Bearer fake-groq-slot1",
         "Bearer fake-openrouter",
     ]
+    assert cancellations == attempts

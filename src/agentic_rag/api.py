@@ -13,15 +13,31 @@ import threading
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
+from anyio import CancelScope
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from agentic_rag.agent import FinancialAgent, Searcher, load_searcher
+from agentic_rag.api_policy import (
+    CreateWorkspaceRequest,
+    DocumentPreviewRequest,
+    is_hosted_demo,
+    is_sandbox_mode,
+    parse_upload_metadata,
+    parse_workspace_id,
+    require_uploads_enabled,
+    require_writable_workspace,
+)
 from agentic_rag.config import Settings, get_settings
+from agentic_rag.document_views import (
+    build_document_preview,
+    public_document,
+    reconstruct_markdown_from_chunks,
+)
 from agentic_rag.finance import FinancialRepository, build_financial_repository
 from agentic_rag.history import record_turn
 from agentic_rag.indexer import QdrantWorkspaceIndex, WorkspaceIndexer
@@ -33,7 +49,7 @@ from agentic_rag.models import (
     ProviderStatusEvent,
     StatusEvent,
 )
-from agentic_rag.parsers import UnsupportedFormatError
+from agentic_rag.parsers import SUPPORTED_FORMATS, UnsupportedFormatError
 from agentic_rag.providers import (
     ChatDeadlineExceeded,
     FallbackProvider,
@@ -69,7 +85,7 @@ from agentic_rag.semantic_vectors import MODEL as BUNDLED_EMBEDDING_MODEL
 from agentic_rag.table_tools import WorkspaceTableEngine
 from agentic_rag.workspace_agent import WorkspaceAgent, WorkspaceInputError
 from agentic_rag.workspace_retrieval import WorkspaceSearcher
-from agentic_rag.workspace_store import WorkspaceStore, validate_workspace_id
+from agentic_rag.workspace_store import WorkspaceStore
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +97,7 @@ _CHAT_TIMEOUT_MESSAGE = (
     "The chat reached its time limit before a verified answer was ready. Please retry."
 )
 
-_ACCEPTED_FORMATS = [".pdf", ".docx", ".md", ".markdown", ".txt", ".csv"]
-_PREVIEW_TABLE_WINDOW = 60
-_PREVIEW_MAX_BLOCKS = 80
+_ACCEPTED_FORMATS = tuple(SUPPORTED_FORMATS)
 
 _ALLOWED_DEMO_MEDIA_TYPES: dict[str, str] = {
     ".csv": "text/csv; charset=utf-8",
@@ -91,302 +105,10 @@ _ALLOWED_DEMO_MEDIA_TYPES: dict[str, str] = {
 }
 
 
-class CreateWorkspaceRequest(BaseModel):
-    """Request body accepted by POST /api/workspaces."""
-
-    name: str = Field(..., min_length=1, max_length=120)
-
-
-class DocumentPreviewRequest(BaseModel):
-    """Private excerpt and heading selectors travel in a body, never a URL."""
-
-    page: int | None = Field(default=None, ge=1)
-    section: str | None = Field(default=None, max_length=300)
-    row: int | None = Field(default=None, ge=1)
-    row_end: int | None = Field(default=None, ge=1)
-    excerpt: str | None = Field(default=None, max_length=1000)
-    chunk_id: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
-
-
 def format_sse_event(event: str, payload: BaseModel | dict[str, Any]) -> str:
     """Serialize a named SSE event frame with JSON data."""
     data = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-def _public_doc(doc: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of a document dict without internal filesystem paths."""
-    cleaned = dict(doc)
-    cleaned.pop("storage_path", None)
-    return cleaned
-
-
-def _parse_workspace_id(raw_workspace_id: str) -> str:
-    try:
-        return validate_workspace_id(raw_workspace_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-def _is_sandbox_mode(cfg: Settings) -> bool:
-    return (
-        not cfg.effective_uploads_enabled
-        and cfg.effective_sandbox_mode
-        and cfg.sandbox_storage_available
-    )
-
-
-def _require_uploads_enabled(cfg: Settings) -> None:
-    if not cfg.effective_uploads_enabled:
-        raise HTTPException(
-            status_code=403,
-            detail="Document uploads and workspace mutations are disabled in read-only demo mode.",
-        )
-
-
-def _is_hosted_demo(cfg: Settings) -> bool:
-    return not cfg.effective_uploads_enabled or os.environ.get("VERCEL") == "1"
-
-
-def _require_writable_workspace(cfg: Settings, workspace_id: str) -> None:
-    if _is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
-        raise HTTPException(status_code=403, detail="Sample workspace is read-only.")
-
-
-def _reconstruct_markdown_from_chunks(filename: str, chunks: list[dict[str, Any]]) -> str:
-    lines = [f"# {filename}", ""]
-    for chunk in chunks:
-        heading = chunk.get("heading_path") or chunk.get("section")
-        if heading:
-            lines.append(f"## {heading}")
-            lines.append("")
-        lines.append(str(chunk.get("text") or "").strip())
-        url = (chunk.get("metadata") or {}).get("source_url")
-        if url:
-            lines.append("")
-            lines.append(f"Source: {url}")
-        lines.append("")
-    return "\n".join(lines).strip() + "\n"
-
-
-def _build_document_preview(
-    *,
-    store: WorkspaceStore,
-    workspace_id: str,
-    doc: dict[str, Any],
-    page: int | None = None,
-    section: str | None = None,
-    row: int | None = None,
-    row_end: int | None = None,
-    excerpt: str | None = None,
-    chunk_id: str | None = None,
-) -> dict[str, Any]:
-    pub = _public_doc(doc)
-    doc_id = doc["id"]
-    doc_format = doc["format"]
-    base_content_url = f"/api/workspaces/{workspace_id}/documents/{doc_id}/content"
-    # Only internal legacy sample records may reference external source assets.
-    # Uploaded originals always retain their workspace-scoped citation links.
-    stored_original = bool(doc.get("storage_path"))
-    doc_source_url = None if stored_original else (doc.get("metadata") or {}).get("source_url")
-
-    chunks = store.list_document_chunks(workspace_id, doc_id)
-    if chunk_id is not None:
-        located = next((chunk for chunk in chunks if chunk["id"] == chunk_id), None)
-        if located is None:
-            raise HTTPException(404, "Citation location not found.")
-        if doc_format == "csv":
-            row, row_end = located["row_start"], located["row_end"]
-
-    schema = store.get_table_schema(workspace_id, doc_id) if doc_format == "csv" else None
-    if schema is not None:
-        columns: list[str] = schema["columns"]
-        effective_row_end = (
-            row_end if (row is not None and row_end is not None and row_end >= row) else row
-        )
-        if row is not None:
-            range_end = effective_row_end if effective_row_end is not None else row
-            range_center = (row + range_end) // 2
-            win_start = max(2, range_center - (_PREVIEW_TABLE_WINDOW // 2 - 1))
-            win_end = win_start + _PREVIEW_TABLE_WINDOW - 1
-            rows = store.get_table_rows(
-                workspace_id,
-                doc_id,
-                row_start=win_start,
-                row_end=win_end,
-                limit=_PREVIEW_TABLE_WINDOW,
-            )
-            if not rows:
-                rows = store.get_table_rows(workspace_id, doc_id, limit=_PREVIEW_TABLE_WINDOW)
-        else:
-            rows = store.get_table_rows(workspace_id, doc_id, limit=_PREVIEW_TABLE_WINDOW)
-
-        matched_start: int | None = None
-        matched_end: int | None = None
-        matched_chunk_url: str | None = None
-        excerpt_norm = (excerpt or "").strip().lower()
-        for chunk in chunks:
-            r_start = chunk.get("row_start")
-            r_end = chunk.get("row_end")
-            if row is not None and r_start is not None and r_end is not None:
-                if r_start <= row <= r_end:
-                    matched_start, matched_end = r_start, r_end
-                    matched_chunk_url = (
-                        None if stored_original else (chunk.get("metadata") or {}).get("source_url")
-                    )
-                    break
-            if excerpt_norm and excerpt_norm in chunk["text"].lower():
-                if r_start is not None and r_end is not None:
-                    matched_start, matched_end = r_start, r_end
-                matched_chunk_url = (
-                    None if stored_original else (chunk.get("metadata") or {}).get("source_url")
-                )
-                break
-
-        highlight_start = row if row is not None else matched_start
-        highlight_end = effective_row_end if row is not None else matched_end
-        table_rows = []
-        for entry in rows:
-            rn = entry["row_number"]
-            data = entry["data"]
-            is_hl = bool(
-                highlight_start is not None
-                and highlight_end is not None
-                and highlight_start <= rn <= highlight_end
-            )
-            table_rows.append(
-                {
-                    "row_number": rn,
-                    "values": [data.get(col, "") for col in columns],
-                    "data": data,
-                    "highlighted": is_hl,
-                }
-            )
-
-        if row is not None and effective_row_end is not None:
-            location_label = (
-                f"Rows {row}-{effective_row_end}" if effective_row_end > row else f"Row {row}"
-            )
-        elif matched_start is not None and matched_end is not None:
-            location_label = (
-                f"Row {matched_start}"
-                if matched_start == matched_end
-                else f"Rows {matched_start}-{matched_end}"
-            )
-        else:
-            location_label = f"{schema['row_count']} rows"
-
-        content_url = matched_chunk_url or doc_source_url or base_content_url
-        return {
-            "document": pub,
-            "location_label": location_label,
-            "format": doc_format,
-            "page": None,
-            "section": None,
-            "row_start": highlight_start,
-            "row_end": highlight_end,
-            "highlight_excerpt": excerpt,
-            "blocks": [],
-            "table": {
-                "columns": columns,
-                "numeric_columns": schema["numeric_columns"],
-                "total_rows": schema["row_count"],
-                "rows": table_rows,
-            },
-            "content_url": content_url,
-        }
-
-    excerpt_norm = (excerpt or "").strip().lower()
-    section_norm = (section or "").strip().lower()
-    matched_indices: list[int] = []
-    for idx, chunk in enumerate(chunks):
-        sec_val = (chunk.get("section") or "").lower()
-        hp_val = (chunk.get("heading_path") or "").lower()
-        is_match = (
-            chunk["id"] == chunk_id
-            if chunk_id is not None
-            else bool(
-                (page is not None and chunk.get("page") == page)
-                or (section_norm and (section_norm == sec_val or section_norm in hp_val))
-                or (excerpt_norm and excerpt_norm in chunk["text"].lower())
-            )
-        )
-        if is_match:
-            matched_indices.append(idx)
-
-    if len(chunks) > _PREVIEW_MAX_BLOCKS:
-        anchor = matched_indices[0] if matched_indices else 0
-        start_idx = max(0, anchor - (_PREVIEW_MAX_BLOCKS // 2))
-        end_idx = min(len(chunks), start_idx + _PREVIEW_MAX_BLOCKS)
-        start_idx = max(0, end_idx - _PREVIEW_MAX_BLOCKS)
-    else:
-        start_idx = 0
-        end_idx = len(chunks)
-
-    matched_set = set(matched_indices)
-    first_match = chunks[matched_indices[0]] if matched_indices else None
-    blocks = []
-    for idx in range(start_idx, end_idx):
-        chunk = chunks[idx]
-        meta = chunk.get("metadata") or {}
-        blocks.append(
-            {
-                "id": chunk["id"],
-                "text": chunk["text"],
-                "page": chunk.get("page"),
-                "section": chunk.get("section"),
-                "heading": chunk.get("heading_path") or chunk.get("section"),
-                "line_start": meta.get("line_start"),
-                "line_end": meta.get("line_end"),
-                "location_label": chunk.get("location_label") or "",
-                "highlighted": idx in matched_set,
-            }
-        )
-
-    matched_page = first_match.get("page") if first_match else page
-    matched_section = (
-        (first_match.get("heading_path") or first_match.get("section")) if first_match else section
-    )
-    if first_match and first_match.get("location_label"):
-        location_label = first_match["location_label"]
-    elif matched_page is not None:
-        location_label = f"Page {matched_page}"
-    elif matched_section:
-        location_label = f"Section: {matched_section}"
-    else:
-        location_label = doc["filename"]
-
-    chunk_source_url = (
-        (first_match.get("metadata") or {}).get("source_url")
-        if first_match and not stored_original
-        else None
-    )
-    if chunk_source_url:
-        content_url = chunk_source_url
-    elif doc_source_url:
-        content_url = (
-            f"{doc_source_url}#page={matched_page}"
-            if doc_format == "pdf" and matched_page is not None and "#page=" not in doc_source_url
-            else doc_source_url
-        )
-    elif doc_format == "pdf" and matched_page is not None:
-        content_url = f"{base_content_url}#page={matched_page}"
-    else:
-        content_url = base_content_url
-
-    return {
-        "document": pub,
-        "location_label": location_label,
-        "format": doc_format,
-        "page": matched_page,
-        "section": matched_section,
-        "row_start": None,
-        "row_end": None,
-        "highlight_excerpt": excerpt,
-        "blocks": blocks,
-        "table": None,
-        "content_url": content_url,
-    }
 
 
 def deployment_revision() -> str | None:
@@ -561,9 +283,9 @@ def create_app(
         workspace_id: str, request: Request, *, not_found: str = "Document not found."
     ) -> WorkspaceStore:
         cfg: Settings = fastapi_app.state.settings
-        if _is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
+        if is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
             return await asyncio.to_thread(get_sample_store)
-        if _is_sandbox_mode(cfg):
+        if is_sandbox_mode(cfg):
             manager = await prepare_sandbox(request, workspace_id)
             visitor_sb_id, _, _ = manager.resolve_or_mint_session(request)
             if workspace_id == visitor_sb_id:
@@ -593,7 +315,7 @@ def create_app(
     @fastapi_app.get("/api/config")
     async def get_config() -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
-        sandbox_active = _is_sandbox_mode(cfg)
+        sandbox_active = is_sandbox_mode(cfg)
         return {
             "deployment_revision": deployment_revision(),
             "uploads_enabled": cfg.effective_uploads_enabled,
@@ -629,7 +351,7 @@ def create_app(
             "document_count": len(harbordesk_sample_files(cfg.sample_data_dir)),
             "created_at": "",
         }
-        if _is_sandbox_mode(cfg):
+        if is_sandbox_mode(cfg):
             manager = await prepare_sandbox(http_request)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             session = manager.store.upsert_sandbox_session(
@@ -672,11 +394,11 @@ def create_app(
             }
 
         store = get_workspace_store()
-        default_id = _parse_workspace_id(cfg.default_workspace_id)
-        if not _is_hosted_demo(cfg) or default_id != READONLY_SAMPLE_WORKSPACE_ID:
+        default_id = parse_workspace_id(cfg.default_workspace_id)
+        if not is_hosted_demo(cfg) or default_id != READONLY_SAMPLE_WORKSPACE_ID:
             store.ensure_workspace(default_id)
         workspaces = store.list_workspaces()
-        if _is_hosted_demo(cfg):
+        if is_hosted_demo(cfg):
             workspaces = [
                 sample_workspace,
                 *(ws for ws in workspaces if ws["id"] != READONLY_SAMPLE_WORKSPACE_ID),
@@ -687,15 +409,15 @@ def create_app(
     @fastapi_app.post("/api/workspaces")
     async def create_workspace(body: CreateWorkspaceRequest) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        if _is_sandbox_mode(cfg):
+        if is_sandbox_mode(cfg):
             raise HTTPException(
                 status_code=403,
                 detail="Additional workspaces are disabled in sandbox mode; use your temporary sandbox.",
             )
-        _require_uploads_enabled(cfg)
+        require_uploads_enabled(cfg)
         store = get_workspace_store()
         try:
-            reserved_ids = {READONLY_SAMPLE_WORKSPACE_ID} if _is_hosted_demo(cfg) else ()
+            reserved_ids = {READONLY_SAMPLE_WORKSPACE_ID} if is_hosted_demo(cfg) else ()
             ws = store.create_workspace(body.name, reserved_ids=reserved_ids)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -707,7 +429,7 @@ def create_app(
     @fastapi_app.post("/api/sandbox/reset")
     async def reset_sandbox(http_request: Request) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        if not _is_sandbox_mode(cfg):
+        if not is_sandbox_mode(cfg):
             raise HTTPException(
                 status_code=403,
                 detail="Sandbox reset is only available in sandbox mode.",
@@ -732,14 +454,14 @@ def create_app(
     @fastapi_app.post("/api/workspaces/{workspace_id}/samples/microsoft")
     async def load_microsoft_sample(workspace_id: str) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
-        if _is_sandbox_mode(cfg):
+        if is_sandbox_mode(cfg):
             raise HTTPException(
                 status_code=403,
                 detail="Sample workspace is already available in sandbox mode.",
             )
-        _require_uploads_enabled(cfg)
-        wid = _parse_workspace_id(workspace_id)
-        _require_writable_workspace(cfg, wid)
+        require_uploads_enabled(cfg)
+        wid = parse_workspace_id(workspace_id)
+        require_writable_workspace(cfg, wid)
         store = get_workspace_store()
         store.ensure_workspace(wid)
         docs = await asyncio.to_thread(
@@ -751,15 +473,15 @@ def create_app(
         return {
             "workspace_id": wid,
             "loaded": len(docs),
-            "documents": [_public_doc(d) for d in docs],
+            "documents": [public_document(d) for d in docs],
         }
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/samples/harbordesk")
     async def load_harbordesk_sample(workspace_id: str) -> dict[str, Any]:
         cfg: Settings = fastapi_app.state.settings
-        _require_uploads_enabled(cfg)
-        wid = _parse_workspace_id(workspace_id)
-        _require_writable_workspace(cfg, wid)
+        require_uploads_enabled(cfg)
+        wid = parse_workspace_id(workspace_id)
+        require_writable_workspace(cfg, wid)
         files = harbordesk_sample_files(cfg.sample_data_dir)
         if not files:
             raise HTTPException(status_code=404, detail="HarborDesk sample files not found.")
@@ -782,7 +504,7 @@ def create_app(
                         metadata={"sample_collection": HARBORDESK_SAMPLE_COLLECTION},
                         run_sync=True,
                     )
-                    docs.append(_public_doc(doc))
+                    docs.append(public_document(doc))
             return docs
 
         docs = await asyncio.to_thread(index_sample)
@@ -790,9 +512,9 @@ def create_app(
 
     @fastapi_app.get("/api/workspaces/{workspace_id}/documents")
     async def list_documents(workspace_id: str, http_request: Request) -> dict[str, Any]:
-        wid = _parse_workspace_id(workspace_id)
+        wid = parse_workspace_id(workspace_id)
         store = await get_document_store(wid, http_request, not_found="Workspace not found.")
-        return {"documents": [_public_doc(d) for d in store.list_documents(wid)]}
+        return {"documents": [public_document(d) for d in store.list_documents(wid)]}
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/documents")
     async def upload_document(
@@ -802,9 +524,9 @@ def create_app(
         metadata: str | None = Form(None),
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        sandbox_active = _is_sandbox_mode(cfg)
-        wid = _parse_workspace_id(workspace_id)
-        _require_writable_workspace(cfg, wid)
+        sandbox_active = is_sandbox_mode(cfg)
+        wid = parse_workspace_id(workspace_id)
+        require_writable_workspace(cfg, wid)
         cookie_value: str | None = None
         manager: SandboxManager | None = None
         visitor_sb_id: str | None = None
@@ -821,20 +543,9 @@ def create_app(
             decision = await asyncio.to_thread(manager.check_upload_rate, ip_hash, visitor_sb_id)
             decision.require_allowed("upload")
         else:
-            _require_uploads_enabled(cfg)
+            require_uploads_enabled(cfg)
 
-        parsed_metadata: dict[str, Any] | None = None
-        if metadata is not None and metadata.strip():
-            try:
-                loaded_meta = json.loads(metadata)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(status_code=400, detail="metadata must be valid JSON.") from exc
-            if not isinstance(loaded_meta, dict):
-                raise HTTPException(status_code=400, detail="metadata must be a JSON object.")
-            # These provenance keys belong to the trusted internal sample loaders.
-            parsed_metadata = {
-                k: v for k, v in loaded_meta.items() if k not in {"source_url", "sample_collection"}
-            }
+        parsed_metadata = parse_upload_metadata(metadata)
 
         max_bytes = cfg.sandbox_max_upload_bytes if sandbox_active else cfg.max_upload_bytes
         try:
@@ -886,7 +597,7 @@ def create_app(
         status_code = 200 if is_duplicate else 202
         response = JSONResponse(
             status_code=status_code,
-            content={"document": _public_doc(doc), "duplicate": is_duplicate},
+            content={"document": public_document(doc), "duplicate": is_duplicate},
         )
         if sandbox_active and manager is not None:
             manager.refresh_cookie(response, http_request, cookie_value)
@@ -898,12 +609,12 @@ def create_app(
         document_id: str,
         http_request: Request,
     ) -> dict[str, Any]:
-        wid = _parse_workspace_id(workspace_id)
+        wid = parse_workspace_id(workspace_id)
         store = await get_document_store(wid, http_request)
         doc = store.get_document(wid, document_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
-        return {"document": _public_doc(doc)}
+        return {"document": public_document(doc)}
 
     @fastapi_app.post("/api/workspaces/{workspace_id}/documents/{document_id}/retry")
     async def retry_document(
@@ -912,9 +623,9 @@ def create_app(
         http_request: Request,
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        sandbox_active = _is_sandbox_mode(cfg)
-        wid = _parse_workspace_id(workspace_id)
-        _require_writable_workspace(cfg, wid)
+        sandbox_active = is_sandbox_mode(cfg)
+        wid = parse_workspace_id(workspace_id)
+        require_writable_workspace(cfg, wid)
         cookie_value: str | None = None
         manager: SandboxManager | None = None
 
@@ -934,7 +645,7 @@ def create_app(
                 cfg.sandbox_ttl_seconds,
             )
         else:
-            _require_uploads_enabled(cfg)
+            require_uploads_enabled(cfg)
 
         worker = get_indexer()
         doc = await asyncio.to_thread(
@@ -945,7 +656,7 @@ def create_app(
         )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
-        response = JSONResponse(status_code=202, content={"document": _public_doc(doc)})
+        response = JSONResponse(status_code=202, content={"document": public_document(doc)})
         if sandbox_active and manager is not None:
             manager.refresh_cookie(response, http_request, cookie_value)
         return response
@@ -957,17 +668,17 @@ def create_app(
         http_request: Request,
     ) -> JSONResponse:
         cfg: Settings = fastapi_app.state.settings
-        wid = _parse_workspace_id(workspace_id)
-        _require_writable_workspace(cfg, wid)
+        wid = parse_workspace_id(workspace_id)
+        require_writable_workspace(cfg, wid)
         manager: SandboxManager | None = None
         cookie_value: str | None = None
-        if _is_sandbox_mode(cfg):
+        if is_sandbox_mode(cfg):
             manager = await prepare_sandbox(http_request, wid, mutate=True)
             visitor_sb_id, _, cookie_value = manager.resolve_or_mint_session(http_request)
             if wid != visitor_sb_id:
                 raise HTTPException(status_code=404, detail="Document not found.")
         else:
-            _require_uploads_enabled(cfg)
+            require_uploads_enabled(cfg)
 
         worker = get_indexer()
         deleted = await asyncio.to_thread(worker.delete_document, wid, document_id)
@@ -985,7 +696,7 @@ def create_app(
         http_request: Request,
     ) -> Any:
         cfg: Settings = fastapi_app.state.settings
-        wid = _parse_workspace_id(workspace_id)
+        wid = parse_workspace_id(workspace_id)
         sec_headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
         store = await get_document_store(wid, http_request)
         doc = store.get_document(wid, document_id)
@@ -996,7 +707,7 @@ def create_app(
         if storage_path:
             files_root = (
                 cfg.sample_data_dir
-                if _is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID
+                if is_hosted_demo(cfg) and wid == READONLY_SAMPLE_WORKSPACE_ID
                 else cfg.effective_storage_dir / "files"
             ).resolve()
             target = Path(storage_path).resolve()
@@ -1025,7 +736,7 @@ def create_app(
                     headers=sec_headers,
                 )
             chunks = store.list_document_chunks(wid, document_id)
-            md_text = _reconstruct_markdown_from_chunks(doc["filename"], chunks)
+            md_text = reconstruct_markdown_from_chunks(doc["filename"], chunks)
             return PlainTextResponse(
                 content=md_text,
                 media_type="text/markdown; charset=utf-8",
@@ -1045,20 +756,20 @@ def create_app(
         *,
         legacy_get: bool = False,
     ) -> JSONResponse:
-        wid = _parse_workspace_id(workspace_id)
+        wid = parse_workspace_id(workspace_id)
         store = await get_document_store(wid, http_request)
         doc = store.get_document(wid, document_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         if (
             legacy_get
-            and _is_sandbox_mode(fastapi_app.state.settings)
+            and is_sandbox_mode(fastapi_app.state.settings)
             and wid.startswith("sb-")
             and (selectors.excerpt or selectors.section)
         ):
             raise HTTPException(400, "Private preview text must be sent in a POST body.")
         return JSONResponse(
-            _build_document_preview(
+            build_document_preview(
                 store=store, workspace_id=wid, doc=doc, **selectors.model_dump()
             ),
             headers={"Cache-Control": "private, no-store"},
@@ -1069,25 +780,13 @@ def create_app(
         workspace_id: str,
         document_id: str,
         http_request: Request,
-        page: int | None = Query(default=None, ge=1),
-        section: str | None = Query(default=None, max_length=300),
-        row: int | None = Query(default=None, ge=1),
-        row_end: int | None = Query(default=None, ge=1),
-        excerpt: str | None = Query(default=None, max_length=1000),
-        chunk_id: str | None = Query(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"),
+        selectors: Annotated[DocumentPreviewRequest, Query()],
     ) -> JSONResponse:
         return await preview_response(
             workspace_id,
             document_id,
             http_request,
-            DocumentPreviewRequest(
-                page=page,
-                section=section,
-                row=row,
-                row_end=row_end,
-                excerpt=excerpt,
-                chunk_id=chunk_id,
-            ),
+            selectors,
             legacy_get=True,
         )
 
@@ -1136,13 +835,13 @@ def create_app(
     @fastapi_app.post("/api/chat")
     async def chat(request: ChatRequest, http_request: Request) -> StreamingResponse:
         cfg_check: Settings = fastapi_app.state.settings
-        sandbox_active = _is_sandbox_mode(cfg_check)
+        sandbox_active = is_sandbox_mode(cfg_check)
         cookie_value: str | None = None
         manager: SandboxManager | None = None
         workspace_id = (
-            _parse_workspace_id(request.workspace_id) if request.workspace_id is not None else None
+            parse_workspace_id(request.workspace_id) if request.workspace_id is not None else None
         )
-        hosted_demo = _is_hosted_demo(cfg_check)
+        hosted_demo = is_hosted_demo(cfg_check)
         if hosted_demo and workspace_id is None:
             workspace_id = READONLY_SAMPLE_WORKSPACE_ID
         use_sample = hosted_demo and workspace_id == READONLY_SAMPLE_WORKSPACE_ID
@@ -1417,12 +1116,17 @@ def create_app(
                     if terminal_sent:
                         break
             finally:
-                # A terminal event should not wait for an unbounded connection close.
-                # On cancellation or deadline, stop any pending upstream request.
-                if not task.done() and not terminal_sent:
-                    task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await asyncio.wait_for(task, timeout=_PROVIDER_CLOSE_TIMEOUT_SECONDS)
+                # Starlette's disconnect uses level cancellation. Shield the bounded
+                # cleanup so a second cancellation cannot interrupt provider aclose().
+                with CancelScope(shield=True):
+                    if not task.done() and not terminal_sent:
+                        task.cancel()
+                    done, _ = await asyncio.wait({task}, timeout=_PROVIDER_CLOSE_TIMEOUT_SECONDS)
+                    if not done:
+                        task.cancel()  # A stuck close must not hold the response open.
+                    elif not task.cancelled():
+                        with contextlib.suppress(Exception):
+                            task.result()
 
         response = StreamingResponse(
             event_stream(),

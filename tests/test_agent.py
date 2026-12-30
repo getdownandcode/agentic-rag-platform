@@ -898,3 +898,140 @@ def test_deterministic_fallback_computes_service_revenue_share_with_three_amount
     )
     assert "77.3%" in res.answer
     assert [c.page for c in res.citations] == [49]
+
+
+def test_legacy_unverified_draft_advances_to_next_live_profile(tmp_path, caplog):
+    from agentic_rag.providers import FallbackProvider
+
+    primary = FakeProvider(
+        [
+            {"action": "search_documents", "query": "operating margin", "years": [2025]},
+            {"action": "answer"},
+            {
+                "answer": "unsupported [doc-99]",
+                "citations": [{"evidence_id": "private-fixture-generated-id", "quote": "fake"}],
+                "abstained": False,
+            },
+        ]
+    )
+    secondary = FakeProvider(
+        [
+            {
+                "answer": "Higher wafer utilization and disciplined SG&A expanded operating margin [doc-1].",
+                "citations": [
+                    {
+                        "evidence_id": "doc-1",
+                        "quote": "Higher wafer utilization and disciplined SG&A expanded operating margin in FY25.",
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    primary.name, primary.model = "gemini", "primary-fixture"
+    secondary.name, secondary.model = "groq", "backup-fixture"
+    settings = Settings(
+        _env_file=None, demo_data_dir=tmp_path, max_steps=3, allow_extractive_fallback=False
+    )
+    chain = FallbackProvider([primary, secondary])
+    create_csv = _make_demo_csv(tmp_path)
+    agent = FinancialAgent(
+        settings=settings,
+        searcher=FakeSearcher(_sample_hits()),
+        finance_repo=CsvFinancialRepository(create_csv),
+        provider=chain,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What drove performance in FY25?",
+                company="Northstar Components",
+                year=2025,
+            )
+        )
+    )
+    assert result.answer_provider == "groq" and result.answer_model == "backup-fixture"
+    assert result.citations and "wafer" in result.answer
+    assert primary.calls == 4 and secondary.calls == 1
+    assert "private-fixture-generated-id" not in caplog.text
+
+
+def test_legacy_invalid_abstention_advances_to_other_live_account(tmp_path):
+    from agentic_rag.providers import FallbackProvider
+
+    primary = FakeProvider(
+        [
+            {"action": "answer"},
+            {"answer": "", "citations": [], "abstained": True},
+        ]
+    )
+    secondary = FakeProvider(
+        [
+            {
+                "answer": "The source documents do not contain FY27 results.",
+                "citations": [],
+                "abstained": True,
+            }
+        ]
+    )
+    primary.name, primary.model = "gemini", "primary-fixture"
+    secondary.name, secondary.model = "groq", "backup-fixture"
+    agent = FinancialAgent(
+        settings=Settings(_env_file=None, demo_data_dir=tmp_path),
+        searcher=FakeSearcher(_sample_hits()),
+        finance_repo=CsvFinancialRepository(_make_demo_csv(tmp_path)),
+        provider=FallbackProvider([primary, secondary]),
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What were FY27 results for Northstar Components?",
+                company="Northstar Components",
+                year=2027,
+            )
+        )
+    )
+    assert result.answer_provider == "groq" and result.answer_model == "backup-fixture"
+    assert result.abstained is True and not result.citations
+    assert secondary.calls == 1
+
+
+def test_legacy_bare_unknown_marker_is_not_accepted():
+    from agentic_rag.financial_evidence import _find_invalid_inline_ids
+
+    assert _find_invalid_inline_ids("Unsupported source doc-99.", {"doc-1"}, {"doc-1"})
+
+
+def test_legacy_numeric_markers_are_not_duplicated(tmp_path):
+    provider = FakeProvider(
+        [
+            {"action": "search_documents", "query": "operating margin", "years": [2025]},
+            {"action": "answer"},
+            {
+                "answer": "Higher wafer utilization and disciplined SG&A expanded operating margin [1].",
+                "citations": [
+                    {
+                        "evidence_id": "doc-1",
+                        "quote": "Higher wafer utilization and disciplined SG&A expanded operating margin in FY25.",
+                    }
+                ],
+                "abstained": False,
+            },
+        ]
+    )
+    agent = FinancialAgent(
+        settings=Settings(_env_file=None, demo_data_dir=tmp_path, max_steps=3),
+        searcher=FakeSearcher(_sample_hits()),
+        finance_repo=CsvFinancialRepository(_make_demo_csv(tmp_path)),
+        provider=provider,
+    )
+    result = asyncio.run(
+        agent.run(
+            ChatRequest(
+                question="What drove performance in FY25?",
+                company="Northstar Components",
+                year=2025,
+            )
+        )
+    )
+    assert result.answer.count("[1]") == 1 and "doc-1" not in result.answer

@@ -71,6 +71,15 @@ _CALC_OP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _LIST_ROWS_RE = re.compile(r"\b(?:list|show|filter|display|rows?|entries|records?)\b", re.I)
+_ROW_PROJECTION_RE = re.compile(
+    r"\b(?:list|show|display|return|fetch|get)\b[^;\n]{0,240}"
+    r"\b(?:rows?|records?|entries|entry)\b\s+(?:with|including|containing|and\s+(?:fields?|columns?))\b",
+    re.IGNORECASE,
+)
+_AGGREGATE_REQUEST_RE = re.compile(
+    r"\b(?:how\s+many|number\s+of|(?:and|then)\s+(?:calculate|compute|sum|count|average|find))\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize_col_text(name: str) -> str:
@@ -170,6 +179,62 @@ _TABLE_CUE_RE = re.compile(
 )
 
 
+_RECORD_COUNT_RE = re.compile(
+    r"\b(?:rows?|records?|entries|non[- ]?(?:empty|blank)\s+values?)\b", re.I
+)
+_EXPLICIT_COUNT_VERB_RE = re.compile(r"^\s*(?:please\s+)?count\b|\bcount\s*\(", re.I)
+_COUNT_SUBJECT_RE = re.compile(r"\b(?:how\s+many|number\s+of|count\s+of)\s+([^?;,]{1,100})", re.I)
+
+
+def _count_has_record_target(question: str, table: dict[str, Any]) -> bool:
+    """A quantity question is not permission to count arbitrary matching CSV rows."""
+    explicit = re.search(r"\bcount\s*\(\s*([^)]{1,100})\s*\)", question, re.I)
+    if explicit:
+        target = explicit.group(1).strip()
+        return target == "*" or any(
+            _normalize_col_text(target) == _normalize_col_text(c) for c in table["columns"]
+        )
+    if re.search(r"\b(?:row|record|entry)\s+count\b", question, re.I):
+        return True
+    match = _COUNT_SUBJECT_RE.search(question)
+    if match is None:
+        match = re.match(r"^\s*(?:please\s+)?count\s+([^?;,]{1,100})", question, re.I)
+    if match is None:
+        return False
+    # Inspect the counted subject, before later qualifiers or another clause.
+    subject = re.split(
+        r"\b(?:in|for|from|with|across|come|does|do|was|were|are|is|and)\b",
+        match.group(1),
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    if _RECORD_COUNT_RE.search(subject):
+        return True
+    subject_words = _normalize_col_text(subject).split()
+    if not subject_words:
+        return False
+    # Use the counted noun, not any incidental modifier shared with a table.
+    subject_noun = normalize_token(subject_words[-1])
+    numeric = set(table.get("numeric_columns", []))
+    if any(
+        score >= 60 and col in numeric
+        for score, col in _match_columns_in_question(subject, table["columns"])
+    ):
+        return False  # "how many units/credits" asks for the stored quantity.
+    stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
+    entities = {
+        normalize_token(t)
+        for t in stem.split()
+        if len(t) >= 3 and not t.isdigit() and t not in {"table", "data", "csv", "report"}
+    }
+    return subject_noun in entities or any(
+        score >= 75
+        and col not in numeric
+        and subject_noun == normalize_token(_normalize_col_text(col).split()[-1])
+        for score, col in _match_columns_in_question(subject, table["columns"])
+    )
+
+
 def _pick_best_table_for_question(
     question: str,
     tables: Sequence[dict[str, Any]],
@@ -185,15 +250,24 @@ def _pick_best_table_for_question(
         filename_stem = _normalize_col_text(re.sub(r"\.[^.]+$", "", table["filename"]))
         file_hit = bool(filename_stem and filename_stem in q_norm)
         filter_cands = _extract_row_filter_candidates(question, store, workspace_id, table)
-        # Avoid hijacking prose/PDF questions (e.g. "cost per seat per month ... minimum")
-        # onto an unrelated CSV unless the query references the file, an exact column name,
-        # a real cell value, or explicit table terminology.
-        if not (file_hit or exact_col_hit or filter_cands or (has_table_cue and col_matches)):
+        # A coincidental cell value alone does not establish the requested
+        # table. A filename, strong schema match, explicit table cue or actual
+        # record-count subject must also point to it.
+        count_subject = "count" in _detect_calc_ops(question) and _count_has_record_target(
+            question, table
+        )
+        if not (
+            file_hit
+            or exact_col_hit
+            or count_subject
+            or (has_table_cue and (col_matches or filter_cands))
+        ):
             continue
         score = (
             sum(s for s, _ in col_matches)
             + (40 if file_hit else 0)
             + sum(len(v) for v in filter_cands.values()) * 35
+            + (20 if count_subject and len(tables) == 1 else 0)
         )
         if score > 0 and (best is None or score > best[0]):
             best = (score, table)
@@ -211,6 +285,11 @@ def _detect_clause_table_intents(
 ) -> list[dict[str, Any]]:
     ops = _detect_calc_ops(clause)
     wants_rows = bool(_LIST_ROWS_RE.search(clause))
+    projection = _ROW_PROJECTION_RE.search(clause)
+    if projection and not _AGGREGATE_REQUEST_RE.search(clause):
+        # Names such as "node count" or "total cost" after a row field list are
+        # attributes to display, not requests to aggregate the entire table.
+        ops = _detect_calc_ops(clause[: projection.end()])
     if not ops and not wants_rows:
         return []
 
@@ -226,6 +305,18 @@ def _detect_clause_table_intents(
         if len(vals) == 1
     ]
     c_lower = _normalize_col_text(clause)
+    group_by = next(
+        (
+            col
+            for col in columns
+            if col not in numeric_cols
+            and re.search(
+                rf"\b(?:grouped by|group by|by|per|for each)\s+{re.escape(_normalize_col_text(col))}\b",
+                c_lower,
+            )
+        ),
+        None,
+    )
     intents: list[dict[str, Any]] = []
 
     if ops:
@@ -278,7 +369,19 @@ def _detect_clause_table_intents(
                 continue
 
             if op == "count":
-                target_col = col_matches[0][1] if col_matches else "*"
+                if not _count_has_record_target(clause, table):
+                    continue
+                # Explicit column count counts nonempty values. Natural row
+                # counts count records, not the numeric quantity in a cell.
+                target_col = (
+                    col_matches[0][1]
+                    if (
+                        col_matches
+                        and _EXPLICIT_COUNT_VERB_RE.search(clause)
+                        and not _RECORD_COUNT_RE.search(clause)
+                    )
+                    else "*"
+                )
                 intents.append(
                     {
                         "tool": "calculate_from_table",
@@ -286,6 +389,7 @@ def _detect_clause_table_intents(
                         "operation": "count",
                         "column": target_col,
                         "filters": single_filters,
+                        **({"group_by": group_by} if group_by else {}),
                     }
                 )
                 continue
@@ -311,6 +415,7 @@ def _detect_clause_table_intents(
                         "operation": op,
                         "column": target_num,
                         "filters": single_filters,
+                        **({"group_by": group_by} if group_by else {}),
                     }
                 )
 
@@ -323,7 +428,17 @@ def _detect_clause_table_intents(
             if intent["operation"] != "sum" or intent["column"] not in grouped_columns
         ]
 
-    if not intents and wants_rows and (col_matches or single_filters or file_hit):
+    scalar_lookup = (
+        "count" in ops
+        and bool(single_filters)
+        and any(score >= 60 for score, _ in num_matches)
+        and not _count_has_record_target(clause, table)
+    )
+    if (
+        not intents
+        and (wants_rows or scalar_lookup)
+        and (col_matches or single_filters or file_hit)
+    ):
         intents.append(
             {
                 "tool": "query_table_rows",

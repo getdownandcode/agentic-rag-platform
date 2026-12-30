@@ -1,0 +1,99 @@
+"""Request shapes and access-policy checks used by the FastAPI routes."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+
+from agentic_rag.config import Settings
+from agentic_rag.samples import READONLY_SAMPLE_WORKSPACE_ID
+from agentic_rag.workspace_store import validate_workspace_id
+
+MAX_METADATA_CHARS = 16_384
+_MAX_METADATA_DEPTH = 32
+
+
+class CreateWorkspaceRequest(BaseModel):
+    """Request body accepted by POST /api/workspaces."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+class DocumentPreviewRequest(BaseModel):
+    """Private excerpt and heading selectors travel in a body, never a URL."""
+
+    page: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    section: str | None = Field(default=None, max_length=300)
+    row: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    row_end: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    excerpt: str | None = Field(default=None, max_length=1000)
+    chunk_id: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+def parse_workspace_id(raw_workspace_id: str) -> str:
+    try:
+        return validate_workspace_id(raw_workspace_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def is_sandbox_mode(cfg: Settings) -> bool:
+    return (
+        not cfg.effective_uploads_enabled
+        and cfg.effective_sandbox_mode
+        and cfg.sandbox_storage_available
+    )
+
+
+def require_uploads_enabled(cfg: Settings) -> None:
+    if not cfg.effective_uploads_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Document uploads and workspace mutations are disabled in read-only demo mode.",
+        )
+
+
+def is_hosted_demo(cfg: Settings) -> bool:
+    return not cfg.effective_uploads_enabled or os.environ.get("VERCEL") == "1"
+
+
+def require_writable_workspace(cfg: Settings, workspace_id: str) -> None:
+    if is_hosted_demo(cfg) and workspace_id == READONLY_SAMPLE_WORKSPACE_ID:
+        raise HTTPException(status_code=403, detail="Sample workspace is read-only.")
+
+
+def parse_upload_metadata(raw: str | None) -> dict[str, Any] | None:
+    """Parse a bounded JSON object before a file or index row is created."""
+    if raw is None:
+        return None
+    if len(raw) > MAX_METADATA_CHARS:
+        raise HTTPException(413, f"metadata must not exceed {MAX_METADATA_CHARS} characters.")
+    if not raw.strip():
+        return None
+    try:
+        loaded = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "metadata must be valid JSON.") from exc
+    if not isinstance(loaded, dict):
+        raise HTTPException(400, "metadata must be a JSON object.")
+    pending = [(loaded, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > _MAX_METADATA_DEPTH:
+            raise HTTPException(400, "metadata is nested too deeply.")
+        if isinstance(value, dict):
+            pending.extend((item, depth + 1) for item in value.values())
+        elif isinstance(value, list):
+            pending.extend((item, depth + 1) for item in value)
+    try:
+        # Python accepts NaN/Infinity, exponent overflow and escaped lone
+        # surrogates by default; none is safely representable in our responses.
+        json.dumps(loaded, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "metadata must contain finite numbers and valid text.") from exc
+    # These provenance fields belong to the trusted internal sample loaders.
+    return {k: v for k, v in loaded.items() if k not in {"source_url", "sample_collection"}}

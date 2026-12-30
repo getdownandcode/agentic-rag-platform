@@ -133,8 +133,9 @@ def test_only_after_all_seven_profiles_fail(tmp_path, monkeypatch, allow):
         assert len([r for r in routes if r["phase"] == "trying"]) == 7
 
 
-def test_unverified_model_uses_next_live_profile_before_local(tmp_path, monkeypatch):
-    client, attempts = make_client(tmp_path, monkeypatch, allow=True, modes=["unverified", "ok"])
+@pytest.mark.parametrize("allow", [False, True])
+def test_unverified_model_uses_next_live_profile_before_local(tmp_path, monkeypatch, allow):
+    client, attempts = make_client(tmp_path, monkeypatch, allow=allow, modes=["unverified", "ok"])
     with client:
         events = ask(client)
     assert attempts == [PROFILES[0], PROFILES[0], PROFILES[1]]
@@ -162,3 +163,23 @@ def test_invalid_scope_does_not_trigger_fallback(tmp_path, monkeypatch):
     assert attempts == []
     assert events[-1][0] == "error"
     assert not any(payload.get("phase") == "fallback" for _, payload in events)
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_local_source_fallback_waits_until_every_semantic_draft_is_rejected(
+    tmp_path, monkeypatch, allow
+):
+    client, attempts = make_client(
+        tmp_path, monkeypatch, allow=allow, modes=["unverified", "unverified"]
+    )
+    with client:
+        events = ask(client)
+    assert attempts == [PROFILES[0], PROFILES[0], PROFILES[1], PROFILES[1]]
+    if allow:
+        name, answer = events[-1]
+        assert name == "answer" and answer["answer_mode"] == "extractive"
+        assert answer["answer_model"] is None and answer["citations"]
+        assert any(payload.get("phase") == "fallback" for _, payload in events)
+    else:
+        assert events[-1][0] == "error"
+        assert not any(payload.get("phase") == "fallback" for _, payload in events)
