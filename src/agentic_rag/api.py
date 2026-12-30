@@ -21,6 +21,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
 from agentic_rag.agent import FinancialAgent, Searcher, load_searcher
 from agentic_rag.api_policy import (
@@ -133,7 +134,7 @@ _DUMMY_PASSWORD_HASH = (
 
 
 class _AuthSameOriginMiddleware:
-    """Enforce same-origin browser mutations on /api/ when auth is enabled."""
+    """Enforce same-origin browser mutations and private no-store caching when auth is enabled."""
 
     def __init__(self, app: Any, *, settings_getter: Any) -> None:
         self.app = app
@@ -141,11 +142,13 @@ class _AuthSameOriginMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if (
-            scope["type"] == "http"
-            and scope["path"].startswith("/api/")
-            and self._settings_getter().auth_enabled
-            and not same_origin_mutation(scope)
+            scope["type"] != "http"
+            or not scope["path"].startswith("/api/")
+            or not self._settings_getter().auth_enabled
         ):
+            await self.app(scope, receive, send)
+            return
+        if not same_origin_mutation(scope):
             response = JSONResponse(
                 {"detail": "Cross-origin browser mutations are not allowed."},
                 status_code=403,
@@ -153,7 +156,13 @@ class _AuthSameOriginMiddleware:
             )
             await response(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+
+        async def intercept(message: Any) -> None:
+            if message["type"] == "http.response.start" and scope["path"] != "/api/config":
+                MutableHeaders(scope=message)["Cache-Control"] = "private, no-store"
+            await send(message)
+
+        await self.app(scope, receive, intercept)
 
 
 def format_sse_event(event: str, payload: BaseModel | dict[str, Any]) -> str:

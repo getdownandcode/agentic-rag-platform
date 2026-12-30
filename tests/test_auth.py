@@ -252,6 +252,20 @@ def test_full_tenant_isolation_and_unowned_workspace_hiding(tmp_path: Path) -> N
         assert chat_a.status_code == 200
         assert "event: answer" in chat_a.text
 
+        # Authenticated private routes must not be cached by browsers or shared proxies
+        for resp in (
+            client_a.get("/api/workspaces"),
+            client_a.get(f"/api/workspaces/{ws_a}/documents"),
+            client_a.get(f"/api/workspaces/{ws_a}/documents/{doc_id}/content"),
+            client_a.get(f"/api/workspaces/{ws_a}/documents/{doc_id}/preview"),
+            client_a.get(f"/api/workspaces/{ws_a}/conversations/conv-alice-1"),
+            chat_a,
+        ):
+            assert resp.status_code == 200
+            cache_control = resp.headers.get("cache-control", "")
+            assert "private" in cache_control
+            assert "no-store" in cache_control
+
         # Bob's workspace list excludes Alice's workspaces AND legacy-unowned
         bob_workspaces = client_b.get("/api/workspaces").json()["workspaces"]
         bob_ids = {ws["id"] for ws in bob_workspaces}
