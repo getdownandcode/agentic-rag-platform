@@ -46,6 +46,7 @@ _VAGUE_FOLLOWUP_RE = re.compile(
 _TOPIC_PREFIX_RE = re.compile(
     r"^\s*(?:what\s+(?:is|are|was|were)\s+(?:the\s+|an?\s+)?|"
     r"how\s+much\s+(?:is|are|does|do)\s+(?:the\s+|an?\s+)?|"
+    r"(?:does|do|did|is|are|was|were|can|could|will|would)\s+(?:the\s+|an?\s+)?|"
     r"(?:tell\s+me\s+about|describe|explain|summarize)\s+(?:the\s+|an?\s+)?)",
     re.IGNORECASE,
 )
@@ -381,18 +382,32 @@ def contextualize_followup_from_history(question: str, prior_questions: Sequence
             return rewritten
         prior_named = _named_subjects(cleaned)
         if _is_elliptical_followup(cleaned) and not prior_named:
-            # An intervening follow-up can introduce the newest aspect. Keep it
-            # for a purely referential question instead of reverting to the root.
-            aspect = re.search(
+            # An intervening follow-up can introduce the newest aspect. Keep a
+            # "what about X?" topic for elliptical follow-ups (e.g. "And the notice period?"),
+            # while keeping "cover/include/about X" only for purely referential questions
+            # so sibling questions like "And what about local taxes?" still reach the root.
+            switch_aspect = re.fullmatch(
+                r"\s*(?:and\s+)?(?:what|how)\s+about\s+(?:the\s+|an?\s+)?"
+                r"([a-z][a-z0-9 -]{1,60})[?!.]*",
+                cleaned,
+                re.I,
+            )
+            cover_aspect = re.search(
                 r"\b(?:cover|include|about)\s+(?:the\s+)?([a-z][a-z -]{1,60})[?!.]*$",
                 cleaned,
                 re.I,
             )
-            if aspect and (
+            referential = (
                 _ANAPHORIC_PRONOUN_RE.search(question)
                 or _DEMONSTRATIVE_REF_RE.search(question)
                 or _VAGUE_FOLLOWUP_RE.match(question)
-            ):
+            )
+            aspect = (
+                switch_aspect
+                if switch_aspect and (referential or _FOLLOWUP_START_RE.search(question))
+                else (cover_aspect if cover_aspect and referential else None)
+            )
+            if aspect:
                 topic = aspect[1].strip().rstrip("?!.")
                 if extract_query_terms(topic):
                     return f"for {topic}, {followup}"

@@ -664,7 +664,14 @@ _PERMISSION_WORDS = frozenset(
 def _clauses(text: str) -> list[str]:
     cleaned = re.sub(r"\[\d+\]|\[[A-Za-z]+-\d+\]", " ", text)
     cleaned = cleaned.replace("’", "'").replace("**", " ")
-    parts = re.split(r"(?<=[.!?])\s+|[;\n]+|,?\s+but\s+", cleaned, flags=re.I)
+    parts = re.split(
+        r"(?<=[.!?])\s+|[;\n]+|,?\s+(?:but|while|whereas)\s+|"
+        r",\s+and\s+(?=[A-Za-z][^.!?]{0,48}\b"
+        r"(?:is|are|was|were|will|may|can|must|shall|includes?|excludes?|covers?|"
+        r"allows?|permits?|prohibits?|forbids?|requires?|remains?)\b)",
+        cleaned,
+        flags=re.I,
+    )
     return [part.strip() for part in parts if part.strip()]
 
 

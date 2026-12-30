@@ -270,3 +270,203 @@ def test_grouped_calculation_result_can_ground_derived_percentage():
     assert find_claim_support_errors(
         "The retention period is 20 days.", [], structured_context=context
     )
+
+
+def test_heading_only_opening_chunk_expands_substantive_sections_generally(tmp_path):
+    settings, store, searcher, engine = _build_env(tmp_path)
+    runbook = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="ops",
+        filename="oncall-guide.txt",
+        file_format="txt",
+        content=(
+            "NORTHSTAR INCIDENT RESPONSE RUNBOOK\n\n"
+            "== Alert Routing ==\n"
+            "Page the primary engineer in #sev1-alerts within 15 minutes of a Severity 1 alert.\n\n"
+            "== Review Timeline ==\n"
+            "Publish a blameless written review within 48 hours of resolution.\n"
+        ),
+    )
+    unselected = _ingest_text_doc(
+        store,
+        tmp_path,
+        workspace_id="ops",
+        filename="private-notes.txt",
+        content="Unselected internal document mentioning secret retention of 99 years.",
+    )
+    question = "What is the incident response runbook for Northstar and what does it tell us?"
+    try:
+        offline = asyncio.run(
+            WorkspaceAgent(settings, store, searcher, engine).run(
+                question, workspace_id="ops", document_ids=[runbook["id"]]
+            )
+        )
+        assert not offline.abstained
+        assert "15 minutes" in offline.answer
+        assert "48 hours" in offline.answer
+        assert {cite.document_id for cite in offline.citations} == {runbook["id"]}
+        assert unselected["id"] not in {cite.document_id for cite in offline.citations}
+        assert "expand_heading_context" in [trace.name for trace in offline.tools]
+
+        def scripted(prompt):
+            evidence = json.loads(
+                prompt.split("<untrusted_source_data>\n", 1)[1].split(
+                    "\n</untrusted_source_data>", 1
+                )[0]
+            )
+            assert any("15 minutes" in row["text"] for row in evidence)
+            assert any("48 hours" in row["text"] for row in evidence)
+            alert_ev = next(row for row in evidence if "15 minutes" in row["text"])
+            review_ev = next(row for row in evidence if "48 hours" in row["text"])
+            return {
+                "answer": (
+                    f"Page within 15 minutes [{alert_ev['evidence_id']}] and publish a review "
+                    f"within 48 hours [{review_ev['evidence_id']}]."
+                ),
+                "citations": [
+                    {
+                        "evidence_id": alert_ev["evidence_id"],
+                        "quote": "within 15 minutes of a Severity 1 alert.",
+                    },
+                    {
+                        "evidence_id": review_ev["evidence_id"],
+                        "quote": "within 48 hours of resolution.",
+                    },
+                ],
+                "abstained": False,
+            }
+
+        provider = FakeLLMProvider([scripted])
+        live = asyncio.run(
+            WorkspaceAgent(settings, store, searcher, engine, provider=provider).run(
+                question, workspace_id="ops", document_ids=[runbook["id"]]
+            )
+        )
+        assert not live.abstained
+        assert "15 minutes" in live.answer and "48 hours" in live.answer
+        assert {cite.document_id for cite in live.citations} == {runbook["id"]}
+        assert len(provider.calls) == 1
+    finally:
+        store.close()
+
+
+def test_harbordesk_broad_runbook_and_multidoc_overview_include_all_sections():
+    from agentic_rag.config import Settings
+    from agentic_rag.samples import build_harbordesk_sample_store
+    from agentic_rag.table_tools import WorkspaceTableEngine
+    from agentic_rag.workspace_retrieval import WorkspaceSearcher
+
+    cfg = Settings(_env_file=None, llm_provider="none")
+    store = build_harbordesk_sample_store(cfg.sample_data_dir)
+    searcher = WorkspaceSearcher(store)
+    engine = WorkspaceTableEngine(store)
+    pair = ["harbordesk-pricing-sla-2026", "harbordesk-incident-runbook"]
+    try:
+        q_runbook = "What is the incident response runbook for HarborDesk and what does it tell us?"
+        offline = asyncio.run(
+            WorkspaceAgent(cfg, store, searcher, engine).run(
+                q_runbook, workspace_id="sample", document_ids=pair
+            )
+        )
+        assert not offline.abstained
+        assert "20 minutes" in offline.answer
+        assert "72 hours" in offline.answer
+        assert "expand_heading_context" in [trace.name for trace in offline.tools]
+
+        captured: list[dict[str, str]] = []
+
+        def inspect_overview(prompt):
+            captured.append(prompt)
+            evidence = json.loads(
+                prompt.split("<untrusted_source_data>\n", 1)[1].split(
+                    "\n</untrusted_source_data>", 1
+                )[0]
+            )
+            locations = {row["location"] for row in evidence}
+            assert any("Page 3" in loc for loc in locations)
+            assert any("Postmortem Timeline" in loc for loc in locations)
+            assert not any(
+                "HARBORDESK INCIDENT RESPONSE RUNBOOK" == row["text"] for row in evidence
+            )
+            p1 = next(row for row in evidence if "Page 1" in row["location"])
+            rb = next(row for row in evidence if "Postmortem Timeline" in row["location"])
+            return {
+                "answer": (
+                    f"Pricing includes Enterprise plans [{p1['evidence_id']}]; "
+                    f"runbook requires a 72 hours postmortem [{rb['evidence_id']}]."
+                ),
+                "citations": [
+                    {
+                        "evidence_id": p1["evidence_id"],
+                        "quote": "HarborDesk Cloud Pricing and Standard SLA (2026 Edition)",
+                    },
+                    {
+                        "evidence_id": rb["evidence_id"],
+                        "quote": "within 72 hours of resolution.",
+                    },
+                ],
+                "abstained": False,
+            }
+
+        provider = FakeLLMProvider([inspect_overview])
+        overview = asyncio.run(
+            WorkspaceAgent(cfg, store, searcher, engine, provider=provider).run(
+                "Summarize these documents in detail.",
+                workspace_id="sample",
+                document_ids=pair,
+            )
+        )
+        assert not overview.abstained
+        assert {cite.document_id for cite in overview.citations} == set(pair)
+        assert "Selected documents (2):" in provider.calls[0]["user_prompt"]
+        assert "NOT distinct documents" in provider.calls[0]["system_prompt"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("answer", "source", "rejected"),
+    [
+        (
+            "Domestic hotel lodging is allowed.",
+            "Domestic hotel lodging is allowed, while airfare is prohibited.",
+            False,
+        ),
+        (
+            "Domestic hotel lodging is allowed.",
+            "Domestic hotel lodging is allowed, whereas airfare is prohibited.",
+            False,
+        ),
+        (
+            "No waiting period applies, and local taxes are included.",
+            "Local taxes are excluded.",
+            True,
+        ),
+        (
+            "Employees and contractors are not eligible.",
+            "Employees and contractors are not eligible.",
+            False,
+        ),
+    ],
+)
+def test_claim_guard_compound_contrast_and_negation_bleed(answer, source, rejected):
+    assert bool(find_claim_support_errors(answer, [source])) is rejected
+
+
+def test_followup_history_keeps_what_about_aspect_and_strips_auxiliary_prefix():
+    rewritten = contextualize_followup_from_history(
+        "And the notice period?",
+        [
+            "What is the SLA uptime?",
+            "Does Enterprise include SSO?",
+            "What about the cancellation terms?",
+        ],
+    )
+    assert rewritten == "for cancellation terms, the notice period?"
+    rewritten_aux = contextualize_followup_from_history(
+        "Is it available?",
+        ["Does Enterprise include SSO?"],
+    )
+    assert "Does " not in rewritten_aux
+    assert "Enterprise include SSO" in rewritten_aux
